@@ -17,7 +17,7 @@ For Android installation, assistant setup, device checks and recovery, follow [a
 ## Invariants
 
 - Keep OAuth data, raw traces, recordings, virtual environments and proprietary app archives out of Git.
-- Pair `transport.dcid = 0` with an ordered, pre-negotiated SCTP channel with ID 0 and an empty label. The private SCTP patch assumes this channel exists. Retain the early-message regression test on dependency updates.
+- Pair `transport.dcid = 0` with an ordered, pre-negotiated SCTP channel with ID 0 and an empty label. Retain the early-message regression test on dependency updates.
 - Give every client event an `event_id` and `type`. Execute each ready command once. Result timestamps are integer monotonic microseconds.
 - Keep `computer.text` for typing and `computer.ink` for drawing. On Hyprland, described Super shortcuts are shared by default unless disabled via `--no-hyprland-bindings`, `--bar`, or `session.json`.
 - Keep unit tests offline and credential-free. The private compositor tests must never use the host input daemon or microphone.

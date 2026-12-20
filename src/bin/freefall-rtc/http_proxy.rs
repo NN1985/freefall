@@ -6,20 +6,28 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use rtc::ice::network_type::NetworkType;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
-use webrtc::api::setting_engine::SettingEngine;
-use webrtc::ice::network_type::NetworkType;
+use webrtc::peer_connection::{SettingEngine, SettingEngineBuilder};
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-pub(super) fn configure(
-    settings: &mut SettingEngine,
-    config: Option<Value>,
-) -> Result<Option<SocketAddrV4>> {
+/// The only socket the peer binds, so every candidate is on loopback. Without TCP
+/// listeners it never dials the service directly.
+pub(super) const UDP_ADDRS: [&str; 1] = ["127.0.0.1:0"];
+
+pub(super) fn settings() -> SettingEngine {
+    SettingEngineBuilder::new()
+        .with_network_types(vec![NetworkType::Udp4])
+        .with_include_loopback_candidate(true)
+        .build()
+}
+
+pub(super) fn configure(config: Option<Value>) -> Result<Option<SocketAddrV4>> {
     let Some(config) = config else {
         return Ok(None);
     };
@@ -29,9 +37,6 @@ pub(super) fn configure(
         proxy.ip().is_loopback() && proxy.port() != 0,
         "The RTC proxy must be local"
     );
-    settings.set_network_types(vec![NetworkType::Udp4]);
-    settings.set_include_loopback_candidate(true);
-    settings.set_ip_filter(Box::new(|ip| ip == LOCAL));
     Ok(Some(proxy))
 }
 
@@ -269,14 +274,13 @@ mod tests {
 
     #[test]
     fn configure_accepts_only_a_loopback_proxy() -> Result<()> {
-        let mut settings = SettingEngine::default();
-        assert_eq!(configure(&mut settings, None)?, None);
+        assert_eq!(configure(None)?, None);
         assert_eq!(
-            configure(&mut settings, Some(json!("127.0.0.1:8080")))?,
+            configure(Some(json!("127.0.0.1:8080")))?,
             Some("127.0.0.1:8080".parse()?)
         );
         for invalid in [json!("10.0.0.1:8080"), json!("127.0.0.1:0"), json!(8080)] {
-            assert!(configure(&mut SettingEngine::default(), Some(invalid)).is_err());
+            assert!(configure(Some(invalid)).is_err());
         }
         Ok(())
     }
@@ -383,6 +387,122 @@ mod tests {
             };
             let ((), _guard) = tokio::try_join!(peer, worker)?;
             Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    /// The whole proxy path on the real peer: the rewritten offer, CONNECT, RFC 4571 framing
+    /// and the loopback relay. The fake proxy forwards the service's public 443 target to a
+    /// TCP-only peer on loopback.
+    #[tokio::test]
+    async fn proxied_peer_reaches_a_tcp_only_service() -> Result<()> {
+        use crate::peer::{self, Events};
+        use rtc::ice::network_type::NetworkType;
+        use std::sync::{Arc, Mutex};
+        use webrtc::data_channel::DataChannelEvent;
+        use webrtc::peer_connection::{
+            PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+            RTCIceGatheringState, RTCSessionDescription,
+        };
+
+        struct Gathered(Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for Gathered {
+            async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+                if state == RTCIceGatheringState::Complete
+                    && let Some(done) = self.0.lock().unwrap().take()
+                {
+                    let _ = done.send(());
+                }
+            }
+        }
+
+        const FIRST: &str = r#"{"type":"session.created"}"#;
+        timeout(Duration::from_secs(15), async {
+            let (events, _tracks) = Events::new(|_| {});
+            events.set_http_proxy();
+            let local = peer::build(settings(), events.clone(), &UDP_ADDRS, &[]).await?;
+            let dc = local
+                .create_data_channel("", Some(peer::command_channel()))
+                .await?;
+            local
+                .set_local_description(local.create_offer(None).await?)
+                .await?;
+            timeout(Duration::from_secs(5), events.gathered()).await?;
+            let offer = local.local_description().await.context("offer")?;
+            let (wire, port) = active_offer(&offer.sdp)?;
+            assert!(!wire.contains("udp") && !wire.contains("UDP 1"), "{wire}");
+
+            let (gathered, done) = tokio::sync::oneshot::channel();
+            let service = PeerConnectionBuilder::new()
+                .with_setting_engine(
+                    SettingEngineBuilder::new()
+                        .with_include_loopback_candidate(true)
+                        .with_network_types(vec![NetworkType::Tcp4])
+                        .build(),
+                )
+                .with_handler(Arc::new(Gathered(Mutex::new(Some(gathered)))))
+                .with_udp_addrs(Vec::<String>::new())
+                .with_tcp_addrs(vec!["127.0.0.1:0".to_owned()])
+                .build()
+                .await?;
+            let channel = service
+                .create_data_channel("", Some(peer::command_channel()))
+                .await?;
+            service
+                .set_remote_description(RTCSessionDescription::offer(wire)?)
+                .await?;
+            service
+                .set_local_description(service.create_answer(None).await?)
+                .await?;
+            timeout(Duration::from_secs(5), done).await??;
+            let answer = service.local_description().await.context("answer")?.sdp;
+            let passive = answer
+                .lines()
+                .find(|line| line.starts_with("a=candidate:") && line.contains("tcptype passive"))
+                .context("service has no passive candidate")?;
+            let backend = passive
+                .split_ascii_whitespace()
+                .nth(5)
+                .context("port")?
+                .to_owned();
+            let public = answer.replace(&format!("127.0.0.1 {backend} "), "93.184.216.34 443 ");
+
+            let listener = TcpListener::bind((LOCAL, 0)).await?;
+            let proxy = SocketAddrV4::new(LOCAL, listener.local_addr()?.port());
+            let forwarder = tokio::spawn(async move {
+                let (mut client, _) = listener.accept().await?;
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(client.read_u8().await?);
+                }
+                assert!(header.starts_with(b"CONNECT 93.184.216.34:443 HTTP/1.1\r\n"));
+                let mut upstream = TcpStream::connect(format!("127.0.0.1:{backend}")).await?;
+                client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
+                tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+                anyhow::Ok(())
+            });
+
+            let (local_sdp, _relay) = start(proxy, port, &public).await?;
+            local
+                .set_remote_description(RTCSessionDescription::answer(local_sdp)?)
+                .await?;
+            while !matches!(
+                channel.poll().await.context("closed")?,
+                DataChannelEvent::OnOpen
+            ) {}
+            channel.send_text(FIRST).await?;
+            loop {
+                if let DataChannelEvent::OnMessage(message) = dc.poll().await.context("closed")? {
+                    assert_eq!(message.data.as_ref(), FIRST.as_bytes());
+                    break;
+                }
+            }
+            assert!(events.connected());
+            local.close().await?;
+            service.close().await?;
+            forwarder.abort();
+            anyhow::Ok(())
         })
         .await?
     }

@@ -51,7 +51,9 @@ In a live test the server answered `sendrecv` for the primary audio section and 
 
 A remote audio track and `sendrecv` SDP do not establish that speech was sent. The live voice tests received ink responses with zero incoming audio packets. A local loopback test independently verifies decoding and playback. `--speak-labels` is optional local synthesis.
 
-With webrtc-rs 0.17.4 the service can deliver `session.created` before the worker has opened its pre-negotiated channel. The SCTP receive loop then creates the stream as an inbound channel and local open fails with a duplicate stream error. Both [`scripts/prepare-deps.sh`](../scripts/prepare-deps.sh) and the Nix flake prepare `.deps/webrtc-sctp` with [a small client-specific patch](../reserve-stream-zero.patch) that reserves stream zero before the reader starts and hands it to the first local open. This depends on freefall always negotiating that stream out of band. The regression test sends a message and waits for its SCTP acknowledgment before opening the local data channel.
+The service can send `session.created` immediately after its side of the SCTP association is up, in the same burst as the end of the handshake. webrtc-rs 0.17 could deliver that message before the worker had opened its pre-negotiated channel, which required a private SCTP patch. webrtc-rs 0.21 opens negotiated channels when the association comes up and holds data received with the handshake until then. A regression test in `src/bin/freefall-rtc/main.rs` exchanges datagrams in memory between two sans-IO peers. In both SCTP roles, the simulated service sends `session.created` when its channel opens and the worker's channel must receive it.
+
+Answers can list passive ICE-TCP candidates (RFC 6544) alongside UDP. The native worker binds UDP sockets and TCP listeners on every interface and dials passive TCP candidates from the non-trickle answer. It can therefore connect when only the service's TCP candidates are reachable, as Chromium does. A loopback test strips the worker's own candidates from the offer and answers with TCP candidates only.
 
 ## Input and visual replies
 

@@ -486,7 +486,7 @@ instructions = "Keep track of milestones. Check the screen before declaring succ
 
 ### Native WebRTC through a local HTTP proxy
 
-If your network blocks UDP and you have a local HTTP CONNECT proxy, point the native peer at its loopback address with `--rtc-http-proxy`, `rtc_http_proxy` in `config.toml`, or `FREEFALL_RTC_HTTP_PROXY` (the flag overrides the variable, which overrides the file). Set `HTTPS_PROXY` separately for signaling. This example assumes a proxy listening on port 8080.
+The native peer connects directly over UDP or ICE-TCP. If your network only allows outbound connections through a local HTTP CONNECT proxy, point the native peer at its loopback address with `--rtc-http-proxy`, `rtc_http_proxy` in `config.toml`, or `FREEFALL_RTC_HTTP_PROXY` (the flag overrides the variable, which overrides the file). Set `HTTPS_PROXY` separately for signaling. This example assumes a proxy listening on port 8080.
 
 ```sh
 HTTPS_PROXY=http://127.0.0.1:8080 freefall --mode linux --bar --rtc-http-proxy 127.0.0.1:8080
@@ -496,7 +496,7 @@ HTTPS_PROXY=http://127.0.0.1:8080 freefall --mode linux --bar --rtc-http-proxy 1
 rtc_http_proxy = "127.0.0.1:8080"
 ```
 
-The native Rust peer connects to a passive ICE-TCP candidate on port 443. It requires a public IPv4 candidate and a loopback proxy that accepts CONNECT without authentication. A missing candidate or refused tunnel stops the connection without falling back to direct UDP. Leave the setting unset for normal native UDP behavior. The Chrome peer and Android app use separate transports and ignore it.
+The native Rust peer connects to a passive ICE-TCP candidate on port 443. It requires a public IPv4 candidate and a loopback proxy that accepts CONNECT without authentication. A missing candidate or refused tunnel stops the connection without falling back to direct UDP. Leave the setting unset for direct connections. The Chrome peer and Android app use separate transports and ignore it.
 
 ## Diagnostics, authentication, and tracing
 

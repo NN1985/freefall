@@ -111,7 +111,7 @@ pub struct IceTracker {
 }
 
 impl IceTracker {
-    /// ICE-TCP runs through a local HTTP CONNECT proxy, so UDP-only hints do not apply.
+    /// ICE-TCP runs through a local HTTP CONNECT proxy, so direct-connection hints do not apply.
     pub fn set_http_proxy(&mut self) {
         self.http_proxy = true;
     }
@@ -179,11 +179,11 @@ impl IceTracker {
         if self.remote.has_tcp_passive {
             if self.remote.has_udp {
                 Some(
-                    "remote offered UDP and passive TCP candidates, but the native peer currently uses UDP only; if UDP is blocked on this network, try --ui (Chromium transport)",
+                    "remote offered UDP and passive TCP candidates, but neither path connected; if a proxy or firewall blocks direct connections, try --ui (Chromium transport)",
                 )
             } else {
                 Some(
-                    "remote offered passive TCP candidates without UDP, and the native peer currently uses UDP only; try --ui (Chromium transport)",
+                    "remote offered passive TCP candidates without UDP, but the TCP path did not connect; if a proxy or firewall blocks direct connections, try --ui (Chromium transport)",
                 )
             }
         } else if !self.remote.has_udp {
@@ -347,7 +347,7 @@ mod tests {
             tracker.format_startup_error("No session.created message within 8 seconds");
         assert!(timeout_msg.contains("last ICE state: checking"));
         assert!(timeout_msg.contains("UDP and passive TCP"));
-        assert!(timeout_msg.contains("UDP only"));
+        assert!(timeout_msg.contains("neither path connected"));
         assert!(timeout_msg.contains("--ui"));
         assert!(timeout_msg.contains("Chromium"));
 
@@ -401,14 +401,14 @@ mod tests {
             Some("[RTC] ICE failed")
         );
 
-        // Through the HTTP proxy, the UDP-only hint would point the user the wrong way.
+        // Through the HTTP proxy, the direct-connection hint would point the user the wrong way.
         let mut proxied = IceTracker::default();
         proxied.set_http_proxy();
         proxied.record_remote_sdp(tcp_only);
         assert_eq!(proxied.update_state(IceState::Checking), None);
         let proxied_msg = proxied.startup_diagnostic().unwrap();
         assert!(proxied_msg.contains("RTC HTTP proxy"));
-        assert!(!proxied_msg.contains("UDP only"));
+        assert!(!proxied_msg.contains("--ui"));
 
         // Before remote SDP arrives, startup error stays untouched.
         let empty_tracker = IceTracker::default();

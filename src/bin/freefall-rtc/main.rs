@@ -4,12 +4,10 @@
 
 mod audio;
 mod http_proxy;
+mod peer;
 
 use std::io::{self, Read, Write};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -17,30 +15,17 @@ use bytes::Bytes;
 use freefall::frame::{
     IncomingPacket, MAX_MEDIA_PACKET_SIZE, RawFrameRef, RawPixelFormat, classify_packet,
 };
-use freefall::ice::{IceState, IceTracker};
 use jpeg_decoder::{Decoder, PixelFormat};
 use openh264::OpenH264API;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Profile};
 use openh264::formats::{RgbSliceU8, YUVBuffer, YUVSlices, YUVSource};
+use rtc::rtp_transceiver::RTCRtpTransceiverDirection;
 use serde_json::{Value, json};
 use tokio::time;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine};
-use webrtc::api::{API, APIBuilder, setting_engine::SettingEngine};
-use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
-use webrtc::data_channel::data_channel_state::RTCDataChannelState;
-use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
-use webrtc::interceptor::registry::Registry;
-use webrtc::media::Sample;
-use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
-use webrtc::rtp_transceiver::rtp_codec::{
-    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
-};
-use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
-use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::peer_connection::{RTCSessionDescription, SettingEngine};
+
+use peer::{Events, Peer, SampleTrack};
 
 fn send(value: Value) {
     let _ = writeln!(io::stdout().lock(), "{value}");
@@ -48,37 +33,6 @@ fn send(value: Value) {
 
 fn log(message: impl AsRef<str>) {
     send(json!({"kind":"log", "message":message.as_ref()}));
-}
-
-fn emit_after_offer_with(offer_sent: &AtomicBool, event: Value, emit: impl FnOnce(Value)) {
-    if offer_sent.load(Ordering::Acquire) {
-        emit(event);
-    }
-}
-
-fn emit_after_offer(offer_sent: &AtomicBool, event: Value) {
-    emit_after_offer_with(offer_sent, event, send);
-}
-
-fn map_ice_state(state: RTCIceConnectionState) -> Option<IceState> {
-    match state {
-        RTCIceConnectionState::New => Some(IceState::New),
-        RTCIceConnectionState::Checking => Some(IceState::Checking),
-        RTCIceConnectionState::Connected => Some(IceState::Connected),
-        RTCIceConnectionState::Completed => Some(IceState::Completed),
-        RTCIceConnectionState::Disconnected => Some(IceState::Disconnected),
-        RTCIceConnectionState::Failed => Some(IceState::Failed),
-        RTCIceConnectionState::Closed => Some(IceState::Closed),
-        RTCIceConnectionState::Unspecified => None,
-    }
-}
-
-fn ice_state_events(tracker: &mut IceTracker, state: IceState) -> Vec<Value> {
-    let mut events = vec![json!({"kind":"ice_state", "state":state.as_str()})];
-    if let Some(diagnostic) = tracker.update_state(state) {
-        events.push(json!({"kind":"log", "message":diagnostic}));
-    }
-    events
 }
 
 fn read_message(reader: &mut impl Read) -> Result<Option<Vec<u8>>> {
@@ -274,101 +228,47 @@ impl FrameEncoder {
     }
 }
 
-async fn add_track(
-    pc: &RTCPeerConnection,
-    codec: RTCRtpCodecCapability,
-    id: &str,
-    direction: RTCRtpTransceiverDirection,
-) -> Result<Arc<TrackLocalStaticSample>> {
-    let track = Arc::new(TrackLocalStaticSample::new(
-        codec,
-        id.to_owned(),
-        if id == "system-audio" {
-            "freefall-system"
-        } else {
-            "freefall"
+/// Forward command channel events to the parent as JSON lines.
+fn forward_channel(dc: Arc<dyn DataChannel>, emit: impl Fn(Value) + Send + 'static) {
+    let note = |message: &str| json!({"kind":"log", "message":message});
+    tokio::spawn(async move {
+        while let Some(event) = dc.poll().await {
+            match event {
+                DataChannelEvent::OnOpen => emit(json!({"kind":"dc_open"})),
+                DataChannelEvent::OnClose => emit(json!({"kind":"dc_closed"})),
+                DataChannelEvent::OnMessage(msg) => emit(match std::str::from_utf8(&msg.data) {
+                    Ok(raw) => json!({"kind":"dc_recv","raw":raw}),
+                    Err(_) => note("[RTC] Ignored non-UTF8 data channel message"),
+                }),
+                DataChannelEvent::OnError => emit(note("[RTC] Channel error")),
+                _ => {}
+            }
         }
-        .into(),
-    ));
-    let tx = pc
-        .add_transceiver_from_track(
-            track.clone(),
-            Some(RTCRtpTransceiverInit {
-                direction,
-                send_encodings: vec![],
-            }),
-        )
-        .await?;
-    let sender = tx.sender().await;
-    tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
-    Ok(track)
+    });
 }
 
 async fn run(
-    pc: &RTCPeerConnection,
-    opus: RTCRtpCodecCapability,
-    h264: RTCRtpCodecCapability,
+    pc: &Peer,
+    events: &Events,
     sound: &mut audio::Audio,
     proxy: Option<std::net::SocketAddrV4>,
 ) -> Result<()> {
-    let audio = sound.add_tracks(pc, opus).await?;
-    let video = add_track(pc, h264, "screen", RTCRtpTransceiverDirection::Sendonly).await?;
+    let audio = sound.add_tracks(pc).await?;
+    let video = SampleTrack::add(
+        pc,
+        peer::h264(),
+        "screen",
+        RTCRtpTransceiverDirection::Sendonly,
+    )
+    .await?;
     let dc = pc
-        .create_data_channel(
-            "",
-            Some(RTCDataChannelInit {
-                negotiated: Some(0),
-                ordered: Some(true),
-                ..Default::default()
-            }),
-        )
+        .create_data_channel("", Some(peer::command_channel()))
         .await?;
-    dc.on_open(Box::new(|| {
-        Box::pin(async {
-            send(json!({"kind":"dc_open"}));
-        })
-    }));
-    dc.on_close(Box::new(|| {
-        Box::pin(async {
-            send(json!({"kind":"dc_closed"}));
-        })
-    }));
-    dc.on_message(Box::new(|msg| {
-        Box::pin(async move {
-            match std::str::from_utf8(&msg.data) {
-                Ok(raw) => send(json!({"kind":"dc_recv","raw":raw})),
-                Err(_) => log("[RTC] Ignored non-UTF8 data channel message"),
-            }
-        })
-    }));
-    dc.on_error(Box::new(|err| {
-        Box::pin(async move {
-            log(format!("[RTC] Channel error: {err}"));
-        })
-    }));
-    let offer_sent = Arc::new(AtomicBool::new(false));
-    let ice = Arc::new(Mutex::new(IceTracker::default()));
-    if proxy.is_some() {
-        ice.lock().unwrap().set_http_proxy();
-    }
-    let offer_sent_for_pc = Arc::clone(&offer_sent);
-    pc.on_peer_connection_state_change(Box::new(move |state| {
-        let offer_sent = Arc::clone(&offer_sent_for_pc);
-        Box::pin(async move {
-            emit_after_offer(
-                &offer_sent,
-                json!({"kind":"log", "message":format!("[RTC] {state}")}),
-            );
-            if state == RTCPeerConnectionState::Failed {
-                emit_after_offer(&offer_sent, json!({"kind":"dc_closed"}));
-            }
-        })
-    }));
+    forward_channel(Arc::clone(&dc), send);
 
-    let mut gathering = pc.gathering_complete_promise().await;
     pc.set_local_description(pc.create_offer(None).await?)
         .await?;
-    time::timeout(Duration::from_secs(5), gathering.recv()).await?;
+    time::timeout(Duration::from_secs(5), events.gathered()).await?;
     let offer = pc
         .local_description()
         .await
@@ -380,12 +280,12 @@ async fn run(
         (offer.sdp, None)
     };
     send(json!({"kind":"offer","sdp":wire_offer}));
-    offer_sent.store(true, Ordering::Release);
+    events.mark_offer_sent();
     let mut reader = io::stdin().lock();
     let answer: Value =
         serde_json::from_slice(&read_message(&mut reader)?.context("missing answer")?)?;
     let sdp = answer["sdp"].as_str().context("expected SDP answer")?;
-    ice.lock().unwrap().record_remote_sdp(sdp);
+    events.record_remote_sdp(sdp);
     let (sdp, _relay) = if let Some((proxy, port)) = tunnel {
         match http_proxy::start(proxy, port, sdp).await {
             Ok((local_sdp, job)) => (local_sdp, Some(job)),
@@ -406,43 +306,35 @@ async fn run(
             return Ok(());
         }
     };
-    let ice_for_cb = Arc::clone(&ice);
-    let offer_sent_for_ice = Arc::clone(&offer_sent);
-    pc.on_ice_connection_state_change(Box::new(move |state| {
-        let ice = Arc::clone(&ice_for_cb);
-        let offer_sent = Arc::clone(&offer_sent_for_ice);
-        Box::pin(async move {
-            if let Some(ice_state) = map_ice_state(state) {
-                let events = ice_state_events(&mut ice.lock().unwrap(), ice_state);
-                for event in events {
-                    emit_after_offer(&offer_sent, event);
-                }
-            }
-        })
-    }));
     pc.set_remote_description(answer).await?;
 
     let mut encoder = FrameEncoder::new()?;
     let mut previous = Instant::now();
     let mut last_report = previous;
     let mut frames = 0u64;
-    sound.start(audio, dc.clone());
+    sound.start(audio, Arc::clone(&dc));
     while let Some(packet) = read_message(&mut reader)? {
         match classify_packet(&packet)? {
             IncomingPacket::Jpeg(_) | IncomingPacket::Raw(_) | IncomingPacket::Repeat => {
                 encoder.ingest(packet)?;
                 // RTP can start as soon as DTLS is ready, independently of the SCTP handshake.
-                if pc.connection_state() != RTCPeerConnectionState::Connected {
+                if !events.connected() {
                     continue;
                 }
-                if dc.ready_state() == RTCDataChannelState::Connecting
-                    && last_report.elapsed() > Duration::from_secs(1)
+                if matches!(
+                    dc.ready_state().await,
+                    Ok(rtc::data_channel::RTCDataChannelState::Connecting)
+                ) && last_report.elapsed() > Duration::from_secs(1)
                 {
                     last_report = Instant::now();
-                    log(format!(
-                        "[RTC] Waiting for data channel, SCTP {}",
-                        pc.sctp().state()
-                    ));
+                    let sctp = match pc.sctp().await {
+                        Some(sctp) => sctp
+                            .state()
+                            .await
+                            .map_or_else(|e| e.to_string(), |state| state.to_string()),
+                        None => "unavailable".to_owned(),
+                    };
+                    log(format!("[RTC] Waiting for data channel, SCTP {sctp}"));
                 }
                 let data = encoder.encode_current()?;
                 let now = Instant::now();
@@ -450,13 +342,7 @@ async fn run(
                     (now - previous).clamp(Duration::from_millis(1), Duration::from_millis(250));
                 previous = now;
                 if !data.is_empty() {
-                    video
-                        .write_sample(&Sample {
-                            data,
-                            duration,
-                            ..Default::default()
-                        })
-                        .await?;
+                    video.write(data, duration).await?;
                     frames += 1;
                     if frames == 1 || frames.is_multiple_of(50) {
                         log(format!("[RTC] Sent {frames} H.264 frames"));
@@ -467,7 +353,7 @@ async fn run(
                 let msg: Value = serde_json::from_slice(json)?;
                 match msg["kind"].as_str() {
                     Some("dc_send") => {
-                        dc.send_text(msg["event"].to_string()).await?;
+                        dc.send_text(&msg["event"].to_string()).await?;
                     }
                     Some("mic") => sound.set_mic(msg["enabled"].as_bool().context("mic.enabled")?),
                     _ => bail!("unknown parent message"),
@@ -476,44 +362,6 @@ async fn run(
         }
     }
     Ok(())
-}
-
-fn rtc_api(settings: SettingEngine) -> Result<(API, RTCRtpCodecCapability, RTCRtpCodecCapability)> {
-    let mut media = MediaEngine::default();
-    let opus = RTCRtpCodecCapability {
-        mime_type: MIME_TYPE_OPUS.into(),
-        clock_rate: 48_000,
-        channels: 2,
-        sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),
-        ..Default::default()
-    };
-    let h264 = RTCRtpCodecCapability {
-        mime_type: MIME_TYPE_H264.into(),
-        clock_rate: 90_000,
-        sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
-            .into(),
-        ..Default::default()
-    };
-    for (kind, payload_type, capability) in [
-        (RTPCodecType::Audio, 111, opus.clone()),
-        (RTPCodecType::Video, 102, h264.clone()),
-    ] {
-        media.register_codec(
-            RTCRtpCodecParameters {
-                capability,
-                payload_type,
-                ..Default::default()
-            },
-            kind,
-        )?;
-    }
-    let registry = register_default_interceptors(Registry::new(), &mut media)?;
-    let api = APIBuilder::new()
-        .with_media_engine(media)
-        .with_setting_engine(settings)
-        .with_interceptor_registry(registry)
-        .build();
-    Ok((api, opus, h264))
 }
 
 #[tokio::main(worker_threads = 3)]
@@ -526,12 +374,28 @@ async fn main() -> Result<()> {
         .remove("http_proxy");
     let options: audio::Options = serde_json::from_value(config)?;
     let mut sound = audio::Audio::open(&options)?;
-    let mut settings = SettingEngine::default();
-    let proxy = http_proxy::configure(&mut settings, proxy_config)?;
-    let (api, opus, h264) = rtc_api(settings)?;
-    let pc = api.new_peer_connection(Default::default()).await?;
-    sound.receive(&pc);
-    let result = run(&pc, opus, h264, &mut sound, proxy).await;
+    let proxy = http_proxy::configure(proxy_config)?;
+    let (events, tracks) = Events::new(send);
+    let pc = if proxy.is_some() {
+        events.set_http_proxy();
+        peer::build(
+            http_proxy::settings(),
+            events.clone(),
+            &http_proxy::UDP_ADDRS,
+            &[],
+        )
+        .await?
+    } else {
+        peer::build(
+            SettingEngine::default(),
+            events.clone(),
+            &peer::ANY_ADDRS,
+            &peer::ANY_ADDRS,
+        )
+        .await?
+    };
+    sound.receive(tracks);
+    let result = run(&pc, &events, &mut sound, proxy).await;
     sound.finish().await?;
     pc.close().await?;
     result
@@ -543,58 +407,312 @@ mod tests {
     use freefall::frame::{REPEAT_FRAME_MAGIC, VideoFrame};
     use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
 
-    #[tokio::test]
-    async fn session_created_can_arrive_before_the_local_channel_opens() -> Result<()> {
-        use webrtc::data::data_channel::{Config as ChannelConfig, DataChannel};
-        use webrtc::sctp::association::{Association, Config};
-        use webrtc::sctp::chunk::chunk_payload_data::PayloadProtocolIdentifier;
-        use webrtc::util::conn::conn_pipe::pipe;
+    use freefall::ice::{IceState, IceTracker};
+    use peer::{ice_state_events, map_ice_state};
+    use std::sync::Mutex;
+    use webrtc::peer_connection::{PeerConnectionBuilder, RTCIceConnectionState};
 
-        let config = |net_conn| Config {
-            net_conn,
-            max_receive_buffer_size: 0,
-            max_message_size: 65536,
-            mtu: 0,
-            name: String::new(),
-            local_port: 5000,
-            remote_port: 5000,
+    const SESSION_CREATED: &str = r#"{"type":"session.created"}"#;
+
+    /// Sans-IO peers exchanging datagrams in memory. Each turn a peer reads everything that
+    /// reached it before polling events, which is how the async driver drains bursts: the
+    /// service's first message can arrive in the same sweep as the end of the SCTP handshake.
+    mod sansio {
+        use anyhow::Result;
+        use rtc::data_channel::RTCDataChannelInit;
+        use rtc::peer_connection::configuration::RTCConfigurationBuilder;
+        use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+        use rtc::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
+        use rtc::peer_connection::message::RTCMessage;
+        use rtc::peer_connection::transport::{
+            CandidateConfig, CandidateHostConfig, RTCDtlsRole, RTCIceCandidate,
         };
-        time::timeout(Duration::from_secs(3), async {
-            let (a, b) = pipe();
-            let (local, remote) = tokio::try_join!(
-                Association::client(config(Arc::new(a))),
-                Association::server(config(Arc::new(b))),
-            )?;
-            let local = Arc::new(local);
-            let stream = remote
-                .open_stream(0, PayloadProtocolIdentifier::String)
-                .await?;
-            let first = Bytes::from_static(br#"{"type":"session.created"}"#);
-            stream.write(&first).await?;
-            // Leave the local channel unopened until the peer's first message has been acknowledged.
-            while stream.buffered_amount() > 0 {
-                time::sleep(Duration::from_millis(5)).await;
+        use rtc::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
+        use rtc::sansio::Protocol;
+        use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
+        use std::net::SocketAddr;
+        use std::time::Instant;
+
+        pub struct Peer {
+            pub pc: RTCPeerConnection,
+            pub addr: SocketAddr,
+            inbox: Vec<TaggedBytesMut>,
+            pub opened: bool,
+            first: Option<&'static str>,
+            pub received: Vec<String>,
+        }
+
+        impl Peer {
+            pub fn new(
+                addr: &str,
+                answering_dtls_role: RTCDtlsRole,
+                label: &str,
+                init: RTCDataChannelInit,
+                first: Option<&'static str>,
+                now: Instant,
+            ) -> Result<Self> {
+                let addr: SocketAddr = addr.parse()?;
+                let mut pc = RTCPeerConnectionBuilder::new()
+                    .with_configuration(RTCConfigurationBuilder::new().build())
+                    .with_setting_engine(
+                        SettingEngineBuilder::new()
+                            .with_answering_dtls_role(answering_dtls_role)
+                            .build(),
+                    )
+                    .build(now)?;
+                let host = CandidateHostConfig {
+                    base_config: CandidateConfig {
+                        network: "udp".to_owned(),
+                        address: addr.ip().to_string(),
+                        port: addr.port(),
+                        component: 1,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .new_candidate_host()?;
+                pc.add_local_candidate(RTCIceCandidate::from(&host).to_json()?)?;
+                pc.create_data_channel(label, Some(init))?;
+                Ok(Self {
+                    pc,
+                    addr,
+                    inbox: Vec::new(),
+                    opened: false,
+                    first,
+                    received: Vec::new(),
+                })
             }
-            let cfg = ChannelConfig {
-                negotiated: true,
-                ..Default::default()
-            };
-            let dc = DataChannel::dial(&local, 0, cfg).await?;
-            let mut buf = [0u8; 128];
-            let (n, text) = dc.read_message(&mut buf).await?.context("early EOF")?;
-            assert!(text);
-            assert_eq!(&buf[..n], first.as_ref());
-            assert!(
-                local
-                    .open_stream(0, PayloadProtocolIdentifier::Binary)
-                    .await
-                    .is_err()
-            );
-            remote.close().await?;
-            local.close().await?;
-            Ok(())
+
+            pub fn idle(&self) -> bool {
+                self.inbox.is_empty()
+            }
+
+            pub fn turn(&mut self, now: Instant) -> Result<Vec<TaggedBytesMut>> {
+                for datagram in self.inbox.drain(..) {
+                    self.pc.handle_read(datagram)?;
+                }
+                while let Some(event) = self.pc.poll_event() {
+                    if let RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(id)) =
+                        event
+                    {
+                        self.opened = true;
+                        if let Some(first) = self.first {
+                            self.pc
+                                .data_channel(id)
+                                .expect("open channel")
+                                .send_text(now, first)?;
+                        }
+                    }
+                }
+                while let Some(read) = self.pc.poll_read() {
+                    if let RTCMessage::DataChannelMessage(_, message) = read.message {
+                        self.received
+                            .push(String::from_utf8_lossy(&message.data).into_owned());
+                    }
+                }
+                let mut written = Vec::new();
+                while let Some(datagram) = self.pc.poll_write() {
+                    written.push(datagram);
+                }
+                Ok(written)
+            }
+
+            pub fn deliver(
+                &mut self,
+                from: SocketAddr,
+                datagrams: Vec<TaggedBytesMut>,
+                now: Instant,
+            ) {
+                for datagram in datagrams {
+                    self.inbox.push(TaggedBytesMut {
+                        now,
+                        transport: TransportContext {
+                            local_addr: self.addr,
+                            peer_addr: from,
+                            ecn: None,
+                            transport_protocol: TransportProtocol::UDP,
+                        },
+                        message: datagram.message,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Retained across dependency updates: freefall must not lose `session.created` when the
+    /// service sends it the moment its side of the pre-negotiated channel opens, whichever
+    /// side ends up as the SCTP client.
+    #[test]
+    fn session_created_sent_with_the_sctp_handshake_reaches_the_command_channel() -> Result<()> {
+        use rtc::peer_connection::transport::RTCDtlsRole;
+        use rtc::sansio::Protocol;
+        for service_role in [RTCDtlsRole::Client, RTCDtlsRole::Server] {
+            let start = Instant::now();
+            let mut now = start;
+            let mut client = sansio::Peer::new(
+                "127.0.0.1:50000",
+                RTCDtlsRole::Server,
+                "",
+                peer::command_channel(),
+                None,
+                now,
+            )?;
+            let mut service = sansio::Peer::new(
+                "127.0.0.1:50001",
+                service_role,
+                "",
+                peer::command_channel(),
+                Some(SESSION_CREATED),
+                now,
+            )?;
+            let offer = client.pc.create_offer(None)?;
+            client.pc.set_local_description(now, offer.clone())?;
+            service.pc.set_remote_description(now, offer)?;
+            let answer = service.pc.create_answer(None)?;
+            service.pc.set_local_description(now, answer.clone())?;
+            client.pc.set_remote_description(now, answer)?;
+
+            for _ in 0..10_000 {
+                if !client.received.is_empty() || now - start > Duration::from_secs(30) {
+                    break;
+                }
+                let written = client.turn(now)?;
+                service.deliver(client.addr, written, now);
+                let written = service.turn(now)?;
+                client.deliver(service.addr, written, now);
+                if client.idle() && service.idle() {
+                    let Some(next) = [client.pc.poll_timeout(), service.pc.poll_timeout()]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                    else {
+                        break;
+                    };
+                    now = now.max(next);
+                    client.pc.handle_timeout(now)?;
+                    service.pc.handle_timeout(now)?;
+                }
+            }
+            assert!(client.opened && service.opened, "{service_role:?}");
+            assert_eq!(client.received, [SESSION_CREATED], "{service_role:?}");
+            client.pc.close()?;
+            service.pc.close()?;
+        }
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct Remote {
+        gathering: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl webrtc::peer_connection::PeerConnectionEventHandler for Remote {
+        async fn on_ice_gathering_state_change(
+            &self,
+            state: webrtc::peer_connection::RTCIceGatheringState,
+        ) {
+            if state == webrtc::peer_connection::RTCIceGatheringState::Complete
+                && let Some(done) = self.gathering.lock().unwrap().take()
+            {
+                let _ = done.send(());
+            }
+        }
+    }
+
+    fn without_candidates(sdp: &str) -> String {
+        sdp.split_inclusive('\n')
+            .filter(|line| !line.starts_with("a=candidate:"))
+            .collect()
+    }
+
+    /// Issue #63: the service may only be reachable through its passive ICE-TCP candidates,
+    /// listed in a non-trickle answer. The native peer has to dial them itself.
+    #[tokio::test]
+    async fn native_peer_dials_passive_tcp_candidates_from_the_answer() -> Result<()> {
+        use rtc::ice::network_type::NetworkType;
+        use webrtc::peer_connection::{PeerConnection, SettingEngineBuilder};
+        let emitted = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&emitted);
+        let (events, _tracks) = Events::new(|_| {});
+        let local = peer::build(
+            SettingEngineBuilder::new()
+                .with_include_loopback_candidate(true)
+                .build(),
+            events.clone(),
+            &["127.0.0.1:0"],
+            &["127.0.0.1:0"],
+        )
+        .await?;
+        let dc = local
+            .create_data_channel("", Some(peer::command_channel()))
+            .await?;
+        forward_channel(dc, move |v| sink.lock().unwrap().push(v));
+        local
+            .set_local_description(local.create_offer(None).await?)
+            .await?;
+        time::timeout(Duration::from_secs(5), events.gathered()).await?;
+        let offer = local.local_description().await.context("offer")?;
+        // The service cannot reach the client's host candidates.
+        let offer = RTCSessionDescription::offer(without_candidates(&offer.sdp))?;
+
+        let (gathered, done) = tokio::sync::oneshot::channel();
+        let handler = Arc::new(Remote {
+            gathering: Mutex::new(Some(gathered)),
+        });
+        let remote = PeerConnectionBuilder::new()
+            .with_setting_engine(
+                SettingEngineBuilder::new()
+                    .with_include_loopback_candidate(true)
+                    .with_network_types(vec![NetworkType::Tcp4])
+                    .build(),
+            )
+            .with_handler(handler)
+            .with_udp_addrs(Vec::<String>::new())
+            .with_tcp_addrs(vec!["127.0.0.1:0".to_owned()])
+            .build()
+            .await?;
+        let service = remote
+            .create_data_channel("", Some(peer::command_channel()))
+            .await?;
+        remote.set_remote_description(offer).await?;
+        remote
+            .set_local_description(remote.create_answer(None).await?)
+            .await?;
+        time::timeout(Duration::from_secs(5), done).await??;
+        let answer = remote.local_description().await.context("answer")?;
+        let candidates: Vec<_> = answer
+            .sdp
+            .lines()
+            .filter(|line| line.starts_with("a=candidate:"))
+            .collect();
+        assert!(
+            candidates.iter().all(|c| c.contains(" tcp "))
+                && candidates.iter().any(|c| c.contains("tcptype passive")),
+            "{candidates:?}"
+        );
+        local.set_remote_description(answer).await?;
+
+        time::timeout(Duration::from_secs(10), async {
+            while !matches!(
+                service.poll().await.context("service channel closed")?,
+                DataChannelEvent::OnOpen
+            ) {}
+            service.send_text(SESSION_CREATED).await?;
+            while !emitted
+                .lock()
+                .unwrap()
+                .contains(&json!({"kind":"dc_recv","raw":SESSION_CREATED}))
+            {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+            anyhow::Ok(())
         })
-        .await?
+        .await??;
+        assert!(events.connected());
+        local.close().await?;
+        remote.close().await?;
+        Ok(())
     }
 
     fn framed(payload: &[u8]) -> Vec<u8> {
@@ -872,67 +990,53 @@ mod tests {
         assert_eq!(failed[1]["kind"], "log");
         let msg = failed[1]["message"].as_str().unwrap();
         assert!(msg.starts_with("[RTC] ICE failed"));
-        assert!(msg.contains("UDP only"));
+        assert!(msg.contains("neither path connected"));
         assert!(msg.contains("--ui"));
         assert!(msg.contains("Chromium"));
     }
 
     #[tokio::test]
     async fn offer_first_framing_suppresses_callbacks_until_offer_is_emitted() -> Result<()> {
+        use webrtc::peer_connection::{PeerConnectionEventHandler, RTCPeerConnectionState};
         let emitted = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let offer_sent = Arc::new(AtomicBool::new(false));
-        let (api, _, h264) = rtc_api(SettingEngine::default())?;
-        let pc = api.new_peer_connection(Default::default()).await?;
-        let _video = add_track(&pc, h264, "screen", RTCRtpTransceiverDirection::Sendonly).await?;
+        let sink = Arc::clone(&emitted);
+        let (events, _tracks) = Events::new(move |v| sink.lock().unwrap().push(v));
+        let pc = peer::build(
+            SettingEngine::default(),
+            events.clone(),
+            &["127.0.0.1:0"],
+            &[],
+        )
+        .await?;
+        let _video = SampleTrack::add(
+            &pc,
+            peer::h264(),
+            "screen",
+            RTCRtpTransceiverDirection::Sendonly,
+        )
+        .await?;
 
-        let emitted_cb = Arc::clone(&emitted);
-        let offer_sent_cb = Arc::clone(&offer_sent);
-        pc.on_peer_connection_state_change(Box::new(move |state| {
-            let emitted = Arc::clone(&emitted_cb);
-            let offer_sent = Arc::clone(&offer_sent_cb);
-            Box::pin(async move {
-                emit_after_offer_with(
-                    &offer_sent,
-                    json!({"kind": "log", "message": format!("[RTC] {state}")}),
-                    |v| emitted.lock().unwrap().push(v),
-                );
-            })
-        }));
-
-        // Even if a pre-offer callback fires before offer is sent, nothing is emitted.
-        emit_after_offer_with(
-            &offer_sent,
-            json!({"kind": "log", "message": "[RTC] early"}),
-            |v| emitted.lock().unwrap().push(v),
-        );
-        assert!(emitted.lock().unwrap().is_empty());
-
-        let mut gathering = pc.gathering_complete_promise().await;
+        events
+            .on_connection_state_change(RTCPeerConnectionState::Connecting)
+            .await;
+        events
+            .on_ice_connection_state_change(RTCIceConnectionState::Checking)
+            .await;
         pc.set_local_description(pc.create_offer(None).await?)
             .await?;
-        let _ = time::timeout(Duration::from_secs(5), gathering.recv()).await;
-        let offer = pc
-            .local_description()
-            .await
-            .context("missing local offer")?;
+        time::timeout(Duration::from_secs(5), events.gathered()).await?;
+        assert!(pc.local_description().await.is_some());
+        assert!(emitted.lock().unwrap().is_empty());
 
-        emitted
-            .lock()
-            .unwrap()
-            .push(json!({"kind": "offer", "sdp": offer.sdp}));
-        offer_sent.store(true, Ordering::Release);
-
-        // Post-offer ICE state events are allowed through after the offer line.
-        let mut tracker = IceTracker::default();
-        for event in ice_state_events(&mut tracker, IceState::Checking) {
-            emit_after_offer_with(&offer_sent, event, |v| emitted.lock().unwrap().push(v));
-        }
-
+        events.mark_offer_sent();
+        events
+            .on_ice_connection_state_change(RTCIceConnectionState::Checking)
+            .await;
         pc.close().await?;
 
         let lines = emitted.lock().unwrap();
-        assert_eq!(lines[0]["kind"], "offer");
-        assert!(lines[1..].iter().any(|v| v["kind"] == "ice_state"));
+        assert_eq!(lines[0], json!({"kind": "ice_state", "state": "checking"}));
+        assert!(!lines.iter().any(|v| v["message"] == "[RTC] connecting"));
         Ok(())
     }
 }
