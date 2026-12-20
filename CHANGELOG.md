@@ -2,6 +2,15 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.13.2]
+
+### Added
+- Opt-in ICE-TCP for the native peer through a local HTTP CONNECT proxy, configured with `--rtc-http-proxy`, `FREEFALL_RTC_HTTP_PROXY` or `rtc_http_proxy` in `config.toml` (preserved by bar Settings). A clean tunnel close now ends the session gracefully instead of failing.
+
+### Fixed
+- Stopped sending the stale pinned `oai-client-version` header on every platform (Linux, Windows, macOS and Android), which the Skydive offer endpoint now rejects with HTTP 403. Clients identify as `Freefall/<version> (<os>) SkydiveEvents/1`.
+- Kept update checks working past the anonymous GitHub API rate limit: requests use `GH_TOKEN`/`GITHUB_TOKEN` when set, fall back to the `releases/latest` redirect and the release's `SHA256SUMS`, and rate-limit errors now say so with a wait time instead of a bare HTTP 403.
+
 ## [0.13.1]
 
 ### Improved

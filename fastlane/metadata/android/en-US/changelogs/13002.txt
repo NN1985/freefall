@@ -1,0 +1,2 @@
+* Added: Opt-in ICE-TCP for the native peer through a local HTTP CONNECT proxy, configured with `--rtc-http-proxy`, `FREEFALL_RTC_HTTP_PROXY` or `rtc_http_proxy` in `config.toml` (preserved by bar Settings). A clean tunnel close now ends the session gracefully instead of failing.
+* ...see CHANGELOG.md for the rest.
