@@ -53,16 +53,6 @@ const STATUS_APP_SERVER_TIMEOUT: Duration = Duration::from_secs(2);
 const BROWSER_LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DEVICE_APPROVAL_WINDOW_SECS: u64 = 15 * 60;
 const REFRESH_MARGIN_SECS: u64 = 120;
-#[cfg(target_os = "linux")]
-const USER_AGENT: &str = concat!(
-    "Freefall/",
-    env!("CARGO_PKG_VERSION"),
-    " (linux) SkydiveEvents/1"
-);
-#[cfg(not(target_os = "linux"))]
-const CLIENT_VERSION: &str = "26.1213.1002518";
-#[cfg(not(target_os = "linux"))]
-const USER_AGENT: &str = "Skydive/1.0 (macOS) SkydiveEvents/1";
 
 static REFRESH_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 
@@ -288,19 +278,19 @@ impl Credentials {
                 .map_err(|_| anyhow!("Account ID contains invalid HTTP header characters"))?;
             headers.insert("chatgpt-account-id", value);
         }
-        // The reference macOS build number does not describe a Linux installation.
-        #[cfg(not(target_os = "linux"))]
-        headers.insert(
-            "oai-client-version",
-            header::HeaderValue::from_static(CLIENT_VERSION),
-        );
+        // Omit `oai-client-version`: the service rejects values below a moving minimum.
         headers.insert(
             header::ACCEPT,
             header::HeaderValue::from_static("application/json"),
         );
+        let user_agent = format!(
+            "Freefall/{} ({}) SkydiveEvents/1",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS
+        );
         headers.insert(
             header::USER_AGENT,
-            header::HeaderValue::from_static(USER_AGENT),
+            header::HeaderValue::from_str(&user_agent)?,
         );
         Ok(headers)
     }
@@ -2201,16 +2191,16 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn linux_identifies_freefall_without_a_macos_build_number() -> Result<()> {
+    fn identifies_freefall_without_a_pinned_client_version() -> Result<()> {
         let creds = Credentials::new("test-token", Some("test-account".into()), AuthSource::Env);
         let headers = creds.client_headers()?;
         assert_eq!(
             headers[header::USER_AGENT],
             format!(
-                "Freefall/{} (linux) SkydiveEvents/1",
-                env!("CARGO_PKG_VERSION")
+                "Freefall/{} ({}) SkydiveEvents/1",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS
             )
         );
         assert!(!headers.contains_key("oai-client-version"));

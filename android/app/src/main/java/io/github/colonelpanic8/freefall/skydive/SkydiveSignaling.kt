@@ -1,5 +1,6 @@
 package io.github.colonelpanic8.freefall.skydive
 
+import io.github.colonelpanic8.freefall.BuildConfig
 import io.github.colonelpanic8.freefall.auth.SubscriptionAccess
 import io.github.colonelpanic8.freefall.auth.awaitResponse
 import io.github.colonelpanic8.freefall.auth.obj
@@ -77,8 +78,7 @@ class SkydiveSignaling(
             val request =
                 access
                     .authorize(Request.Builder().url(endpointUrl))
-                    .header("User-Agent", "Skydive/1.0 (macOS) SkydiveEvents/1")
-                    .header("OAI-Client-Version", "26.1213.1002518")
+                    .header("User-Agent", USER_AGENT)
                     .post(payload(offer, goal, display, supportsPinch).toString().toRequestBody("application/json".toMediaType()))
                     .build()
             val submitted = AtomicBoolean()
@@ -171,4 +171,9 @@ class SkydiveSignaling(
                 put("sdp", offer)
             }
         }
+
+    internal companion object {
+        // No pinned `OAI-Client-Version`: the service rejects values below a moving minimum.
+        const val USER_AGENT = "Freefall/${BuildConfig.VERSION_NAME} (android) SkydiveEvents/1"
+    }
 }
