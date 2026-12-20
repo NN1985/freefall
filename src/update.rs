@@ -8,14 +8,15 @@
 use std::cmp::Ordering;
 use std::env;
 use std::ffi::OsString;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -441,21 +442,156 @@ pub fn env_disables_auto_update() -> bool {
         .unwrap_or(false)
 }
 
-fn configured_release_api_url() -> (String, bool) {
-    if let Ok(url) = env::var("FREEFALL_UPDATE_URL")
-        && !url.trim().is_empty()
-    {
-        return (url.trim().to_owned(), true);
+/// Environment variables consulted, in order, for an optional GitHub token. This
+/// matches the precedence the `gh` CLI uses for github.com.
+const GITHUB_TOKEN_ENV_VARS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
+
+/// Optional GitHub credential used only for the `api.github.com` metadata request.
+///
+/// The token is never sent to `FREEFALL_UPDATE_URL`, the `github.com` release page,
+/// `SHA256SUMS`, or installer downloads. Freefall deliberately does not spawn
+/// `gh auth token`: from a GUI bar that can hang, pop a keyring unlock prompt, or
+/// miss the user's shell `PATH`, while the `github.com` fallback below already keeps
+/// update checks working without any credential.
+#[derive(Clone)]
+pub(crate) struct GithubToken {
+    header: HeaderValue,
+    env_var: &'static str,
+}
+
+impl fmt::Debug for GithubToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "GithubToken({} = <redacted>)", self.env_var)
     }
-    (DEFAULT_RELEASE_API_URL.to_owned(), false)
+}
+
+impl GithubToken {
+    /// Read the first usable token from `GH_TOKEN` or `GITHUB_TOKEN`.
+    ///
+    /// Empty, whitespace-only, or malformed values (anything other than printable
+    /// ASCII) are skipped so a stray newline can never become an invalid header.
+    fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        GITHUB_TOKEN_ENV_VARS.iter().find_map(|&env_var| {
+            let raw = lookup(env_var)?;
+            let token = raw.trim();
+            if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+                return None;
+            }
+            let mut header = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
+            header.set_sensitive(true);
+            Some(Self { header, env_var })
+        })
+    }
+}
+
+/// How the metadata request authenticates, which also decides what advice a
+/// rate-limit error may give.
+#[derive(Clone, Debug)]
+pub(crate) enum ApiAuth {
+    /// Custom update origin: GitHub credentials are never sent and never suggested.
+    Unsupported,
+    /// GitHub API without a token (60 requests/hour per IP address).
+    Anonymous,
+    /// GitHub API with a token from the environment.
+    Token(GithubToken),
+}
+
+impl ApiAuth {
+    fn token(&self) -> Option<&GithubToken> {
+        match self {
+            Self::Token(token) => Some(token),
+            Self::Unsupported | Self::Anonymous => None,
+        }
+    }
+}
+
+/// Where release metadata comes from.
+#[derive(Clone, Debug)]
+pub(crate) struct ReleaseSource {
+    /// GitHub-Releases-API-shaped JSON endpoint for the latest release.
+    api_url: String,
+    /// Human label used in error messages for `api_url`.
+    api_label: String,
+    /// A `…/releases/latest` page that redirects to the latest tag. Used when the API
+    /// request fails (e.g. the anonymous 60 requests/hour limit). `None` disables it.
+    web_latest_url: Option<String>,
+    /// Allow non-GitHub HTTPS hosts and loopback HTTP (custom update origins only).
+    allow_custom_origin: bool,
+    /// Credential mode; a token is attached only to the `api_url` request.
+    auth: ApiAuth,
+}
+
+impl ReleaseSource {
+    fn from_env() -> Self {
+        Self::from_lookup(&|key| env::var(key).ok())
+    }
+
+    fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        if let Some(url) = lookup("FREEFALL_UPDATE_URL")
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty())
+        {
+            let api_label = reqwest::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| format!("Update server {h}")))
+                .unwrap_or_else(|| "Update server".to_owned());
+            // A custom origin is never sent GitHub credentials and never silently
+            // replaced by github.com.
+            return Self {
+                api_url: url,
+                api_label,
+                web_latest_url: None,
+                allow_custom_origin: true,
+                auth: ApiAuth::Unsupported,
+            };
+        }
+        Self {
+            api_url: DEFAULT_RELEASE_API_URL.to_owned(),
+            api_label: "GitHub API".to_owned(),
+            web_latest_url: Some(RELEASES_PAGE_URL.to_owned()),
+            allow_custom_origin: false,
+            auth: GithubToken::from_lookup(lookup).map_or(ApiAuth::Anonymous, ApiAuth::Token),
+        }
+    }
 }
 
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    build_http_client_with_redirects(timeout, reqwest::redirect::Policy::default())
+}
+
+fn build_http_client_with_redirects(
+    timeout: Duration,
+    redirects: reqwest::redirect::Policy,
+) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(format!("freefall/{CURRENT_VERSION}"))
         .timeout(timeout)
+        .redirect(redirects)
         .build()
         .context("Building HTTP client for update check")
+}
+
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Follow redirects only within the origin of the first request, so release metadata
+/// (and any credential on it) can never be handed to another host.
+fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let previous = attempt.previous();
+        if previous.len() > 5 {
+            return attempt.error("too many redirects");
+        }
+        match previous.first() {
+            Some(first) if same_origin(first, attempt.url()) => attempt.follow(),
+            _ => attempt.stop(),
+        }
+    })
 }
 
 pub(crate) fn validate_download_url(url: &str, allow_custom_origin: bool) -> Result<reqwest::Url> {
@@ -484,90 +620,371 @@ pub(crate) fn validate_download_url(url: &str, allow_custom_origin: bool) -> Res
     Ok(parsed)
 }
 
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok().map(str::trim)
+}
+
+fn format_wait(wait: Duration) -> String {
+    let secs = wait.as_secs().max(1);
+    if secs < 60 {
+        format!("{secs} s")
+    } else {
+        format!("{} min", secs.div_ceil(60))
+    }
+}
+
+/// Describe a failed HTTP response from GitHub (or a custom update server).
+///
+/// GitHub signals both its primary limit (`x-ratelimit-remaining: 0` plus
+/// `x-ratelimit-reset`) and secondary limits (`retry-after`) with HTTP 403 or 429.
+/// Those get an explicit "rate limit" message so they are never mistaken for an
+/// authorization failure such as a Skydive signaling 403.
+pub(crate) fn describe_http_failure(
+    service: &str,
+    status: reqwest::StatusCode,
+    headers: &HeaderMap,
+    auth: &ApiAuth,
+    now: SystemTime,
+) -> String {
+    let code = status.as_u16();
+    let remaining_exhausted = header_str(headers, "x-ratelimit-remaining") == Some("0");
+    let retry_after = header_str(headers, "retry-after")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs);
+    let rate_limited =
+        code == 429 || (code == 403 && (remaining_exhausted || retry_after.is_some()));
+    if rate_limited {
+        let wait = retry_after.or_else(|| {
+            header_str(headers, "x-ratelimit-reset")
+                .and_then(|v| v.parse::<u64>().ok())
+                .and_then(|reset| {
+                    (UNIX_EPOCH + Duration::from_secs(reset))
+                        .duration_since(now)
+                        .ok()
+                })
+        });
+        let anonymous_quota = matches!(auth, ApiAuth::Anonymous) && remaining_exhausted;
+        let mut msg = format!("{service} rate limit reached (HTTP {code})");
+        if anonymous_quota {
+            msg.push_str(
+                "; anonymous GitHub API requests are limited to 60 per hour per IP address, \
+                 which is shared on CGNAT, satellite, and VPN networks",
+            );
+        }
+        match wait {
+            Some(wait) => {
+                let _ = write!(msg, "; try again in {}", format_wait(wait));
+            }
+            None => msg.push_str("; try again later"),
+        }
+        if anonymous_quota {
+            msg.push_str(" or set GH_TOKEN/GITHUB_TOKEN to use your own GitHub quota");
+        }
+        return msg;
+    }
+    if let Some(token) = auth.token()
+        && (code == 401 || code == 403)
+    {
+        return format!(
+            "{service} rejected the token from {} (HTTP {code}); check or unset it",
+            token.env_var
+        );
+    }
+    format!("{service} returned HTTP {code}")
+}
+
+/// Latest release as reported by one of the metadata channels.
+enum LatestRelease {
+    /// Full metadata from the Releases API (or a compatible custom endpoint).
+    Api(GithubRelease),
+    /// Tag discovered from the `github.com/…/releases/latest` redirect.
+    Web {
+        tag: String,
+        html_url: reqwest::Url,
+        download_base: reqwest::Url,
+    },
+}
+
+async fn fetch_latest_from_api(source: &ReleaseSource) -> Result<GithubRelease> {
+    let parsed_url = validate_download_url(&source.api_url, source.allow_custom_origin)?;
+    let client = build_http_client_with_redirects(METADATA_TIMEOUT, same_origin_redirect_policy())?;
+    let mut request = client
+        .get(parsed_url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(token) = source.auth.token() {
+        request = request.header(reqwest::header::AUTHORIZATION, token.header.clone());
+    }
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("Contacting {}", source.api_label))?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!(
+            "{}",
+            describe_http_failure(
+                &source.api_label,
+                status,
+                response.headers(),
+                &source.auth,
+                SystemTime::now(),
+            )
+        );
+    }
+    response
+        .json()
+        .await
+        .with_context(|| format!("Parsing release metadata from {}", source.api_label))
+}
+
+/// Resolve a `…/releases/latest` redirect `location` into the release tag, its page,
+/// and the `…/releases/download/<tag>/` base for assets.
+pub(crate) fn parse_latest_release_redirect(
+    request_url: &reqwest::Url,
+    location: &str,
+) -> Result<(String, reqwest::Url, reqwest::Url)> {
+    let mut target = request_url
+        .join(location)
+        .with_context(|| format!("Invalid release redirect {location:?}"))?;
+    ensure!(
+        same_origin(request_url, &target),
+        "Release page redirected off-origin to {}",
+        target.host_str().unwrap_or("<no host>")
+    );
+    let repo_path = request_url
+        .path()
+        .trim_end_matches('/')
+        .strip_suffix("/releases/latest")
+        .ok_or_else(|| anyhow!("Release page URL must end in /releases/latest: {request_url}"))?;
+    let tag_prefix = format!("{repo_path}/releases/tag/");
+    let path = target.path();
+    let tag = path
+        .get(..tag_prefix.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(&tag_prefix))
+        .map(|_| &path[tag_prefix.len()..])
+        .ok_or_else(|| {
+            anyhow!("Release page redirected to {target} instead of a published release tag")
+        })?;
+    ensure!(
+        !tag.is_empty()
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')),
+        "Release page redirected to an unexpected tag {tag:?}"
+    );
+    let tag = tag.to_owned();
+    let download_base = request_url
+        .join(&format!("{repo_path}/releases/download/{tag}/"))
+        .context("Building release download URL")?;
+    target.set_query(None);
+    target.set_fragment(None);
+    Ok((tag, target, download_base))
+}
+
+async fn fetch_latest_from_web(
+    web_latest_url: &str,
+    allow_custom_origin: bool,
+) -> Result<LatestRelease> {
+    let request_url = validate_download_url(web_latest_url, allow_custom_origin)?;
+    let client =
+        build_http_client_with_redirects(METADATA_TIMEOUT, reqwest::redirect::Policy::none())?;
+    let response = client
+        .get(request_url.clone())
+        .send()
+        .await
+        .context("Contacting the GitHub release page")?;
+    let status = response.status();
+    if !status.is_redirection() {
+        bail!(
+            "{}",
+            describe_http_failure(
+                "GitHub release page",
+                status,
+                response.headers(),
+                &ApiAuth::Unsupported,
+                SystemTime::now(),
+            )
+        );
+    }
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| anyhow!("GitHub release page redirect had no usable Location header"))?;
+    let (tag, html_url, download_base) = parse_latest_release_redirect(&request_url, location)?;
+    Ok(LatestRelease::Web {
+        tag,
+        html_url,
+        download_base,
+    })
+}
+
+/// Fetch and size-check a `SHA256SUMS` manifest. Never carries credentials.
+async fn fetch_checksums(url: &str, allow_custom_origin: bool) -> Result<String> {
+    let parsed = validate_download_url(url, allow_custom_origin)?;
+    let response = build_http_client(METADATA_TIMEOUT)?
+        .get(parsed)
+        .send()
+        .await
+        .context("Downloading SHA256SUMS")?;
+    ensure!(
+        response.status().is_success(),
+        "SHA256SUMS download returned HTTP {}",
+        response.status().as_u16()
+    );
+    if let Some(len) = response.content_length() {
+        ensure!(
+            len <= MAX_CHECKSUMS_BYTES as u64,
+            "SHA256SUMS exceeded maximum expected size"
+        );
+    }
+    let bytes = response.bytes().await.context("Reading SHA256SUMS")?;
+    ensure!(
+        bytes.len() <= MAX_CHECKSUMS_BYTES,
+        "SHA256SUMS exceeded maximum expected size"
+    );
+    String::from_utf8(bytes.to_vec()).context("SHA256SUMS is not valid UTF-8")
+}
+
 /// Check GitHub Releases for a newer Freefall version.
+///
+/// Uses the Releases API first (with `GH_TOKEN`/`GITHUB_TOKEN` when set). If that
+/// fails, e.g. because a shared IP exhausted the anonymous 60 requests/hour limit,
+/// the default GitHub source falls back to the `github.com/…/releases/latest`
+/// redirect plus the release's `SHA256SUMS`, which are not subject to that limit.
 pub async fn check_for_update() -> Result<UpdateCheckOutcome> {
     let current = Version::current()?;
     let install_kind = InstallKind::detect();
-    let (api_url, custom_origin) = configured_release_api_url();
-    check_for_update_from(&api_url, &current, &install_kind, custom_origin).await
+    check_for_update_from(&ReleaseSource::from_env(), &current, &install_kind).await
 }
 
 pub(crate) async fn check_for_update_from(
-    api_url: &str,
+    source: &ReleaseSource,
     current: &Version,
     install_kind: &InstallKind,
-    allow_custom_origin: bool,
 ) -> Result<UpdateCheckOutcome> {
-    let parsed_url = validate_download_url(api_url, allow_custom_origin)?;
-    let client = build_http_client(METADATA_TIMEOUT)?;
-    let response = client
-        .get(parsed_url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .await
-        .context("Contacting GitHub Releases")?;
-
-    let status = response.status();
-    if !status.is_success() {
-        bail!("GitHub Releases returned HTTP {}", status.as_u16());
-    }
-
-    let gh: GithubRelease = response
-        .json()
-        .await
-        .context("Parsing GitHub Release metadata")?;
-    if gh.draft || gh.prerelease {
-        return Ok(UpdateCheckOutcome::UpToDate {
-            current: current.clone(),
-            latest: current.clone(),
-        });
-    }
-
-    let latest = Version::parse(&gh.tag_name)
-        .with_context(|| format!("Parsing release tag {:?}", gh.tag_name))?;
-    if latest <= *current {
-        return Ok(UpdateCheckOutcome::UpToDate {
-            current: current.clone(),
-            latest,
-        });
-    }
-
-    let expected_asset_name = install_kind.asset_name_for(&latest);
-    let asset = expected_asset_name.as_deref().and_then(|wanted| {
-        gh.assets
-            .iter()
-            .find(|a| a.name == wanted)
-            .map(|a| UpdateAsset {
-                name: a.name.clone(),
-                download_url: a.browser_download_url.clone(),
-                size: a.size,
-            })
-    });
-    let checksums_url = gh
-        .assets
-        .iter()
-        .find(|a| a.name == "SHA256SUMS")
-        .map(|a| a.browser_download_url.clone());
-    let html_url = if gh.html_url.trim().is_empty() {
-        RELEASES_PAGE_URL.to_owned()
-    } else {
-        gh.html_url
+    let latest_release = match fetch_latest_from_api(source).await {
+        Ok(release) => LatestRelease::Api(release),
+        Err(api_err) => {
+            let Some(web_latest_url) = source.web_latest_url.as_deref() else {
+                return Err(api_err);
+            };
+            fetch_latest_from_web(web_latest_url, source.allow_custom_origin)
+                .await
+                .map_err(|web_err| {
+                    anyhow!(
+                        "{api_err:#}; the github.com release page fallback also failed: {web_err:#}"
+                    )
+                })?
+        }
     };
-    let notes = gh.body.unwrap_or_default().trim().to_owned();
 
-    Ok(UpdateCheckOutcome::Available {
+    let up_to_date = |latest: Version| UpdateCheckOutcome::UpToDate {
         current: current.clone(),
-        release: ReleaseInfo {
-            tag: gh.tag_name,
-            version: latest,
+        latest,
+    };
+
+    match latest_release {
+        LatestRelease::Api(gh) => {
+            if gh.draft || gh.prerelease {
+                return Ok(up_to_date(current.clone()));
+            }
+            let latest = Version::parse(&gh.tag_name)
+                .with_context(|| format!("Parsing release tag {:?}", gh.tag_name))?;
+            if latest <= *current {
+                return Ok(up_to_date(latest));
+            }
+
+            let expected_asset_name = install_kind.asset_name_for(&latest);
+            let asset = expected_asset_name.as_deref().and_then(|wanted| {
+                gh.assets
+                    .iter()
+                    .find(|a| a.name == wanted)
+                    .map(|a| UpdateAsset {
+                        name: a.name.clone(),
+                        download_url: a.browser_download_url.clone(),
+                        size: a.size,
+                    })
+            });
+            let checksums_url = gh
+                .assets
+                .iter()
+                .find(|a| a.name == "SHA256SUMS")
+                .map(|a| a.browser_download_url.clone());
+            let html_url = if gh.html_url.trim().is_empty() {
+                RELEASES_PAGE_URL.to_owned()
+            } else {
+                gh.html_url
+            };
+            let notes = gh.body.unwrap_or_default().trim().to_owned();
+
+            Ok(UpdateCheckOutcome::Available {
+                current: current.clone(),
+                release: ReleaseInfo {
+                    tag: gh.tag_name,
+                    version: latest,
+                    html_url,
+                    notes,
+                    checksums_url,
+                    asset,
+                },
+                install_kind: install_kind.clone(),
+            })
+        }
+        LatestRelease::Web {
+            tag,
             html_url,
-            notes,
-            checksums_url,
-            asset,
-        },
-        install_kind: install_kind.clone(),
-    })
+            download_base,
+        } => {
+            let latest =
+                Version::parse(&tag).with_context(|| format!("Parsing release tag {tag:?}"))?;
+            // `/releases/latest` never resolves to a prerelease; refuse one regardless.
+            if latest.is_prerelease() || latest <= *current {
+                return Ok(up_to_date(latest));
+            }
+
+            // The redirect carries no asset list, so treat the release's SHA256SUMS as
+            // the manifest: only an installer it lists is offered for automatic install.
+            // If it is missing or unreachable the update is still reported, with the
+            // release page as the way to get it.
+            let checksums_url = download_base
+                .join("SHA256SUMS")
+                .context("Building SHA256SUMS URL")?
+                .to_string();
+            let (checksums_url, asset) =
+                match fetch_checksums(&checksums_url, source.allow_custom_origin).await {
+                    Ok(sums) => {
+                        let asset = install_kind
+                            .asset_name_for(&latest)
+                            .filter(|name| parse_sha256sums(&sums, name).is_some())
+                            .and_then(|name| {
+                                let url = download_base.join(&name).ok()?.to_string();
+                                Some(UpdateAsset {
+                                    name,
+                                    download_url: url,
+                                    size: None,
+                                })
+                            });
+                        (Some(checksums_url), asset)
+                    }
+                    Err(_) => (None, None),
+                };
+
+            Ok(UpdateCheckOutcome::Available {
+                current: current.clone(),
+                release: ReleaseInfo {
+                    tag,
+                    version: latest,
+                    html_url: html_url.to_string(),
+                    notes: String::new(),
+                    checksums_url,
+                    asset,
+                },
+                install_kind: install_kind.clone(),
+            })
+        }
+    }
 }
 
 /// Parse a `SHA256SUMS` manifest and return the lowercase 64-hex digest for `filename`.
@@ -647,8 +1064,8 @@ where
 {
     let dir = updates_staging_dir()
         .ok_or_else(|| anyhow!("Could not determine local state directory for updates"))?;
-    let (_, custom_origin) = configured_release_api_url();
-    download_and_verify_into(release, &dir, custom_origin, on_progress).await
+    let allow_custom_origin = ReleaseSource::from_env().allow_custom_origin;
+    download_and_verify_into(release, &dir, allow_custom_origin, on_progress).await
 }
 
 pub(crate) async fn download_and_verify_into<F>(
@@ -673,29 +1090,11 @@ where
         )
     })?;
 
-    let checksums_parsed = validate_download_url(checksums_url, allow_custom_origin)?;
     let asset_parsed = validate_download_url(&asset.download_url, allow_custom_origin)?;
 
     on_progress(UpdateProgress::FetchingChecksums);
-    let meta_client = build_http_client(METADATA_TIMEOUT)?;
-    let checksums_resp = meta_client
-        .get(checksums_parsed)
-        .send()
-        .await
-        .context("Downloading SHA256SUMS")?;
-    ensure!(
-        checksums_resp.status().is_success(),
-        "SHA256SUMS download returned HTTP {}",
-        checksums_resp.status().as_u16()
-    );
-    let checksums_bytes = checksums_resp.bytes().await.context("Reading SHA256SUMS")?;
-    ensure!(
-        checksums_bytes.len() <= MAX_CHECKSUMS_BYTES,
-        "SHA256SUMS exceeded maximum expected size"
-    );
-    let checksums_text =
-        std::str::from_utf8(&checksums_bytes).context("SHA256SUMS is not valid UTF-8")?;
-    let expected_sha256 = parse_sha256sums(checksums_text, &asset.name).ok_or_else(|| {
+    let checksums_text = fetch_checksums(checksums_url, allow_custom_origin).await?;
+    let expected_sha256 = parse_sha256sums(&checksums_text, &asset.name).ok_or_else(|| {
         anyhow!(
             "SHA256SUMS for {} does not list {}",
             release.tag,
@@ -1041,7 +1440,659 @@ mod tests {
     use super::*;
     use axum::{Router, routing::get};
     use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
     use tokio::net::TcpListener;
+
+    fn custom_source(api_url: String) -> ReleaseSource {
+        ReleaseSource {
+            api_url,
+            api_label: "Update server".to_owned(),
+            web_latest_url: None,
+            allow_custom_origin: true,
+            auth: ApiAuth::Unsupported,
+        }
+    }
+
+    fn lookup_from<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            vars.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    fn test_token(secret: &str) -> GithubToken {
+        GithubToken::from_lookup(&lookup_from(&[("GH_TOKEN", secret)])).expect("valid test token")
+    }
+
+    fn headers(pairs: &[(&'static str, String)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, HeaderValue::from_str(value).expect("header value"));
+        }
+        map
+    }
+
+    /// One canned HTTP response for the scripted mock server.
+    struct Canned {
+        status: u16,
+        headers: Vec<(&'static str, String)>,
+        body: Vec<u8>,
+    }
+
+    impl Canned {
+        fn ok(body: impl Into<Vec<u8>>) -> Self {
+            Self {
+                status: 200,
+                headers: Vec::new(),
+                body: body.into(),
+            }
+        }
+
+        fn status(status: u16, headers: Vec<(&'static str, String)>) -> Self {
+            Self {
+                status,
+                headers,
+                body: br#"{"message":"canned"}"#.to_vec(),
+            }
+        }
+
+        fn redirect(status: u16, location: impl Into<String>) -> Self {
+            Self::status(status, vec![("location", location.into())])
+        }
+    }
+
+    /// (path, Authorization header) for every request the mock server received.
+    type Hits = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    async fn bind_loopback() -> Result<(TcpListener, String)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        Ok((listener, base))
+    }
+
+    /// Serve `routes` (unknown paths return 404) and record every request.
+    fn serve_scripted(
+        listener: TcpListener,
+        routes: HashMap<String, Canned>,
+    ) -> (Hits, tokio::task::JoinHandle<()>) {
+        let hits: Hits = Arc::default();
+        let routes = Arc::new(routes);
+        let recorded = hits.clone();
+        let app = Router::new().fallback(move |req: axum::extract::Request| {
+            let routes = routes.clone();
+            let recorded = recorded.clone();
+            async move {
+                let path = req.uri().path().to_owned();
+                let auth = req
+                    .headers()
+                    .get(reqwest::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                recorded
+                    .lock()
+                    .expect("hits lock")
+                    .push((path.clone(), auth));
+                let mut builder = axum::http::Response::builder();
+                let body = match routes.get(&path) {
+                    Some(canned) => {
+                        builder = builder.status(canned.status);
+                        for (name, value) in &canned.headers {
+                            builder = builder.header(*name, value.as_str());
+                        }
+                        canned.body.clone()
+                    }
+                    None => {
+                        builder = builder.status(404);
+                        b"not found".to_vec()
+                    }
+                };
+                builder
+                    .body(axum::body::Body::from(body))
+                    .expect("canned response")
+            }
+        });
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (hits, server)
+    }
+
+    fn hits_for(hits: &Hits, path: &str) -> Vec<Option<String>> {
+        hits.lock()
+            .expect("hits lock")
+            .iter()
+            .filter(|(p, _)| p == path)
+            .map(|(_, auth)| auth.clone())
+            .collect()
+    }
+
+    fn rate_limited_headers(reset_in: Duration) -> Vec<(&'static str, String)> {
+        let reset = (SystemTime::now() + reset_in)
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs();
+        vec![
+            ("x-ratelimit-limit", "60".to_owned()),
+            ("x-ratelimit-remaining", "0".to_owned()),
+            ("x-ratelimit-reset", reset.to_string()),
+        ]
+    }
+
+    #[test]
+    fn rate_limit_responses_get_a_distinct_actionable_message() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let primary = headers(&[
+            ("x-ratelimit-remaining", "0".to_owned()),
+            (
+                "x-ratelimit-reset",
+                (1_700_000_000u64 + 14 * 60 + 5).to_string(),
+            ),
+        ]);
+        let forbidden = reqwest::StatusCode::FORBIDDEN;
+
+        let anon =
+            describe_http_failure("GitHub API", forbidden, &primary, &ApiAuth::Anonymous, now);
+        assert!(
+            anon.starts_with("GitHub API rate limit reached (HTTP 403)"),
+            "{anon}"
+        );
+        assert!(anon.contains("60 per hour per IP address"), "{anon}");
+        assert!(anon.contains("try again in 15 min"), "{anon}");
+        assert!(anon.contains("set GH_TOKEN/GITHUB_TOKEN"), "{anon}");
+        assert!(!anon.contains("returned HTTP 403"), "{anon}");
+
+        let token = ApiAuth::Token(test_token("secret-token"));
+        let authed = describe_http_failure("GitHub API", forbidden, &primary, &token, now);
+        assert!(
+            authed.starts_with("GitHub API rate limit reached (HTTP 403)"),
+            "{authed}"
+        );
+        assert!(!authed.contains("60 per hour"), "{authed}");
+        assert!(!authed.contains("set GH_TOKEN"), "{authed}");
+        assert!(!authed.contains("secret-token"), "{authed}");
+
+        // Secondary rate limits carry Retry-After instead of an exhausted quota.
+        let secondary = headers(&[("retry-after", "90".to_owned())]);
+        let msg = describe_http_failure(
+            "GitHub API",
+            forbidden,
+            &secondary,
+            &ApiAuth::Anonymous,
+            now,
+        );
+        assert_eq!(
+            msg,
+            "GitHub API rate limit reached (HTTP 403); try again in 2 min"
+        );
+
+        let msg = describe_http_failure(
+            "GitHub release page",
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            &HeaderMap::new(),
+            &ApiAuth::Unsupported,
+            now,
+        );
+        assert_eq!(
+            msg,
+            "GitHub release page rate limit reached (HTTP 429); try again later"
+        );
+
+        let short = headers(&[("retry-after", "30".to_owned())]);
+        let msg = describe_http_failure(
+            "GitHub API",
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            &short,
+            &ApiAuth::Anonymous,
+            now,
+        );
+        assert!(msg.ends_with("try again in 30 s"), "{msg}");
+
+        // A reset time already in the past (clock skew) must not produce a bogus wait.
+        let stale = headers(&[
+            ("x-ratelimit-remaining", "0".to_owned()),
+            ("x-ratelimit-reset", "1".to_owned()),
+        ]);
+        let msg = describe_http_failure("GitHub API", forbidden, &stale, &token, now);
+        assert_eq!(
+            msg,
+            "GitHub API rate limit reached (HTTP 403); try again later"
+        );
+
+        // A plain 403 without rate-limit headers is not misreported as a rate limit.
+        let msg = describe_http_failure(
+            "GitHub API",
+            forbidden,
+            &HeaderMap::new(),
+            &ApiAuth::Anonymous,
+            now,
+        );
+        assert_eq!(msg, "GitHub API returned HTTP 403");
+        let remaining = headers(&[("x-ratelimit-remaining", "12".to_owned())]);
+        let msg = describe_http_failure(
+            "GitHub API",
+            forbidden,
+            &remaining,
+            &ApiAuth::Anonymous,
+            now,
+        );
+        assert_eq!(msg, "GitHub API returned HTTP 403");
+
+        // A rejected credential names the variable it came from, never its value.
+        let msg = describe_http_failure(
+            "GitHub API",
+            reqwest::StatusCode::UNAUTHORIZED,
+            &HeaderMap::new(),
+            &token,
+            now,
+        );
+        assert_eq!(
+            msg,
+            "GitHub API rejected the token from GH_TOKEN (HTTP 401); check or unset it"
+        );
+
+        let msg = describe_http_failure(
+            "GitHub API",
+            reqwest::StatusCode::BAD_GATEWAY,
+            &HeaderMap::new(),
+            &token,
+            now,
+        );
+        assert_eq!(msg, "GitHub API returned HTTP 502");
+
+        // Custom update servers never get GitHub token or quota advice.
+        let msg = describe_http_failure(
+            "Update server mirror.example.com",
+            forbidden,
+            &primary,
+            &ApiAuth::Unsupported,
+            now,
+        );
+        assert_eq!(
+            msg,
+            "Update server mirror.example.com rate limit reached (HTTP 403); try again in 15 min"
+        );
+    }
+
+    #[test]
+    fn github_token_env_lookup_follows_gh_precedence_and_rejects_malformed_values() {
+        let token = GithubToken::from_lookup(&lookup_from(&[
+            ("GITHUB_TOKEN", "second"),
+            ("GH_TOKEN", "  first\n"),
+        ]))
+        .expect("token");
+        assert_eq!(token.env_var, "GH_TOKEN");
+        assert_eq!(token.header.to_str().ok(), Some("Bearer first"));
+        assert!(token.header.is_sensitive());
+        let debug = format!("{token:?}");
+        assert!(!debug.contains("first"), "{debug}");
+        assert!(debug.contains("GH_TOKEN"), "{debug}");
+
+        for bad in [
+            "",
+            "   ",
+            "two words",
+            "line\nbreak",
+            "tab\tinside",
+            "caf\u{e9}",
+        ] {
+            let token = GithubToken::from_lookup(&lookup_from(&[
+                ("GH_TOKEN", bad),
+                ("GITHUB_TOKEN", "fallback"),
+            ]))
+            .expect("falls back to GITHUB_TOKEN");
+            assert_eq!(token.env_var, "GITHUB_TOKEN", "GH_TOKEN={bad:?}");
+            assert_eq!(token.header.to_str().ok(), Some("Bearer fallback"));
+        }
+
+        assert!(GithubToken::from_lookup(&lookup_from(&[])).is_none());
+        assert!(GithubToken::from_lookup(&lookup_from(&[("GITHUB_TOKEN", " \n")])).is_none());
+    }
+
+    #[test]
+    fn release_source_only_uses_tokens_and_fallback_for_github() {
+        let default = ReleaseSource::from_lookup(&lookup_from(&[("GH_TOKEN", "secret")]));
+        assert_eq!(default.api_url, DEFAULT_RELEASE_API_URL);
+        assert_eq!(default.web_latest_url.as_deref(), Some(RELEASES_PAGE_URL));
+        assert!(!default.allow_custom_origin);
+        assert!(matches!(default.auth, ApiAuth::Token(_)));
+
+        let anonymous = ReleaseSource::from_lookup(&lookup_from(&[]));
+        assert!(matches!(anonymous.auth, ApiAuth::Anonymous));
+        assert!(anonymous.web_latest_url.is_some());
+
+        let custom = ReleaseSource::from_lookup(&lookup_from(&[
+            (
+                "FREEFALL_UPDATE_URL",
+                " https://mirror.example.com/latest.json ",
+            ),
+            ("GH_TOKEN", "secret"),
+            ("GITHUB_TOKEN", "secret"),
+        ]));
+        assert_eq!(custom.api_url, "https://mirror.example.com/latest.json");
+        assert_eq!(custom.api_label, "Update server mirror.example.com");
+        assert!(custom.allow_custom_origin);
+        assert!(
+            matches!(custom.auth, ApiAuth::Unsupported),
+            "custom origins must never get GitHub tokens"
+        );
+        assert!(
+            custom.web_latest_url.is_none(),
+            "custom origins must not fall back to github.com"
+        );
+
+        let blank = ReleaseSource::from_lookup(&lookup_from(&[("FREEFALL_UPDATE_URL", "  ")]));
+        assert_eq!(blank.api_url, DEFAULT_RELEASE_API_URL);
+    }
+
+    #[test]
+    fn latest_release_redirect_parsing_is_strict() -> Result<()> {
+        let request = reqwest::Url::parse(RELEASES_PAGE_URL)?;
+
+        let (tag, html, base) = parse_latest_release_redirect(
+            &request,
+            "https://github.com/colonelpanic8/freefall/releases/tag/v0.13.1",
+        )?;
+        assert_eq!(tag, "v0.13.1");
+        assert_eq!(
+            html.as_str(),
+            "https://github.com/colonelpanic8/freefall/releases/tag/v0.13.1"
+        );
+        assert_eq!(
+            base.join("SHA256SUMS")?.as_str(),
+            "https://github.com/colonelpanic8/freefall/releases/download/v0.13.1/SHA256SUMS"
+        );
+
+        let (tag, _, base) = parse_latest_release_redirect(
+            &request,
+            "/ColonelPanic8/Freefall/releases/tag/v0.14.0",
+        )?;
+        assert_eq!(tag, "v0.14.0");
+        assert_eq!(
+            base.as_str(),
+            "https://github.com/colonelpanic8/freefall/releases/download/v0.14.0/"
+        );
+
+        for bad in [
+            "https://evil.example.com/colonelpanic8/freefall/releases/tag/v9.9.9",
+            "http://github.com/colonelpanic8/freefall/releases/tag/v9.9.9",
+            "https://github.com:8443/colonelpanic8/freefall/releases/tag/v9.9.9",
+            "https://github.com/colonelpanic8/freefall/releases",
+            "https://github.com/someone/else/releases/tag/v9.9.9",
+            "/colonelpanic8/freefall/releases/tag/",
+            "/colonelpanic8/freefall/releases/tag/v1.0.0%2F..%2Fevil",
+            "/colonelpanic8/freefall/releases/tag/v1.0.0/extra",
+        ] {
+            assert!(
+                parse_latest_release_redirect(&request, bad).is_err(),
+                "accepted {bad}"
+            );
+        }
+
+        let not_latest = reqwest::Url::parse("https://github.com/colonelpanic8/freefall/releases")?;
+        assert!(parse_latest_release_redirect(&not_latest, "/x/releases/tag/v1.0.0").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rate_limited_api_falls_back_to_release_redirect_without_leaking_token() -> Result<()> {
+        let payload = b"fake-appimage-payload-0.14.0".to_vec();
+        let asset_name = "Freefall-0.14.0-x86_64.AppImage";
+        let sums = format!(
+            "{}  {asset_name}\n{}  Freefall-0.14.0-x86_64-setup.exe\n",
+            hex_lower(&Sha256::digest(&payload)),
+            "1".repeat(64)
+        );
+        let (listener, base) = bind_loopback().await?;
+        let routes = HashMap::from([
+            (
+                "/api/latest".to_owned(),
+                Canned::status(403, rate_limited_headers(Duration::from_secs(600))),
+            ),
+            (
+                "/o/r/releases/latest".to_owned(),
+                Canned::redirect(302, format!("{base}/o/r/releases/tag/v0.14.0")),
+            ),
+            (
+                "/o/r/releases/download/v0.14.0/SHA256SUMS".to_owned(),
+                Canned::ok(sums),
+            ),
+            (
+                format!("/o/r/releases/download/v0.14.0/{asset_name}"),
+                Canned::ok(payload.clone()),
+            ),
+        ]);
+        let (hits, server) = serve_scripted(listener, routes);
+
+        let source = ReleaseSource {
+            api_url: format!("{base}/api/latest"),
+            api_label: "GitHub API".to_owned(),
+            web_latest_url: Some(format!("{base}/o/r/releases/latest")),
+            allow_custom_origin: true,
+            auth: ApiAuth::Token(test_token("secret-token")),
+        };
+        let kind = InstallKind::LinuxAppImage {
+            path: PathBuf::from("/home/test/Applications/Freefall.AppImage"),
+        };
+        let outcome = check_for_update_from(&source, &Version::parse("0.13.1")?, &kind).await?;
+        let release = match outcome {
+            UpdateCheckOutcome::Available { release, .. } => release,
+            other => panic!("expected Available, got {other:?}"),
+        };
+        assert_eq!(release.tag, "v0.14.0");
+        assert_eq!(release.version, Version::parse("0.14.0")?);
+        assert_eq!(release.html_url, format!("{base}/o/r/releases/tag/v0.14.0"));
+        assert_eq!(
+            release.checksums_url.as_deref(),
+            Some(format!("{base}/o/r/releases/download/v0.14.0/SHA256SUMS").as_str())
+        );
+        let asset = release.asset.clone().expect("asset listed in SHA256SUMS");
+        assert_eq!(asset.name, asset_name);
+        assert_eq!(
+            asset.download_url,
+            format!("{base}/o/r/releases/download/v0.14.0/{asset_name}")
+        );
+        assert!(release.has_verifiable_asset());
+
+        let staging = tempfile::tempdir()?;
+        let staged = download_and_verify_into(&release, staging.path(), true, |_| {}).await?;
+        assert_eq!(fs::read(&staged)?, payload);
+
+        // The token went to the API request only, never to github.com pages or downloads.
+        assert_eq!(
+            hits_for(&hits, "/api/latest"),
+            vec![Some("Bearer secret-token".to_owned())]
+        );
+        let leaked: Vec<_> = hits
+            .lock()
+            .expect("hits lock")
+            .iter()
+            .filter(|(path, auth)| path != "/api/latest" && auth.is_some())
+            .cloned()
+            .collect();
+        assert!(leaked.is_empty(), "token leaked to {leaked:?}");
+        assert_eq!(hits_for(&hits, "/o/r/releases/latest").len(), 1);
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_redirects_stay_on_origin_and_never_forward_the_token() -> Result<()> {
+        let release_json = json!({
+            "tag_name": "v0.14.0",
+            "html_url": "https://github.com/colonelpanic8/freefall/releases/tag/v0.14.0",
+            "assets": [],
+        })
+        .to_string();
+
+        let (other_listener, other_base) = bind_loopback().await?;
+        let (other_hits, other_server) = serve_scripted(
+            other_listener,
+            HashMap::from([("/stolen".to_owned(), Canned::ok(release_json.clone()))]),
+        );
+
+        let (listener, base) = bind_loopback().await?;
+        let (hits, server) = serve_scripted(
+            listener,
+            HashMap::from([
+                (
+                    "/api/offsite".to_owned(),
+                    Canned::redirect(302, format!("{other_base}/stolen")),
+                ),
+                (
+                    "/api/moved".to_owned(),
+                    Canned::redirect(301, "/api/latest"),
+                ),
+                ("/api/latest".to_owned(), Canned::ok(release_json)),
+            ]),
+        );
+        let kind = InstallKind::PackageManaged {
+            hint: "test".to_owned(),
+        };
+        let current = Version::parse("0.13.1")?;
+
+        let mut offsite = custom_source(format!("{base}/api/offsite"));
+        offsite.auth = ApiAuth::Token(test_token("secret-token"));
+        let err = check_for_update_from(&offsite, &current, &kind)
+            .await
+            .expect_err("cross-origin redirect must not be followed");
+        assert!(err.to_string().contains("returned HTTP 302"), "{err:#}");
+        assert!(
+            other_hits.lock().expect("hits lock").is_empty(),
+            "metadata request reached another origin"
+        );
+
+        let mut moved = custom_source(format!("{base}/api/moved"));
+        moved.auth = ApiAuth::Token(test_token("secret-token"));
+        let outcome = check_for_update_from(&moved, &current, &kind).await?;
+        assert!(matches!(outcome, UpdateCheckOutcome::Available { .. }));
+        assert_eq!(
+            hits_for(&hits, "/api/latest"),
+            vec![Some("Bearer secret-token".to_owned())]
+        );
+
+        server.abort();
+        other_server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn custom_origin_rate_limit_is_reported_without_github_fallback() -> Result<()> {
+        let (listener, base) = bind_loopback().await?;
+        let (hits, server) = serve_scripted(
+            listener,
+            HashMap::from([(
+                "/latest".to_owned(),
+                Canned::status(429, vec![("retry-after", "30".to_owned())]),
+            )]),
+        );
+        let err = check_for_update_from(
+            &custom_source(format!("{base}/latest")),
+            &Version::parse("0.13.1")?,
+            &InstallKind::WindowsPortable,
+        )
+        .await
+        .expect_err("rate limited");
+        assert_eq!(
+            err.to_string(),
+            "Update server rate limit reached (HTTP 429); try again in 30 s"
+        );
+        assert_eq!(hits.lock().expect("hits lock").len(), 1);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_fallback_degrades_gracefully() -> Result<()> {
+        let (listener, base) = bind_loopback().await?;
+        let (hits, server) = serve_scripted(
+            listener,
+            HashMap::from([
+                ("/api/latest".to_owned(), Canned::status(500, Vec::new())),
+                (
+                    "/o/r/releases/latest".to_owned(),
+                    Canned::redirect(302, "/o/r/releases/tag/v0.14.0"),
+                ),
+                (
+                    "/api/limited".to_owned(),
+                    Canned::status(403, rate_limited_headers(Duration::from_secs(60))),
+                ),
+                (
+                    "/blocked/releases/latest".to_owned(),
+                    Canned::status(429, Vec::new()),
+                ),
+            ]),
+        );
+        let source = |api: &str, web: &str| ReleaseSource {
+            api_url: format!("{base}{api}"),
+            api_label: "GitHub API".to_owned(),
+            web_latest_url: Some(format!("{base}{web}")),
+            allow_custom_origin: true,
+            auth: ApiAuth::Anonymous,
+        };
+        let kind = InstallKind::LinuxAppImage {
+            path: PathBuf::from("/home/test/Freefall.AppImage"),
+        };
+
+        // A missing SHA256SUMS still reports the update, but never offers an unverified install.
+        let outcome = check_for_update_from(
+            &source("/api/latest", "/o/r/releases/latest"),
+            &Version::parse("0.13.1")?,
+            &kind,
+        )
+        .await?;
+        let release = match outcome {
+            UpdateCheckOutcome::Available { release, .. } => release,
+            other => panic!("expected Available, got {other:?}"),
+        };
+        assert_eq!(release.html_url, format!("{base}/o/r/releases/tag/v0.14.0"));
+        assert!(release.asset.is_none());
+        assert!(release.checksums_url.is_none());
+        assert!(!release.has_verifiable_asset());
+        assert_eq!(
+            hits_for(&hits, "/o/r/releases/download/v0.14.0/SHA256SUMS").len(),
+            1
+        );
+
+        // Already current: no SHA256SUMS request at all.
+        let outcome = check_for_update_from(
+            &source("/api/latest", "/o/r/releases/latest"),
+            &Version::parse("0.14.0")?,
+            &kind,
+        )
+        .await?;
+        assert!(matches!(outcome, UpdateCheckOutcome::UpToDate { .. }));
+        assert_eq!(
+            hits_for(&hits, "/o/r/releases/download/v0.14.0/SHA256SUMS").len(),
+            1
+        );
+
+        // Both channels failing explains both, leading with the API rate limit.
+        let err = check_for_update_from(
+            &source("/api/limited", "/blocked/releases/latest"),
+            &Version::parse("0.13.1")?,
+            &kind,
+        )
+        .await
+        .expect_err("both channels fail");
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("GitHub API rate limit reached (HTTP 403)"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(
+                "the github.com release page fallback also failed: \
+                 GitHub release page rate limit reached (HTTP 429)"
+            ),
+            "{msg}"
+        );
+
+        server.abort();
+        Ok(())
+    }
 
     #[test]
     fn semver_parsing_and_ordering() -> Result<()> {
@@ -1348,13 +2399,8 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  nonhex.exe
         };
 
         // Older local version detects available update.
-        let outcome = check_for_update_from(
-            &format!("{base}/latest"),
-            &Version::parse("0.12.9")?,
-            &kind,
-            true,
-        )
-        .await?;
+        let source = custom_source(format!("{base}/latest"));
+        let outcome = check_for_update_from(&source, &Version::parse("0.12.9")?, &kind).await?;
         let release = match outcome {
             UpdateCheckOutcome::Available { release, .. } => release,
             other => panic!("expected Available, got {other:?}"),
@@ -1363,13 +2409,7 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  nonhex.exe
         assert!(release.has_verifiable_asset());
 
         // Same version reports up to date.
-        let up_to_date = check_for_update_from(
-            &format!("{base}/latest"),
-            &Version::parse("0.13.0")?,
-            &kind,
-            true,
-        )
-        .await?;
+        let up_to_date = check_for_update_from(&source, &Version::parse("0.13.0")?, &kind).await?;
         assert!(matches!(up_to_date, UpdateCheckOutcome::UpToDate { .. }));
 
         // Valid SHA-256 download succeeds and stages the file.
