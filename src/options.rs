@@ -2,6 +2,7 @@ use std::env;
 #[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
+use std::net::SocketAddrV4;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use crate::{
     audio_devices::{normalize_device_name, validate_device_name},
     config::{
         ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, PlannerConfig, ReviewChange,
-        default_config_dir, resolve_load_path_in, resolve_save_path_in,
+        default_config_dir, parse_rtc_http_proxy, resolve_load_path_in, resolve_save_path_in,
     },
 };
 
@@ -263,6 +264,10 @@ pub struct Options {
     /// WebRTC peer. Defaults to Rust or Chrome with --ui.
     #[arg(long, value_enum)]
     transport: Option<Transport>,
+    /// Carry native WebRTC over ICE-TCP through a loopback HTTP CONNECT proxy, e.g. 127.0.0.1:8080
+    /// (overrides FREEFALL_RTC_HTTP_PROXY and config.toml).
+    #[arg(long, value_name = "HOST:PORT")]
+    rtc_http_proxy: Option<String>,
     /// Send instructions on stdin. /overlay off|on hides/shows ink. /clear erases ink. /quit or EOF disconnects.
     #[arg(long)]
     pub interactive: bool,
@@ -720,6 +725,19 @@ impl Options {
             .unwrap_or(DEFAULT_REASONING_EFFORT)
     }
 
+    pub fn rtc_http_proxy(&self) -> Result<Option<SocketAddrV4>> {
+        self.rtc_http_proxy_with(env::var("FREEFALL_RTC_HTTP_PROXY").ok())
+    }
+
+    fn rtc_http_proxy_with(&self, env: Option<String>) -> Result<Option<SocketAddrV4>> {
+        self.rtc_http_proxy
+            .clone()
+            .or(env.filter(|value| !value.trim().is_empty()))
+            .or_else(|| self.loaded_config.rtc_http_proxy.clone())
+            .map(|value| parse_rtc_http_proxy(&value))
+            .transpose()
+    }
+
     pub fn fps(&self) -> f64 {
         self.fps.or(self.loaded_config.fps).unwrap_or(DEFAULT_FPS)
     }
@@ -898,6 +916,7 @@ impl Options {
             "--system-audio requires --mode linux or --mode windows and the native Rust transport"
         );
         self.monitors().validate()?;
+        self.rtc_http_proxy()?;
         if let Some(device) = &self.mic_device {
             validate_device_name(device)?;
         }
@@ -1276,6 +1295,32 @@ mod tests {
         let mut opts = Options::parse_from(["freefall", "--mode", "linux"]);
         opts.loaded_config.mic = Some(false);
         assert!(!opts.mic());
+    }
+
+    #[test]
+    fn rtc_http_proxy_prefers_cli_then_env_then_config() -> Result<()> {
+        let config: SocketAddrV4 = "127.0.0.1:1080".parse()?;
+        let env: SocketAddrV4 = "127.0.0.1:2080".parse()?;
+        let mut opts = Options::parse_from(["freefall"]);
+        assert_eq!(opts.rtc_http_proxy_with(None)?, None);
+        opts.loaded_config.rtc_http_proxy = Some(config.to_string());
+        assert_eq!(opts.rtc_http_proxy_with(None)?, Some(config));
+        assert_eq!(opts.rtc_http_proxy_with(Some(" ".into()))?, Some(config));
+        assert_eq!(
+            opts.rtc_http_proxy_with(Some(format!("http://{env}")))?,
+            Some(env)
+        );
+        assert!(
+            opts.rtc_http_proxy_with(Some("10.1.1.1:80".into()))
+                .is_err()
+        );
+        let mut cli = Options::parse_from(["freefall", "--rtc-http-proxy", "127.0.0.1:3080"]);
+        cli.loaded_config.rtc_http_proxy = Some(config.to_string());
+        assert_eq!(
+            cli.rtc_http_proxy_with(Some(env.to_string()))?,
+            Some("127.0.0.1:3080".parse()?)
+        );
+        Ok(())
     }
 
     #[test]
@@ -1912,6 +1957,7 @@ argv = ["uname", "-sm"]
                 ..Default::default()
             }),
             wake_word: None,
+            rtc_http_proxy: None,
             actions: Actions::default(),
         };
         updated.set_wake_config(&WakeConfig {

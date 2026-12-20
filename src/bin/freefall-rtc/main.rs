@@ -348,6 +348,9 @@ async fn run(
     }));
     let offer_sent = Arc::new(AtomicBool::new(false));
     let ice = Arc::new(Mutex::new(IceTracker::default()));
+    if proxy.is_some() {
+        ice.lock().unwrap().set_http_proxy();
+    }
     let offer_sent_for_pc = Arc::clone(&offer_sent);
     pc.on_peer_connection_state_change(Box::new(move |state| {
         let offer_sent = Arc::clone(&offer_sent_for_pc);
@@ -516,10 +519,15 @@ fn rtc_api(settings: SettingEngine) -> Result<(API, RTCRtpCodecCapability, RTCRt
 #[tokio::main(worker_threads = 3)]
 async fn main() -> Result<()> {
     let config = read_message(&mut io::stdin().lock())?.context("missing config")?;
-    let options: audio::Options = serde_json::from_slice(&config)?;
+    let mut config: Value = serde_json::from_slice(&config)?;
+    let proxy_config = config
+        .as_object_mut()
+        .context("expected config object")?
+        .remove("http_proxy");
+    let options: audio::Options = serde_json::from_value(config)?;
     let mut sound = audio::Audio::open(&options)?;
     let mut settings = SettingEngine::default();
-    let proxy = http_proxy::configure(&mut settings)?;
+    let proxy = http_proxy::configure(&mut settings, proxy_config)?;
     let (api, opus, h264) = rtc_api(settings)?;
     let pc = api.new_peer_connection(Default::default()).await?;
     sound.receive(&pc);

@@ -2,6 +2,7 @@
 use std::{
     env,
     io::Write,
+    net::SocketAddrV4,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -216,6 +217,8 @@ pub struct ConfigFile {
     pub wake_word: Option<WakeWordSetting>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planner: Option<PlannerConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtc_http_proxy: Option<String>,
     #[serde(skip_serializing_if = "Actions::is_empty")]
     pub(crate) actions: Actions,
 }
@@ -269,6 +272,9 @@ impl ConfigFile {
         self.resolved_wake_config().validate()?;
         if let Some(planner) = &self.planner {
             planner.validate()?;
+        }
+        if let Some(proxy) = &self.rtc_http_proxy {
+            parse_rtc_http_proxy(proxy)?;
         }
         Ok(())
     }
@@ -543,6 +549,23 @@ pub fn format_argv(argv: &[String]) -> String {
         .join(" ")
 }
 
+/// Parse the loopback HTTP CONNECT proxy used for native ICE-TCP.
+pub fn parse_rtc_http_proxy(value: &str) -> Result<SocketAddrV4> {
+    let value = value.trim();
+    let addr = value.strip_prefix("http://").unwrap_or(value);
+    let addr = addr.strip_suffix('/').unwrap_or(addr);
+    let proxy = addr
+        .parse::<SocketAddrV4>()
+        .ok()
+        .filter(|proxy| proxy.ip().is_loopback() && proxy.port() != 0)
+        .with_context(|| {
+            format!(
+                "Use a loopback HTTP proxy such as 127.0.0.1:8080 for the RTC proxy, not {value:?}"
+            )
+        })?;
+    Ok(proxy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +600,7 @@ mod tests {
                 instructions: "Keep the queue moving.".into(),
                 ..Default::default()
             }),
+            rtc_http_proxy: Some("127.0.0.1:8080".into()),
             actions: Actions::default(),
         };
         cfg.set_wake_config(&WakeConfig {
@@ -612,6 +636,7 @@ mod tests {
         assert!(raw_toml.contains("monitors = \"all\""));
         assert!(raw_toml.contains("threshold = 0.35"));
         assert!(raw_toml.contains("[actions.\"workspace 10\"]"));
+        assert!(raw_toml.contains("rtc_http_proxy = \"127.0.0.1:8080\""));
         let loaded_toml = ConfigFile::load_from_path(&toml_path)?;
         assert_eq!(loaded_toml, cfg);
 
@@ -653,6 +678,37 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_speaker_device.validate().is_err());
+
+        for bad in [
+            "10.0.0.2:8080",
+            "127.0.0.1:0",
+            "localhost:8080",
+            "https://127.0.0.1:8080",
+            "",
+        ] {
+            let bad_proxy = ConfigFile {
+                rtc_http_proxy: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(bad_proxy.validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rtc_http_proxy_accepts_plain_and_http_url_forms() -> Result<()> {
+        let expected: SocketAddrV4 = "127.0.0.1:8080".parse()?;
+        for value in [
+            "127.0.0.1:8080",
+            " http://127.0.0.1:8080/ ",
+            "http://127.0.0.1:8080",
+        ] {
+            assert_eq!(parse_rtc_http_proxy(value)?, expected);
+        }
+        assert_eq!(
+            parse_rtc_http_proxy("127.0.0.2:3128")?,
+            "127.0.0.2:3128".parse::<SocketAddrV4>()?
+        );
+        Ok(())
     }
 
     #[test]

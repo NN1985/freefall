@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -16,14 +16,15 @@ use webrtc::ice::network_type::NetworkType;
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-pub(super) fn configure(settings: &mut SettingEngine) -> Result<Option<SocketAddrV4>> {
-    let Some(value) = std::env::var_os("FREEFALL_RTC_HTTP_PROXY") else {
+pub(super) fn configure(
+    settings: &mut SettingEngine,
+    config: Option<Value>,
+) -> Result<Option<SocketAddrV4>> {
+    let Some(config) = config else {
         return Ok(None);
     };
-    let proxy: SocketAddrV4 = value
-        .to_string_lossy()
-        .parse()
-        .context("Expected local proxy as 127.0.0.1:port")?;
+    let proxy: SocketAddrV4 =
+        serde_json::from_value(config).context("Expected local proxy as 127.0.0.1:port")?;
     ensure!(
         proxy.ip().is_loopback() && proxy.port() != 0,
         "The RTC proxy must be local"
@@ -161,6 +162,7 @@ async fn connect(proxy: SocketAddrV4, target: SocketAddrV4) -> Result<TcpStream>
     Ok(socket)
 }
 
+/// Returns `Ok` when the peer or proxy closes the tunnel between frames.
 async fn relay(local: UdpSocket, stream: TcpStream) -> Result<()> {
     let (mut rx, mut tx) = stream.into_split();
     let outgoing = async {
@@ -174,7 +176,12 @@ async fn relay(local: UdpSocket, stream: TcpStream) -> Result<()> {
     let incoming = async {
         let mut frame = vec![0; u16::MAX as usize];
         loop {
-            let size = rx.read_u16().await? as usize;
+            let mut length = [0; 2];
+            if rx.read(&mut length[..1]).await? == 0 {
+                return Ok(());
+            }
+            rx.read_exact(&mut length[1..]).await?;
+            let size = u16::from_be_bytes(length) as usize;
             if size == 0 {
                 continue;
             }
@@ -201,8 +208,14 @@ pub(super) async fn start(
         .context("RTC proxy CONNECT timed out")??;
     super::log("[RTC] ICE-TCP connected via HTTP CONNECT");
     let task = tokio::spawn(async move {
-        if let Err(e) = relay(socket, stream).await {
-            super::send(json!({"kind":"fatal","message":format!("RTC proxy tunnel closed: {e}")}));
+        match relay(socket, stream).await {
+            Ok(()) => {
+                super::log("[RTC] ICE-TCP tunnel closed by the proxy or Skydive");
+                super::send(json!({"kind":"dc_closed"}));
+            }
+            Err(e) => super::send(
+                json!({"kind":"fatal","message":format!("RTC proxy tunnel failed: {e:#}")}),
+            ),
         }
     });
     Ok((sdp, AbortOnDropHandle::new(task)))
@@ -250,6 +263,84 @@ mod tests {
             answer.replace("443", "8080"),
         ] {
             assert!(local_answer(&invalid, 47000).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn configure_accepts_only_a_loopback_proxy() -> Result<()> {
+        let mut settings = SettingEngine::default();
+        assert_eq!(configure(&mut settings, None)?, None);
+        assert_eq!(
+            configure(&mut settings, Some(json!("127.0.0.1:8080")))?,
+            Some("127.0.0.1:8080".parse()?)
+        );
+        for invalid in [json!("10.0.0.1:8080"), json!("127.0.0.1:0"), json!(8080)] {
+            assert!(configure(&mut SettingEngine::default(), Some(invalid)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bundled_answer_maps_every_section_to_one_target() -> Result<()> {
+        let candidates = "a=candidate:1 1 udp 2 93.184.216.34 3478 typ host\r\n\
+            a=candidate:2 1 tcp 1 93.184.216.34 443 typ srflx raddr 10.0.0.1 rport 443 tcptype passive\r\n\
+            a=candidate:3 1 tcp 1 93.184.216.35 443 typ host tcptype passive\r\n";
+        let answer = format!(
+            "v=0\r\na=group:BUNDLE 0 1 2\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n{candidates}\
+             m=video 9 UDP/TLS/RTP/SAVPF 102\r\n{candidates}\
+             m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n{candidates}"
+        );
+        let (sdp, target) = local_answer(&answer, 47000)?;
+        assert_eq!(target, "93.184.216.34:443".parse::<SocketAddrV4>()?);
+        for section in sdp.split("m=").skip(1) {
+            assert_eq!(section.matches("a=candidate:").count(), 1, "{section}");
+            assert!(section.contains("127.0.0.1 47000 typ host\r\n"));
+        }
+        assert!(!sdp.contains("93.184.216.3"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_or_malformed_connect_is_an_error() -> Result<()> {
+        for reply in [
+            &b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"[..],
+            b"SSH-2.0-OpenSSH\r\n\r\n",
+        ] {
+            let listener = TcpListener::bind((LOCAL, 0)).await?;
+            let proxy = SocketAddrV4::new(LOCAL, listener.local_addr()?.port());
+            let server = async {
+                let (mut client, _) = listener.accept().await?;
+                let mut request = [0; 4];
+                client.read_exact(&mut request).await?;
+                client.write_all(reply).await?;
+                Ok::<_, anyhow::Error>(client)
+            };
+            let (result, _client) =
+                tokio::join!(connect(proxy, "93.184.216.34:443".parse()?), server);
+            let error = result.expect_err("non-2xx CONNECT must fail").to_string();
+            assert!(error.contains("HTTP 407") || error.contains("Invalid HTTP proxy response"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tunnel_close_between_frames_is_clean_but_mid_frame_is_not() -> Result<()> {
+        for (bytes, clean) in [
+            (&b"\x00\x01x"[..], true),
+            (b"\x00\x05ab", false),
+            (b"\x00", false),
+        ] {
+            let listener = TcpListener::bind((LOCAL, 0)).await?;
+            let stream = TcpStream::connect(listener.local_addr()?).await?;
+            let (mut remote, _) = listener.accept().await?;
+            let browser = UdpSocket::bind((LOCAL, 0)).await?;
+            let socket = UdpSocket::bind((LOCAL, 0)).await?;
+            socket.connect(browser.local_addr()?).await?;
+            remote.write_all(bytes).await?;
+            drop(remote);
+            let result = timeout(Duration::from_secs(2), relay(socket, stream)).await?;
+            assert_eq!(result.is_ok(), clean, "{bytes:?}");
         }
         Ok(())
     }

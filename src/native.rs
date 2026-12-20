@@ -146,6 +146,10 @@ async fn handshake(
     if let Some(speaker_device) = opts.speaker_device() {
         config["speaker_device"] = json!(speaker_device);
     }
+    if let Some(proxy) = opts.rtc_http_proxy()? {
+        config["http_proxy"] = json!(proxy.to_string());
+        ice.lock().unwrap().set_http_proxy();
+    }
     send(worker.stdin()?, &serde_json::to_vec(&config)?).await?;
     let line = worker
         .reader
