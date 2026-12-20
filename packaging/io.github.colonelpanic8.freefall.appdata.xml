@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.13.3" date="2026-12-20">
+      <description>
+        <p>The native desktop peer now dials passive ICE-TCP candidates, so sessions connect when Skydive is reachable only over TCP.</p>
+      </description>
+    </release>
     <release version="0.13.2" date="2026-12-19">
       <description>
         <p>Added opt-in ICE-TCP for the native peer through a local HTTP CONNECT proxy, stopped sending a stale pinned oai-client-version header that Skydive now rejects with HTTP 403 on every platform, and kept update checks working past the anonymous GitHub API rate limit with token support, a releases/latest fallback, and clearer rate-limit messages.</p>

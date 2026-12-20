@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.13.3]
+
+### Fixed
+- The native desktop peer now connects when Skydive is reachable only through its passive TCP candidates, instead of staying in ICE checking until the session deadline. `freefall-rtc` moved to webrtc 0.21.4, which dials passive ICE-TCP candidates directly; the private webrtc-sctp patch is no longer needed. Android already used TCP candidates and is unchanged.
+
 ## [0.13.2]
 
 ### Added
