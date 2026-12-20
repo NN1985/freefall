@@ -1,9 +1,5 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Download and patch .deps/webrtc-sctp for non-Nix builds
-prepare-deps *args:
-    ./scripts/prepare-deps.sh {{args}}
-
 # Format the client, test drivers and package
 fmt:
     cargo fmt --all

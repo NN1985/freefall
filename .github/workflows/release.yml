@@ -173,18 +173,10 @@ jobs:
             | tar -C /usr/local/bin -xz nfpm
           nfpm --version
 
-      - name: Prepare patched webrtc-sctp dependency
-        run: |
-          SCTP_DIR="${HOME}/.cache/freefall-deps/webrtc-sctp"
-          ./scripts/prepare-deps.sh --dest "${SCTP_DIR}"
-          CARGO_CFG_DIR="${CARGO_HOME:-${HOME}/.cargo}"
-          mkdir -p "${CARGO_CFG_DIR}"
-          printf '[patch.crates-io]\nwebrtc-sctp = { path = "%s" }\n' "${SCTP_DIR}" > "${CARGO_CFG_DIR}/config.toml"
-
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: linux-ubuntu22-release-${{ hashFiles('reserve-stream-zero.patch') }}
+          shared-key: linux-ubuntu22-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binaries
@@ -287,19 +279,10 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Prepare patched webrtc-sctp dependency
-        run: |
-          $sctpDir = Join-Path $env:USERPROFILE ".cache\freefall-deps\webrtc-sctp"
-          pwsh -File scripts/prepare-deps.ps1 -Dest $sctpDir
-          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
-          New-Item -ItemType Directory -Force $cargoHome | Out-Null
-          $cfg = "[patch.crates-io]`nwebrtc-sctp = { path = '$sctpDir' }`n"
-          [System.IO.File]::WriteAllText((Join-Path $cargoHome "config.toml"), $cfg, [System.Text.UTF8Encoding]::new($false))
-
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-release-${{ hashFiles('reserve-stream-zero.patch') }}
+          shared-key: windows-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binaries

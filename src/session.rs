@@ -3845,7 +3845,7 @@ mod tests {
         assert!(err.contains("No session.created message within 8 seconds"));
         assert!(err.contains("last ICE state: checking"));
         assert!(err.contains("UDP and passive TCP"));
-        assert!(err.contains("UDP only"));
+        assert!(err.contains("neither path connected"));
         assert!(err.contains("--ui"));
         assert!(err.contains("Chromium"));
         Ok(())
@@ -3884,7 +3884,7 @@ mod tests {
         };
         let err = result.unwrap_err().to_string();
         assert!(err.contains("last ICE state: connected"));
-        assert!(!err.contains("UDP only"));
+        assert!(!err.contains("neither path connected"));
         assert!(!err.contains("--ui"));
 
         // 2. Healthy connection with passive TCP candidates emits zero ICE warnings.

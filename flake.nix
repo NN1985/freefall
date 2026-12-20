@@ -25,19 +25,6 @@
           rustc = toolchain;
         };
         manifest = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package;
-        sctp = pkgs.applyPatches {
-          name = "freefall-sctp-0.17.4";
-          src = pkgs.fetchurl {
-            name = "crate-webrtc-sctp-0.17.4.tar.gz";
-            url = "https://static.crates.io/crates/webrtc-sctp/webrtc-sctp-0.17.4.crate";
-            hash = "sha256-Y2Y+1XP2DvJubPnmzPDxNQ2roewOn8E/m1UhWc7sj5o=";
-          };
-          patches = [./reserve-stream-zero.patch];
-        };
-        prepareSctp = ''
-          mkdir -p .deps
-          ln -sfn ${sctp} .deps/webrtc-sctp
-        '';
         runtimeTools = with pkgs; [grim wtype fuzzel pulseaudio espeak-ng];
         buildDeps = with pkgs; [libopus pipewire libxcb libglvnd libgbm libdrm];
         uiLibs = with pkgs; [
@@ -70,7 +57,6 @@
               ./tests/x11_private.rs
             ];
           };
-          postPatch = prepareSctp;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [
             pkgs.nasm
@@ -116,9 +102,6 @@
           ++ uiLibs
           ++ runtimeTools;
         shellHook = ''
-          if test -f reserve-stream-zero.patch; then
-            ${prepareSctp}
-          fi
           export LD_LIBRARY_PATH="''${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}${pkgs.lib.makeLibraryPath uiLibs}"
         '';
       in {
@@ -157,11 +140,6 @@
                 CXX_x86_64_pc_windows_gnu = "${mingw.stdenv.cc}/bin/x86_64-w64-mingw32-g++";
                 AR_x86_64_pc_windows_gnu = "${mingw.stdenv.cc.bintools.bintools_bin}/bin/x86_64-w64-mingw32-ar";
                 CMAKE_POLICY_VERSION_MINIMUM = "3.5";
-                shellHook = ''
-                  if test -f reserve-stream-zero.patch; then
-                    ${prepareSctp}
-                  fi
-                '';
               };
             headless = pkgs.mkShell {
               packages =

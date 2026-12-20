@@ -24,6 +24,9 @@ use opus::{Application, Channels, Decoder, Encoder};
 use recovery::BackoffPolicy;
 #[cfg(not(windows))]
 use recovery::{RetryDecision, RetryState};
+use rtc::data_channel::RTCDataChannelState;
+use rtc::rtp_transceiver::RTCRtpTransceiverDirection;
+use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use serde::Deserialize;
 use serde_json::{Value, json};
 #[cfg(not(windows))]
@@ -31,19 +34,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(not(windows))]
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
-use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelState};
-use webrtc::media::Sample;
-use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::data_channel::DataChannel;
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 #[cfg(any(target_os = "linux", windows, test))]
-use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTPCodecType};
-use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
-use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+use webrtc::peer_connection::RTCSessionDescription;
 
-use crate::{add_track, log, send};
+use crate::peer::{self, Peer, SampleTrack};
+use crate::{log, send};
 
 const SPEC: WavSpec = WavSpec {
     channels: 1,
@@ -1542,7 +1543,7 @@ impl Source {
 
     async fn transmit(
         self,
-        track: Arc<TrackLocalStaticSample>,
+        track: Arc<SampleTrack>,
         stats: Arc<Stats>,
         mic_muted: Arc<AtomicBool>,
         mic_device: Option<String>,
@@ -1561,7 +1562,7 @@ impl Source {
 
     async fn transmit_with_policy(
         mut self,
-        track: Arc<TrackLocalStaticSample>,
+        track: Arc<SampleTrack>,
         stats: Arc<Stats>,
         mic_muted: Arc<AtomicBool>,
         mic_device: Option<String>,
@@ -1694,15 +1695,10 @@ impl Source {
                 }
             }
             let data = Bytes::from(codec.encode_vec(&pcm, 4000)?);
-            let sample = Sample {
-                data,
-                duration: PERIOD,
-                ..Default::default()
-            };
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                res = track.write_sample(&sample) => res?,
+                res = track.write(data, PERIOD) => res?,
             }
             stats.outgoing_peak.fetch_max(peak(&pcm), Relaxed);
             let count = stats.sent.fetch_add(1, Relaxed) + 1;
@@ -1961,6 +1957,49 @@ pub struct Audio {
     tx: JoinSet<()>,
 }
 
+async fn receive_track(
+    track: Arc<dyn TrackRemote>,
+    sink: Arc<Mutex<Sink>>,
+    stats: Arc<Stats>,
+    cancel: CancellationToken,
+) {
+    let result: Result<()> = async {
+        let mut decoder = Decoder::new(48000, Channels::Mono)?;
+        let mut pcm = [0i16; 5760];
+        #[cfg(any(target_os = "linux", windows))]
+        let mut voice = stats.report_voice.then(Box::<SpeechDetector>::default);
+        loop {
+            let packet = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                event = track.poll() => match event {
+                    Some(TrackRemoteEvent::OnRtpPacket(packet)) => packet,
+                    Some(TrackRemoteEvent::OnEnded) | None => break,
+                    Some(_) => continue,
+                },
+            };
+            stats.received.fetch_add(1, Relaxed);
+            let samples = decoder.decode(&packet.payload, &mut pcm, false)?;
+            #[cfg(any(target_os = "linux", windows))]
+            if let Some(voice) = &mut voice {
+                voice.detect(&pcm[..samples], true);
+            }
+            stats
+                .incoming_peak
+                .fetch_max(peak(&pcm[..samples]), Relaxed);
+            stats.rx_samples.fetch_add(samples as u64, Relaxed);
+            sink.lock().await.write(&pcm[..samples]).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = result
+        && !cancel.is_cancelled()
+    {
+        send(json!({"kind":"fatal","message":format!("Audio receive failed: {e:#}")}));
+    }
+}
+
 impl Audio {
     pub fn open(options: &Options) -> Result<Self> {
         let cancel = CancellationToken::new();
@@ -1988,65 +2027,34 @@ impl Audio {
         }
     }
 
-    pub fn receive(&self, pc: &RTCPeerConnection) {
+    pub fn receive(&self, mut tracks: mpsc::UnboundedReceiver<Arc<dyn TrackRemote>>) {
         let sink = self.sink.clone();
         let stats = self.stats.clone();
         let cancel = self.cancel.clone();
-        pc.on_track(Box::new(move |track, _, _| {
-            let sink = sink.clone();
-            let stats = stats.clone();
-            let cancel = cancel.clone();
-            Box::pin(async move {
-                if track.kind() != RTPCodecType::Audio {
-                    return;
+        tokio::spawn(async move {
+            while let Some(track) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                track = tracks.recv() => track,
+            } {
+                if track.kind().await != RtpCodecKind::Audio {
+                    continue;
                 }
-                let result: Result<()> = async {
-                    let mut decoder = Decoder::new(48000, Channels::Mono)?;
-                    let mut pcm = [0i16; 5760];
-                    #[cfg(any(target_os = "linux", windows))]
-                    let mut voice = stats.report_voice.then(Box::<SpeechDetector>::default);
-                    loop {
-                        let packet = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => break,
-                            res = track.read_rtp() => match res {
-                                Ok((packet, _)) => packet,
-                                Err(_) => break,
-                            },
-                        };
-                        stats.received.fetch_add(1, Relaxed);
-                        let samples = decoder.decode(&packet.payload, &mut pcm, false)?;
-                        #[cfg(any(target_os = "linux", windows))]
-                        if let Some(voice) = &mut voice {
-                            voice.detect(&pcm[..samples], true);
-                        }
-                        stats
-                            .incoming_peak
-                            .fetch_max(peak(&pcm[..samples]), Relaxed);
-                        stats.rx_samples.fetch_add(samples as u64, Relaxed);
-                        sink.lock().await.write(&pcm[..samples]).await?;
-                    }
-                    Ok(())
-                }
-                .await;
-                if let Err(e) = result
-                    && !cancel.is_cancelled()
-                {
-                    send(json!({"kind":"fatal","message":format!("Audio receive failed: {e:#}")}));
-                }
-            })
-        }));
+                tokio::spawn(receive_track(
+                    track,
+                    sink.clone(),
+                    stats.clone(),
+                    cancel.clone(),
+                ));
+            }
+        });
     }
 
-    pub async fn add_tracks(
-        &self,
-        pc: &RTCPeerConnection,
-        opus: RTCRtpCodecCapability,
-    ) -> Result<Vec<Arc<TrackLocalStaticSample>>> {
+    pub async fn add_tracks(&self, pc: &Peer) -> Result<Vec<Arc<SampleTrack>>> {
         let mut tracks = vec![
-            add_track(
+            SampleTrack::add(
                 pc,
-                opus.clone(),
+                peer::opus(),
                 "audio",
                 RTCRtpTransceiverDirection::Sendrecv,
             )
@@ -2054,9 +2062,9 @@ impl Audio {
         ];
         if self.sources.len() == 2 {
             tracks.push(
-                add_track(
+                SampleTrack::add(
                     pc,
-                    opus,
+                    peer::opus(),
                     "system-audio",
                     RTCRtpTransceiverDirection::Sendonly,
                 )
@@ -2069,9 +2077,9 @@ impl Audio {
     #[cfg(any(target_os = "linux", windows))]
     pub fn negotiate(
         &mut self,
-        mut tracks: Vec<Arc<TrackLocalStaticSample>>,
+        mut tracks: Vec<Arc<SampleTrack>>,
         answer: &RTCSessionDescription,
-    ) -> Result<Vec<Arc<TrackLocalStaticSample>>> {
+    ) -> Result<Vec<Arc<SampleTrack>>> {
         if tracks.len() == 2 || matches!(self.sources.as_slice(), [Source::Monitor]) {
             let sdp = answer.unmarshal()?;
             let directions = ["sendrecv", "recvonly", "sendonly", "inactive"];
@@ -2107,7 +2115,7 @@ impl Audio {
         Ok(tracks)
     }
 
-    pub fn start(&mut self, tracks: Vec<Arc<TrackLocalStaticSample>>, dc: Arc<RTCDataChannel>) {
+    pub fn start(&mut self, tracks: Vec<Arc<SampleTrack>>, dc: Arc<dyn DataChannel>) {
         assert_eq!(tracks.len(), self.sources.len());
         for (source, track) in self.sources.drain(..).zip(tracks) {
             let stats = self.stats.clone();
@@ -2116,7 +2124,7 @@ impl Audio {
             let cancel = self.cancel.clone();
             let dc = dc.clone();
             self.tx.spawn(async move {
-                while dc.ready_state() != RTCDataChannelState::Open {
+                while dc.ready_state().await.ok() != Some(RTCDataChannelState::Open) {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return,
@@ -2146,8 +2154,8 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rtc_api;
-    use webrtc::api::setting_engine::SettingEngine;
+    use crate::peer::Events;
+    use webrtc::peer_connection::{SettingEngine, SettingEngineBuilder};
 
     #[cfg(any(target_os = "linux", windows))]
     #[test]
@@ -2167,12 +2175,12 @@ mod tests {
     }
 
     async fn gather(
-        pc: &RTCPeerConnection,
+        pc: &Peer,
+        events: &Events,
         sdp: RTCSessionDescription,
     ) -> Result<RTCSessionDescription> {
-        let mut done = pc.gathering_complete_promise().await;
         pc.set_local_description(sdp).await?;
-        done.recv().await;
+        events.gathered().await;
         pc.local_description().await.context("missing loopback SDP")
     }
 
@@ -2345,9 +2353,16 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
 
         // Permanent capture failure: sends silence during retries, then exhausts with error.
         std::fs::write("stop-speaker", "")?;
-        let (sender, receiver, opus) = loopback_peers().await?;
-        let track = add_track(&sender, opus, "audio", RTCRtpTransceiverDirection::Sendrecv).await?;
-        connect(&sender, &receiver).await?;
+        let peers = loopback_peers().await?;
+        let track = SampleTrack::add(
+            &peers.sender,
+            peer::opus(),
+            "audio",
+            RTCRtpTransceiverDirection::Sendrecv,
+        )
+        .await?;
+        connect(&peers).await?;
+        let (sender, receiver) = (&peers.sender, &peers.receiver);
         let stats = Arc::new(Stats::default());
         let cancel = CancellationToken::new();
         let error = time::timeout(
@@ -2478,16 +2493,11 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
             system_audio: true,
             ..Default::default()
         })?;
-        let (sender, receiver, opus) = loopback_peers().await?;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        receiver.on_track(Box::new(move |track, _, _| {
-            let tx = tx.clone();
-            Box::pin(async move {
-                let _ = tx.send(track).await;
-            })
-        }));
-        let tracks = sound.add_tracks(&sender, opus).await?;
-        let answer = connect(&sender, &receiver).await?;
+        let mut peers = loopback_peers().await?;
+        let tracks = sound.add_tracks(&peers.sender).await?;
+        let answer = connect(&peers).await?;
+        let sender = &peers.sender;
+        let receiver = &peers.receiver;
         let tracks = sound.negotiate(tracks, &answer)?;
         assert_eq!(tracks.len(), 2);
         let mut tasks = JoinSet::new();
@@ -2503,13 +2513,16 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         }
         let mut received = std::collections::HashSet::new();
         for _ in 0..2 {
-            let track = rx.recv().await.context("Missing audio track")?;
-            let id = track.id();
+            let track = peers.tracks.recv().await.context("Missing audio track")?;
+            let id = track.track_id().await;
             assert!(received.insert(id.clone()));
             let mut decoder = Decoder::new(48_000, Channels::Mono)?;
             let mut pcm = Vec::new();
             while pcm.len() < 16_000 {
-                let (packet, _) = track.read_rtp().await?;
+                let packet = match track.poll().await.context("Audio track ended")? {
+                    TrackRemoteEvent::OnRtpPacket(packet) => packet,
+                    _ => continue,
+                };
                 let mut frame = [0; FRAME];
                 let len = decoder.decode(&packet.payload, &mut frame, false)?;
                 pcm.extend_from_slice(&frame[..len]);
@@ -2548,17 +2561,16 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn remote_audio_directions_choose_separate_tracks_or_mic_priority() -> Result<()> {
-        use webrtc::track::track_local::TrackLocal;
-        let (api, opus, _) = rtc_api(SettingEngine::default())?;
-        let pc = api.new_peer_connection(Default::default()).await?;
+        let (events, _tracks) = Events::new(|_| {});
+        let pc = peer::build(SettingEngine::default(), events, &["127.0.0.1:0"], &[]).await?;
         let mut audio = Audio::open(&Options {
             mic: true,
             system_audio: true,
             ..Default::default()
         })?;
-        let tracks = audio.add_tracks(&pc, opus).await?;
-        assert_eq!(tracks[0].id(), "audio");
-        assert_eq!(tracks[1].id(), "system-audio");
+        let tracks = audio.add_tracks(&pc).await?;
+        assert_eq!(tracks[0].id().await, "audio");
+        assert_eq!(tracks[1].id().await, "system-audio");
         let answer = |session: &str, first: &str, second: &str| {
             RTCSessionDescription::answer(format!(
                 "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n{session}m=audio {first}\r\nm=audio {second}\r\n"
@@ -2593,41 +2605,62 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         let second = answer("", disabled, receive)?;
         let selected = audio.negotiate(tracks.clone(), &second)?;
         assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].id(), "system-audio");
+        assert_eq!(selected[0].id().await, "system-audio");
         assert!(matches!(audio.sources.as_slice(), [Source::MicPriority]));
         let one = answer("", receive, "9 UDP/TLS/RTP/SAVPF 111\r\na=inactive")?;
         let selected = audio.negotiate(tracks, &one)?;
         assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].id(), "audio");
+        assert_eq!(selected[0].id().await, "audio");
         assert!(matches!(audio.sources.as_slice(), [Source::MicPriority]));
         pc.close().await?;
         Ok(())
     }
 
-    async fn loopback_peers()
-    -> Result<(RTCPeerConnection, RTCPeerConnection, RTCRtpCodecCapability)> {
-        let mut settings = SettingEngine::default();
-        settings.set_include_loopback_candidate(true);
-        settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
-        let (api, opus, _) = rtc_api(settings)?;
-        let sender = api.new_peer_connection(Default::default()).await?;
-        let receiver = api.new_peer_connection(Default::default()).await?;
-        Ok((sender, receiver, opus))
+    struct Loopback {
+        sender: Peer,
+        sender_events: Arc<Events>,
+        receiver: Peer,
+        receiver_events: Arc<Events>,
+        tracks: mpsc::UnboundedReceiver<Arc<dyn TrackRemote>>,
     }
 
-    async fn connect(
-        sender: &RTCPeerConnection,
-        receiver: &RTCPeerConnection,
-    ) -> Result<RTCSessionDescription> {
-        let offer = gather(sender, sender.create_offer(None).await?).await?;
+    async fn loopback_peers() -> Result<Loopback> {
+        let loopback = || {
+            SettingEngineBuilder::new()
+                .with_include_loopback_candidate(true)
+                .build()
+        };
+        let (sender_events, _) = Events::new(|_| {});
+        let sender = peer::build(loopback(), sender_events.clone(), &["127.0.0.1:0"], &[]).await?;
+        let (receiver_events, tracks) = Events::new(|_| {});
+        let receiver =
+            peer::build(loopback(), receiver_events.clone(), &["127.0.0.1:0"], &[]).await?;
+        Ok(Loopback {
+            sender,
+            sender_events,
+            receiver,
+            receiver_events,
+            tracks,
+        })
+    }
+
+    async fn connect(peers: &Loopback) -> Result<RTCSessionDescription> {
+        let (sender, receiver) = (&peers.sender, &peers.receiver);
+        let offer = gather(
+            sender,
+            &peers.sender_events,
+            sender.create_offer(None).await?,
+        )
+        .await?;
         receiver.set_remote_description(offer).await?;
-        let answer = gather(receiver, receiver.create_answer(None).await?).await?;
+        let answer = gather(
+            receiver,
+            &peers.receiver_events,
+            receiver.create_answer(None).await?,
+        )
+        .await?;
         sender.set_remote_description(answer.clone()).await?;
-        while sender.connection_state()
-            != webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Connected
-        {
-            time::sleep(PERIOD).await;
-        }
+        peers.sender_events.wait_connected().await;
         Ok(answer)
     }
 
@@ -2641,10 +2674,22 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
             }),
             ..Default::default()
         })?;
-        let (sender, receiver, opus) = loopback_peers().await?;
-        sound.receive(&receiver);
-        let track = add_track(&sender, opus, "audio", RTCRtpTransceiverDirection::Sendrecv).await?;
-        connect(&sender, &receiver).await?;
+        let peers = loopback_peers().await?;
+        let track = SampleTrack::add(
+            &peers.sender,
+            peer::opus(),
+            "audio",
+            RTCRtpTransceiverDirection::Sendrecv,
+        )
+        .await?;
+        connect(&peers).await?;
+        let Loopback {
+            sender,
+            receiver,
+            tracks,
+            ..
+        } = peers;
+        sound.receive(tracks);
         let cancel = CancellationToken::new();
         let tx = tokio::spawn(source.transmit(
             track,
