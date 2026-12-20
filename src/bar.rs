@@ -979,6 +979,7 @@ impl SettingsEditor {
                 self.planner.clone(),
                 PlannerConfig::default(),
             ),
+            rtc_http_proxy: base.rtc_http_proxy.clone(),
             actions: self.actions.clone(),
         };
         cfg.validate()?;
@@ -9438,6 +9439,7 @@ mod tests {
               "hyprland_bindings": false,
               "portal_input": "dbus",
               "fps": 12.25,
+              "rtc_http_proxy": "127.0.0.1:8080",
               "wake_word": {
                 "enabled": false,
                 "threshold": 0.35
@@ -9478,6 +9480,8 @@ mod tests {
             "--wake-phrase",
             "cli wake",
             "--no-wake-chimes",
+            "--rtc-http-proxy",
+            "127.0.0.1:9090",
             #[cfg(any(target_os = "linux", windows))]
             "--system-audio",
         ];
@@ -9527,8 +9531,10 @@ mod tests {
         assert!(!raw.contains("auto_connect ="));
         assert!(!raw.contains("play_audio ="));
         assert!(!raw.contains("speak_labels ="));
+        assert!(!raw.contains("9090"));
 
         let on_disk = ConfigFile::load_from_path(&toml_path)?;
+        assert_eq!(on_disk.rtc_http_proxy.as_deref(), Some("127.0.0.1:8080"));
         assert_eq!(on_disk.bar_theme, Some(BarTheme::Dark));
         assert_eq!(on_disk.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(on_disk.context.as_deref(), Some("Keep permanent context"));

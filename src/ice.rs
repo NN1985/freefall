@@ -107,9 +107,15 @@ pub struct IceTracker {
     ever_connected: bool,
     remote_sdp_seen: bool,
     remote: RemoteCandidates,
+    http_proxy: bool,
 }
 
 impl IceTracker {
+    /// ICE-TCP runs through a local HTTP CONNECT proxy, so UDP-only hints do not apply.
+    pub fn set_http_proxy(&mut self) {
+        self.http_proxy = true;
+    }
+
     pub fn record_remote_sdp(&mut self, sdp: &str) {
         self.remote = RemoteCandidates::parse_sdp(sdp);
         self.remote_sdp_seen = true;
@@ -164,6 +170,11 @@ impl IceTracker {
             || !matches!(self.state, IceState::Checking | IceState::Failed)
         {
             return None;
+        }
+        if self.http_proxy {
+            return Some(
+                "ICE-TCP through the RTC HTTP proxy did not complete; check that the proxy permits CONNECT to port 443",
+            );
         }
         if self.remote.has_tcp_passive {
             if self.remote.has_udp {
@@ -389,6 +400,15 @@ mod tests {
             connected_tracker.update_state(IceState::Failed).as_deref(),
             Some("[RTC] ICE failed")
         );
+
+        // Through the HTTP proxy, the UDP-only hint would point the user the wrong way.
+        let mut proxied = IceTracker::default();
+        proxied.set_http_proxy();
+        proxied.record_remote_sdp(tcp_only);
+        assert_eq!(proxied.update_state(IceState::Checking), None);
+        let proxied_msg = proxied.startup_diagnostic().unwrap();
+        assert!(proxied_msg.contains("RTC HTTP proxy"));
+        assert!(!proxied_msg.contains("UDP only"));
 
         // Before remote SDP arrives, startup error stays untouched.
         let empty_tracker = IceTracker::default();
