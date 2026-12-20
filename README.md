@@ -351,10 +351,10 @@ Freefall builds with stable Rust (1.85+ for edition 2024), `curl`, `tar`, `patch
     libX11-devel libXcursor-devel libXi-devel libXrandr-devel
   ```
 
-Prepare the patched `webrtc-sctp` crate in `.deps/webrtc-sctp` (applying [`reserve-stream-zero.patch`](reserve-stream-zero.patch)) and build all three binaries:
+Build all three binaries:
 
 ```sh
-./scripts/prepare-deps.sh && cargo build --release --locked --bins
+cargo build --release --locked --bins
 ```
 
 Keep `target/release/freefall`, `freefall-rtc`, and `freefall-wayland` together when moving or installing them.
@@ -366,7 +366,6 @@ Optional runtime tools on `PATH`: `pacat` (`pulseaudio-utils` / `pipewire-pulse`
 Install stable Rust (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools with the Windows SDK, CMake, NASM, Git for Windows, and PowerShell 7. Leave `CMAKE_GENERATOR` unset so Cargo selects Visual Studio and builds Opus with the static MSVC runtime.
 
 ```powershell
-pwsh -File scripts\prepare-deps.ps1
 $env:CMAKE_POLICY_VERSION_MINIMUM = "3.5"
 cargo build --release --locked --bin freefall --bin freefall-rtc
 ```
