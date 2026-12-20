@@ -19,6 +19,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -156,7 +157,9 @@ class SkydiveSignalingTest {
                         assertEquals("https://chatgpt.com/realtime/sd", request.url.toString())
                         assertEquals("Bearer access-${bodies.size + 1}", request.header("Authorization"))
                         assertEquals("account", request.header("chatgpt-account-id"))
-                        assertTrue(request.header("User-Agent").orEmpty().contains("SkydiveEvents/1"))
+                        val userAgent = request.header("User-Agent").orEmpty()
+                        assertTrue(userAgent.startsWith("Freefall/") && userAgent.endsWith(" (android) SkydiveEvents/1"))
+                        assertNull(request.header("OAI-Client-Version"))
                         bodies += Buffer().also { request.body!!.writeTo(it) }.readUtf8()
                         val response =
                             Response

@@ -6,6 +6,8 @@ These notes describe what freefall has exercised against the undocumented servic
 
 The Rust controller reads the signed-in Codex account, posts JSON to `https://chatgpt.com/realtime/sd` with bearer authentication and the ChatGPT account ID, and passes the answer SDP to the peer. It does not follow redirects. `--probe` checks account access separately without signaling a session.
 
+Desktop and Android clients identify themselves as `Freefall/<version> (<os>) SkydiveEvents/1` and send no `oai-client-version`. In December 2026 the offer endpoint began returning 403 for `oai-client-version` values below a moving minimum (`26.1215.40050` was refused, `26.1215.40051` accepted), while omitting the header succeeded. The user agent did not affect the result.
+
 Both transports share the same Rust command loop. The native worker reads length-prefixed JSON and JPEG on stdin and emits JSON lines on stdout. The optional Chrome page uses a loopback WebSocket for frames and events. Its connection ID allows one same-origin offer while the socket is active. A disconnect cancels pending signaling, releases held input and clears the overlay.
 
 An abbreviated offer for a voice-only question looks like this.
