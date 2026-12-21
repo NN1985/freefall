@@ -4166,14 +4166,7 @@ impl BarApp {
         ui.spacing_mut().item_spacing.x = 6.0;
         let hide_on_close =
             self.state.close_behavior(self.tray.is_available()) == CloseBehavior::HideToTray;
-        let close = button_raw(
-            ui,
-            "",
-            p.ghost_tint(),
-            Lead::Cross,
-            true,
-            ButtonSpec::CLOSE,
-        );
+        let close = button_raw(ui, "", p.ghost_tint(), Lead::Cross, true, ButtonSpec::CLOSE);
         close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
         if close
             .on_hover_text(if hide_on_close {
@@ -5293,8 +5286,8 @@ impl BarApp {
                         p.ghost_tint()
                     };
                 if button(ui, label, tint, Lead::None, true, ButtonSpec::TAB)
-                .on_hover_text(hint)
-                .clicked()
+                    .on_hover_text(hint)
+                    .clicked()
                 {
                     self.toggle_pane(ctx, pane);
                 }
@@ -8106,9 +8099,7 @@ fn segmented<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) 
 /// The first label of a settings row, padded so the controls after it line up in a column.
 fn row_label(ui: &mut egui::Ui, p: &Palette, text: &str) {
     let font = FontId::proportional(12.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font, p.muted);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, p.muted);
     let width = galley.size().x.max(ROW_LABEL_WIDTH);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
     ui.painter().galley(
@@ -8127,8 +8118,7 @@ fn underline_tab(ui: &mut egui::Ui, p: &Palette, label: &str, active: bool) -> e
         .layout_no_wrap(label.to_owned(), font.clone(), p.text)
         .size()
         .x;
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, SUBTAB_HEIGHT), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, SUBTAB_HEIGHT), Sense::click());
     if ui.is_rect_visible(rect) {
         let color = if active || response.hovered() || response.has_focus() {
             p.text
