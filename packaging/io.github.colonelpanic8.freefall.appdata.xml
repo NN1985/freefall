@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.14.0" date="2026-12-20">
+      <description>
+        <p>Adds planner reasoning-effort and fast service-tier settings, and the xhigh Skydive reasoning effort.</p>
+      </description>
+    </release>
     <release version="0.13.3" date="2026-12-20">
       <description>
         <p>The native desktop peer now dials passive ICE-TCP candidates, so sessions connect when Skydive is reachable only over TCP.</p>

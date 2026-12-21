@@ -35,7 +35,7 @@ android {
         minSdk = 24
         targetSdk = 37
         versionCode = providers.environmentVariable("FREEFALL_VERSION_CODE").orNull?.toInt() ?: 3001
-        versionName = providers.environmentVariable("FREEFALL_VERSION_NAME").orNull ?: "0.13.3-dev"
+        versionName = providers.environmentVariable("FREEFALL_VERSION_NAME").orNull ?: "0.14.0-dev"
     }
 
     if (configuredSigningValues.isNotEmpty()) {

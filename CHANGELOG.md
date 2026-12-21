@@ -2,6 +2,12 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.14.0]
+
+### Added
+- Planner speed settings: `[planner].reasoning_effort` and `service_tier`, also `--planner-reasoning-effort`, `--planner-service-tier` and **Settings → Planner → Effort / Fast**. `fast` requests Codex priority processing, which made planner turns about a quarter faster in testing and uses more quota.
+- `xhigh` Skydive reasoning effort on desktop and Android, now accepted by the service.
+
 ## [0.13.3]
 
 ### Fixed
