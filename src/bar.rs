@@ -61,9 +61,11 @@ mod x11;
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
 pub const BAR_STATE_FILE_NAME: &str = "bar-state.json";
 const BAR_WIDTH_COLLAPSED: f32 = 480.0;
-const BAR_WIDTH_COMPACT: f32 = 340.0;
+const BAR_WIDTH_COMPACT: f32 = 400.0;
 const BAR_HEIGHT_INITIAL: f32 = 48.0;
-const PANEL_RADIUS: u8 = 14;
+const PANEL_RADIUS: u8 = 22;
+const PILL_RADIUS: u8 = 24;
+const LIVE_INDICATOR_WIDTH: f32 = 58.0;
 const LOG_HEIGHT: f32 = 132.0;
 const CONTEXT_HEIGHT: f32 = 112.0;
 const SETTINGS_HEIGHT: f32 = 300.0;
@@ -3932,9 +3934,14 @@ fn should_emit_bar_input(
 struct BarApp {
     state: BarState,
     palette: Palette,
+    // The bar no longer draws the brand marks; the textures stay loaded for the tray and tests.
+    #[allow(dead_code)]
     wordmark_light: egui::TextureHandle,
+    #[allow(dead_code)]
     wordmark_dark: egui::TextureHandle,
+    #[allow(dead_code)]
     mark: egui::TextureHandle,
+    live_since: Option<Instant>,
     actions: mpsc::UnboundedSender<BarAction>,
     events: mpsc::UnboundedReceiver<BarEvent>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
@@ -3992,6 +3999,7 @@ impl BarApp {
             wordmark_light,
             wordmark_dark,
             mark,
+            live_since: None,
             actions,
             events,
             repaint,
@@ -4010,6 +4018,7 @@ impl BarApp {
         }
     }
 
+    #[allow(dead_code)]
     fn active_wordmark(&self) -> &egui::TextureHandle {
         if self.palette.dark {
             &self.wordmark_dark
@@ -4145,7 +4154,15 @@ impl BarApp {
         ui.spacing_mut().item_spacing.x = 6.0;
         let hide_on_close =
             self.state.close_behavior(self.tray.is_available()) == CloseBehavior::HideToTray;
-        let close = button(ui, "×", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE);
+        let close = button_raw(
+            ui,
+            "",
+            p.ghost_tint(),
+            Lead::Cross,
+            true,
+            ButtonSpec::CLOSE,
+        );
+        close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
         if close
             .on_hover_text(if hide_on_close {
                 "Hide to system tray"
@@ -4166,7 +4183,7 @@ impl BarApp {
             ui,
             "",
             p.ghost_tint(),
-            Lead::Chevron { open: expanded },
+            Lead::Expand { open: expanded },
             true,
             ButtonSpec::CLOSE,
         )
@@ -4182,6 +4199,9 @@ impl BarApp {
             self.state.expanded = !expanded;
             ctx.request_repaint();
         }
+
+        let (divider, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
+        ui.painter().rect_filled(divider, 0.0, p.border);
 
         let session = primary_session_button(ui, &p, &self.state);
         // A double-click on Stop must not start a new session.
@@ -4207,7 +4227,18 @@ impl BarApp {
         {
             self.dispatch(action);
         }
-        mic.rect.left()
+        let Some(since) = self.live_since else {
+            return mic.rect.left();
+        };
+        let secs = since.elapsed().as_secs();
+        ui.label(
+            RichText::new(format!("{:02}:{:02}", secs / 60, secs % 60))
+                .size(12.0)
+                .color(p.muted),
+        );
+        let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+        ui.painter().circle_filled(dot.center(), 3.5, p.ok);
+        dot.left()
     }
 
     fn prompt_field(
@@ -4237,13 +4268,35 @@ impl BarApp {
         } else {
             hint
         };
-        let input = ui.add_sized(
-            Vec2::new(ui.available_width(), ButtonSpec::SEND.height),
-            TextEdit::singleline(&mut self.state.prompt_draft)
-                .font(FontId::proportional(14.0))
-                .hint_text(RichText::new(hint).color(p.faint))
-                .margin(Margin::symmetric(10, 7)),
-        );
+        // Collapsed, the prompt is plain text in the pill. Expanded, it sits on a soft field.
+        let field_fill = if self.state.expanded {
+            p.surface
+        } else {
+            p.panel
+        };
+        let draft = &mut self.state.prompt_draft;
+        let input = ui
+            .scope(|ui| {
+                let visuals = ui.visuals_mut();
+                visuals.extreme_bg_color = field_fill;
+                visuals.selection.stroke = Stroke::NONE;
+                for widget in [
+                    &mut visuals.widgets.inactive,
+                    &mut visuals.widgets.hovered,
+                    &mut visuals.widgets.active,
+                ] {
+                    widget.bg_stroke = Stroke::NONE;
+                    widget.corner_radius = CornerRadius::same(16);
+                }
+                ui.add_sized(
+                    Vec2::new(ui.available_width(), ButtonSpec::SEND.height),
+                    TextEdit::singleline(draft)
+                        .font(FontId::proportional(14.5))
+                        .hint_text(RichText::new(hint).color(p.faint))
+                        .margin(Margin::symmetric(12, 7)),
+                )
+            })
+            .inner;
         let enter_pressed = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if (enter_pressed || send_clicked)
             && let Some(action) = self.state.submit_prompt()
@@ -4377,15 +4430,9 @@ impl BarApp {
         let p = self.palette;
         ui.horizontal(|ui| {
             ui.set_min_height(ButtonSpec::SEND.height);
-            let mark = ui
-                .add(
-                    egui::Image::new(&self.mark)
-                        .fit_to_exact_size(Vec2::splat(22.0))
-                        .alt_text("Freefall")
-                        .sense(Sense::drag()),
-                )
-                .on_hover_text("Drag to move");
-            self.start_bar_drag(&mark);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let grip = drag_grip(ui, &p);
+            self.start_bar_drag(&grip);
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let tint = if self.state.session_context_dirty() {
                     p.warning_tint()
@@ -4416,7 +4463,7 @@ impl BarApp {
                         self.dispatch(action);
                     }
                 }
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 2.0;
                 let input = self.prompt_field(ui, "Ask Skydive…", false);
                 // egui keeps widget focus after the window loses it.
                 let window_focused = ui.input(|i| i.focused);
@@ -4943,14 +4990,9 @@ impl BarApp {
         let p = self.palette;
         let header = ui.horizontal(|ui| {
             ui.set_min_height(ButtonSpec::ACTION.height);
-            let wordmark = ui.add(
-                egui::Image::new(self.active_wordmark())
-                    .max_height(25.0)
-                    .alt_text("Freefall")
-                    .sense(Sense::drag()),
-            );
-            self.start_bar_drag(&wordmark);
-            let mode_resp = ui.label(RichText::new(self.mode_badge()).size(11.5).color(p.muted));
+            let grip = drag_grip(ui, &p);
+            self.start_bar_drag(&grip);
+            let mode_resp = ui.label(RichText::new(self.mode_badge()).size(12.0).color(p.muted));
             let mut drag_left = mode_resp.rect.right();
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let (label, tint) = if self.state.session_context_dirty() {
@@ -5122,7 +5164,7 @@ impl BarApp {
                     ui,
                     &p,
                     "Clear overlay",
-                    p.secondary_tint(),
+                    p.ghost_tint(),
                     true,
                     ButtonSpec::CHIP,
                 );
@@ -5134,7 +5176,7 @@ impl BarApp {
                     ui,
                     &p,
                     "Test overlay",
-                    p.accent_tint(),
+                    p.ghost_tint(),
                     self.state.overlay,
                     ButtonSpec::CHIP,
                 );
@@ -7192,48 +7234,48 @@ struct Palette {
 impl Palette {
     const LIGHT: Self = Self {
         dark: false,
-        panel: Color32::from_rgb(248, 250, 253),
-        surface: Color32::from_rgb(234, 240, 248),
+        panel: Color32::from_rgb(252, 252, 251),
+        surface: Color32::from_rgb(238, 238, 236),
         input: Color32::WHITE,
-        border: Color32::from_rgb(203, 214, 229),
-        text: Color32::from_rgb(20, 31, 50),
-        muted: Color32::from_rgb(88, 104, 130),
-        faint: Color32::from_rgb(157, 170, 190),
-        primary: Color32::from_rgb(14, 126, 235),
-        on_primary: Color32::WHITE,
-        accent: Color32::from_rgb(10, 108, 208),
-        accent_bg: Color32::from_rgb(221, 237, 255),
+        border: Color32::from_rgb(226, 226, 223),
+        text: Color32::from_rgb(17, 17, 19),
+        muted: Color32::from_rgb(96, 96, 102),
+        faint: Color32::from_rgb(150, 150, 156),
+        primary: Color32::from_rgb(17, 17, 19),
+        on_primary: Color32::from_rgb(250, 250, 250),
+        accent: Color32::from_rgb(17, 17, 19),
+        accent_bg: Color32::from_rgb(230, 230, 227),
         ok: Color32::from_rgb(20, 128, 68),
-        ok_bg: Color32::from_rgb(220, 245, 230),
-        amber: Color32::from_rgb(178, 92, 0),
-        warn_bg: Color32::from_rgb(255, 240, 212),
-        red: Color32::from_rgb(217, 45, 45),
-        red_text: Color32::from_rgb(186, 32, 32),
-        err_bg: Color32::from_rgb(253, 228, 228),
-        log_bg: Color32::from_rgb(239, 244, 250),
+        ok_bg: Color32::from_rgb(222, 243, 230),
+        amber: Color32::from_rgb(170, 90, 0),
+        warn_bg: Color32::from_rgb(252, 240, 216),
+        red: Color32::from_rgb(208, 48, 48),
+        red_text: Color32::from_rgb(180, 34, 34),
+        err_bg: Color32::from_rgb(251, 230, 230),
+        log_bg: Color32::from_rgb(244, 244, 242),
     };
 
     const DARK: Self = Self {
         dark: true,
-        panel: Color32::from_rgb(18, 22, 31),
-        surface: Color32::from_rgb(30, 38, 53),
-        input: Color32::from_rgb(12, 16, 24),
-        border: Color32::from_rgb(52, 65, 87),
-        text: Color32::from_rgb(236, 241, 249),
-        muted: Color32::from_rgb(150, 164, 186),
-        faint: Color32::from_rgb(92, 105, 127),
-        primary: Color32::from_rgb(16, 138, 150),
-        on_primary: Color32::WHITE,
-        accent: Color32::from_rgb(64, 220, 240),
-        accent_bg: Color32::from_rgb(16, 56, 62),
-        ok: Color32::from_rgb(76, 217, 132),
-        ok_bg: Color32::from_rgb(18, 56, 34),
-        amber: Color32::from_rgb(242, 163, 58),
-        warn_bg: Color32::from_rgb(66, 36, 14),
-        red: Color32::from_rgb(214, 58, 58),
-        red_text: Color32::from_rgb(255, 140, 140),
-        err_bg: Color32::from_rgb(72, 24, 24),
-        log_bg: Color32::from_rgb(12, 16, 24),
+        panel: Color32::from_rgb(17, 17, 19),
+        surface: Color32::from_rgb(38, 38, 41),
+        input: Color32::from_rgb(10, 10, 12),
+        border: Color32::from_rgb(44, 44, 48),
+        text: Color32::from_rgb(244, 244, 245),
+        muted: Color32::from_rgb(160, 160, 166),
+        faint: Color32::from_rgb(108, 108, 114),
+        primary: Color32::from_rgb(244, 244, 245),
+        on_primary: Color32::from_rgb(17, 17, 19),
+        accent: Color32::from_rgb(244, 244, 245),
+        accent_bg: Color32::from_rgb(50, 50, 54),
+        ok: Color32::from_rgb(95, 211, 138),
+        ok_bg: Color32::from_rgb(20, 48, 32),
+        amber: Color32::from_rgb(236, 168, 72),
+        warn_bg: Color32::from_rgb(56, 38, 16),
+        red: Color32::from_rgb(206, 60, 60),
+        red_text: Color32::from_rgb(250, 142, 142),
+        err_bg: Color32::from_rgb(62, 24, 24),
+        log_bg: Color32::from_rgb(10, 10, 12),
     };
 
     fn for_theme(theme: BarTheme) -> Self {
@@ -7254,7 +7296,7 @@ impl Palette {
     fn secondary_tint(&self) -> Tint {
         Tint {
             fill: self.surface,
-            stroke: self.border,
+            stroke: self.surface,
             text: self.text,
         }
     }
@@ -7262,7 +7304,7 @@ impl Palette {
     fn accent_tint(&self) -> Tint {
         Tint {
             fill: self.accent_bg,
-            stroke: mix(self.accent_bg, self.accent, 0.45),
+            stroke: self.accent_bg,
             text: self.accent,
         }
     }
@@ -7294,7 +7336,7 @@ impl Palette {
     fn off_tint(&self) -> Tint {
         Tint {
             fill: self.surface,
-            stroke: self.border,
+            stroke: self.surface,
             text: self.muted,
         }
     }
@@ -7359,10 +7401,14 @@ enum Lead {
         filled: bool,
     },
     Spinner,
-    Stop,
     Chevron {
         open: bool,
     },
+    /// Window expand and collapse: points down when closed, up when open.
+    Expand {
+        open: bool,
+    },
+    Cross,
     Mic {
         on: bool,
         level: f32,
@@ -7384,18 +7430,18 @@ struct ButtonSpec {
 
 impl ButtonSpec {
     const ACTION: Self = Self {
-        font: 12.5,
-        height: 26.0,
-        min_width: 94.0,
-        pad: 12.0,
-        radius: 13,
+        font: 13.5,
+        height: 32.0,
+        min_width: 82.0,
+        pad: 15.0,
+        radius: 16,
     };
     const SEND: Self = Self {
-        font: 13.0,
+        font: 13.5,
         height: 32.0,
         min_width: 68.0,
-        pad: 14.0,
-        radius: 8,
+        pad: 15.0,
+        radius: 16,
     };
     const CHIP: Self = Self {
         font: 12.0,
@@ -7420,10 +7466,10 @@ impl ButtonSpec {
     };
     const CLOSE: Self = Self {
         font: 17.0,
-        height: 26.0,
-        min_width: 26.0,
+        height: 32.0,
+        min_width: 32.0,
         pad: 6.0,
-        radius: 8,
+        radius: 16,
     };
     const BADGE: Self = Self {
         font: 11.0,
@@ -7518,29 +7564,43 @@ fn button_raw(
             Lead::Spinner => egui::Spinner::new()
                 .color(tint.text)
                 .paint_at(ui, egui::Rect::from_center_size(center, Vec2::splat(13.0))),
-            Lead::Stop => {
-                painter.rect_filled(
-                    egui::Rect::from_center_size(center, Vec2::splat(8.0)),
-                    CornerRadius::same(1),
-                    tint.text,
-                );
-            }
             Lead::Chevron { open } => {
-                let r = LEAD_SIZE / 2.0;
+                let r = 3.0;
                 let points = if open {
                     vec![
-                        center + Vec2::new(-r, -r * 0.6),
-                        center + Vec2::new(r, -r * 0.6),
-                        center + Vec2::new(0.0, r * 0.8),
+                        center + Vec2::new(-r, -r * 0.5),
+                        center + Vec2::new(0.0, r * 0.5),
+                        center + Vec2::new(r, -r * 0.5),
                     ]
                 } else {
                     vec![
-                        center + Vec2::new(-r * 0.6, -r),
-                        center + Vec2::new(r * 0.8, 0.0),
-                        center + Vec2::new(-r * 0.6, r),
+                        center + Vec2::new(-r * 0.5, -r),
+                        center + Vec2::new(r * 0.5, 0.0),
+                        center + Vec2::new(-r * 0.5, r),
                     ]
                 };
-                painter.add(egui::Shape::convex_polygon(points, tint.text, Stroke::NONE));
+                painter.add(egui::Shape::line(points, Stroke::new(1.5, tint.text)));
+            }
+            Lead::Expand { open } => {
+                let dy = if open { -2.0 } else { 2.0 };
+                let points = vec![
+                    center + Vec2::new(-4.0, -dy),
+                    center + Vec2::new(0.0, dy),
+                    center + Vec2::new(4.0, -dy),
+                ];
+                painter.add(egui::Shape::line(points, Stroke::new(1.5, tint.text)));
+            }
+            Lead::Cross => {
+                let stroke = Stroke::new(1.5, tint.text);
+                for sign in [-1.0, 1.0] {
+                    painter.line_segment(
+                        [
+                            center + Vec2::new(-3.5, -3.5 * sign),
+                            center + Vec2::new(3.5, 3.5 * sign),
+                        ],
+                        stroke,
+                    );
+                }
             }
             Lead::Mic {
                 on,
@@ -7626,6 +7686,9 @@ fn audio_device_picker(
     changed
 }
 
+const SWITCH_SIZE: Vec2 = Vec2::new(28.0, 16.0);
+
+/// A label with a small switch. Draws no outline or fill of its own.
 fn toggle_chip(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -7634,31 +7697,100 @@ fn toggle_chip(
     enabled: bool,
     warning: bool,
 ) -> egui::Response {
-    let tint = match (*selected, warning) {
-        (true, true) => palette.warning_tint(),
-        (true, false) => palette.accent_tint(),
-        (false, _) => palette.off_tint(),
-    };
-    let tint = if enabled {
-        tint
+    let spec = ButtonSpec::CHIP;
+    let font = FontId::proportional(spec.font + 0.5);
+    let text_width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), palette.text)
+        .size()
+        .x;
+    let gap = 8.0;
+    let width = text_width + gap + SWITCH_SIZE.x + 12.0;
+    let sense = if enabled {
+        Sense::click()
     } else {
-        palette.disabled(tint)
+        Sense::hover()
     };
-    let response = button_raw(
-        ui,
-        label,
-        tint,
-        Lead::Dot { filled: *selected },
-        enabled,
-        ButtonSpec::CHIP,
-    );
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, spec.height), sense);
     if response.clicked() {
         *selected = !*selected;
     }
+
+    if ui.is_rect_visible(rect) {
+        let on = *selected;
+        let mut text_color = if on { palette.text } else { palette.muted };
+        let mut track = match (on, warning) {
+            (true, true) => palette.amber,
+            (true, false) => palette.primary,
+            (false, _) => mix(palette.panel, palette.text, 0.16),
+        };
+        let mut knob = if on {
+            palette.on_primary
+        } else {
+            mix(palette.panel, palette.text, 0.6)
+        };
+        if !enabled {
+            text_color = palette.faint;
+            track = mix(track, palette.panel, 0.6);
+            knob = mix(knob, palette.panel, 0.4);
+        } else if response.hovered() {
+            text_color = palette.text;
+        }
+        let painter = ui.painter();
+        let galley = painter.layout_no_wrap(label.to_owned(), font, text_color);
+        painter.galley(
+            Pos2::new(rect.left() + 2.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            text_color,
+        );
+        let switch = egui::Rect::from_center_size(
+            Pos2::new(rect.right() - 10.0 - SWITCH_SIZE.x / 2.0, rect.center().y),
+            SWITCH_SIZE,
+        );
+        painter.rect_filled(switch, CornerRadius::same(8), track);
+        if response.has_focus() {
+            painter.rect_stroke(
+                switch.expand(2.0),
+                CornerRadius::same(10),
+                Stroke::new(1.5, ui.visuals().selection.stroke.color),
+                StrokeKind::Outside,
+            );
+        }
+        let travel = SWITCH_SIZE.x / 2.0 - SWITCH_SIZE.y / 2.0;
+        let knob_x = switch.center().x + if on { travel } else { -travel };
+        painter.circle_filled(Pos2::new(knob_x, switch.center().y), 5.0, knob);
+    }
+
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *selected, label)
     });
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Six-dot handle that replaces the brand mark as the place to drag the bar from.
+fn drag_grip(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(22.0, 32.0), Sense::drag());
+    if ui.is_rect_visible(rect) {
+        let color = if response.hovered() || response.dragged() {
+            p.muted
+        } else {
+            p.faint
+        };
+        let painter = ui.painter();
+        for col in [-3.0, 3.0] {
+            for row in [-5.0, 0.0, 5.0] {
+                painter.circle_filled(rect.center() + Vec2::new(col, row), 1.3, color);
+            }
+        }
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, "Drag to move"));
     response
+        .on_hover_cursor(egui::CursorIcon::Grab)
+        .on_hover_text("Drag to move")
 }
 
 fn action_button(
@@ -7719,11 +7851,7 @@ fn paint_mic(
 ) {
     let stroke = Stroke::new(1.5, color);
     let capsule = egui::Rect::from_center_size(center + Vec2::new(0.0, -2.5), Vec2::new(6.0, 9.0));
-    if on {
-        painter.rect_filled(capsule, CornerRadius::same(3), color);
-    } else {
-        painter.rect_stroke(capsule, CornerRadius::same(3), stroke, StrokeKind::Inside);
-    }
+    painter.rect_stroke(capsule, CornerRadius::same(3), stroke, StrokeKind::Inside);
     let cradle: Vec<Pos2> = (0..=12)
         .map(|i| {
             let angle = std::f32::consts::PI * i as f32 / 12.0;
@@ -7822,13 +7950,12 @@ fn mic_button(ui: &mut egui::Ui, p: &Palette, state: &BarState, level: f32) -> e
     };
     let stuck_off = state.is_active() && state.live_mic.is_none();
     let mut tint = match (on, stuck_off) {
-        (true, _) => p.accent_tint(),
-        (false, true) => p.disabled(p.off_tint()),
-        (false, false) => p.off_tint(),
+        (true, _) => Tint::solid(Color32::TRANSPARENT, p.text),
+        (false, true) => Tint::solid(Color32::TRANSPARENT, p.faint),
+        (false, false) => p.ghost_tint(),
     };
     if active_level > 0.0 {
-        tint.fill = mix(tint.fill, p.accent, 0.16 * active_level);
-        tint.stroke = mix(tint.stroke, p.accent, 0.7 * active_level);
+        tint.fill = p.surface;
     }
     let hint = match (state.is_active(), state.live_mic) {
         (true, Some(true)) => "Mute the microphone",
@@ -7857,7 +7984,7 @@ fn mic_button(ui: &mut egui::Ui, p: &Palette, state: &BarState, level: f32) -> e
         Lead::Mic {
             on,
             level: active_level,
-            meter_color: p.accent,
+            meter_color: p.text,
         },
         true,
         ButtonSpec::CLOSE,
@@ -7884,7 +8011,7 @@ fn primary_session_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> e
                 ui,
                 "Sign in",
                 p.primary_tint(),
-                Lead::Dot { filled: false },
+                Lead::None,
                 true,
                 ButtonSpec::ACTION,
             )
@@ -7899,7 +8026,7 @@ fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egu
         ConnectionState::Disconnected => (
             "Connect",
             p.primary_tint(),
-            Lead::Dot { filled: false },
+            Lead::None,
             "Start a Skydive session",
         ),
         ConnectionState::Connecting => (
@@ -7910,14 +8037,14 @@ fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egu
         ),
         ConnectionState::Connected => (
             "Stop",
-            p.danger_tint(),
-            Lead::Stop,
+            p.secondary_tint(),
+            Lead::None,
             "Stop the session, release input and clear the overlay (Esc twice)",
         ),
         ConnectionState::Demo => (
             "Stop",
-            p.danger_tint(),
-            Lead::Stop,
+            p.secondary_tint(),
+            Lead::None,
             "Stop the local overlay preview",
         ),
     };
@@ -8106,16 +8233,27 @@ impl eframe::App for BarApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
+        if self.state.connection == ConnectionState::Connected {
+            self.live_since.get_or_insert(now);
+            ctx.request_repaint_after(Duration::from_secs(1));
+        } else {
+            self.live_since = None;
+        }
+
         let expanded = self.state.expanded;
         // The window is transparent; the rounded panel is the only visible surface.
         let panel_frame = Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(PANEL_RADIUS))
-            .inner_margin(if expanded {
-                Margin::symmetric(16, 12)
+            .corner_radius(CornerRadius::same(if expanded {
+                PANEL_RADIUS
             } else {
-                Margin::symmetric(10, 8)
+                PILL_RADIUS
+            }))
+            .inner_margin(if expanded {
+                Margin::symmetric(14, 12)
+            } else {
+                Margin::symmetric(8, 8)
             });
         let chrome_height = panel_frame.total_margin().sum().y;
 
@@ -8150,10 +8288,15 @@ impl eframe::App for BarApp {
             || self.state.sign_in.is_visible()
         {
             BAR_WIDTH_COLLAPSED
-        } else if self.state.live_overlay.is_some() {
-            BAR_WIDTH_COMPACT + ButtonSpec::CLOSE.min_width + 6.0
         } else {
-            BAR_WIDTH_COMPACT
+            let mut compact = BAR_WIDTH_COMPACT;
+            if self.state.live_overlay.is_some() {
+                compact += ButtonSpec::CLOSE.min_width + 6.0;
+            }
+            if self.live_since.is_some() {
+                compact += LIVE_INDICATOR_WIDTH;
+            }
+            compact
         };
         self.fit_size(&ctx, width, content_height + chrome_height);
         self.sync_tray();
