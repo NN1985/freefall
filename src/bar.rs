@@ -577,6 +577,7 @@ pub enum BarAction {
     SendText(String),
     UpdateSessionContext(Option<String>),
     SetClearContextOnDisconnect(bool),
+    SetTaskMemory(bool),
     InjectSessionContext(String),
     ConfirmResponse {
         command_id: String,
@@ -3246,6 +3247,9 @@ fn spawn_driver(
                         BarAction::UpdateSessionContext(context) => {
                             prefs.set_session_context(context);
                         }
+                        BarAction::SetTaskMemory(enabled) => {
+                            base_opts.task_memory = enabled;
+                        }
                         BarAction::SetClearContextOnDisconnect(clear) => {
                             prefs.clear_context_on_disconnect = clear;
                         }
@@ -5297,16 +5301,31 @@ impl BarApp {
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Session context")
+                        RichText::new("Temporary notes")
                             .size(12.0)
                             .strong()
                             .color(p.text),
                     );
-                    ui.label(
-                        RichText::new("Transient — not saved to config.toml")
-                            .size(11.0)
-                            .color(p.muted),
-                    );
+                    if self.state.base_opts.mode != Mode::Android {
+                        let idle = !self.state.is_active();
+                        let memory = toggle_chip(
+                            ui,
+                            &p,
+                            &mut self.state.base_opts.task_memory,
+                            "Task memory (beta)",
+                            idle,
+                            false,
+                        )
+                        .on_hover_text(
+                            "Save tasks locally and send them to Skydive on reconnect. \
+                             Saved requests can be read on this computer. Turning this off keeps the archive. \
+                             The notes below are separate.",
+                        )
+                        .on_disabled_hover_text("Disconnect before changing task memory.");
+                        if memory.clicked() {
+                            self.dispatch(BarAction::SetTaskMemory(self.state.base_opts.task_memory));
+                        }
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (state_text, state_color) = if self.state.session_context_dirty() {
                             ("Unapplied edits", p.amber)
@@ -5367,7 +5386,7 @@ impl BarApp {
                         false,
                     )
                     .on_hover_text(
-                        "Automatically clear these transient notes when the active session disconnects",
+                        "Clear these notes on disconnect. Saved task memory is unaffected.",
                     );
                     if clear_toggle.clicked() {
                         clear_on_disconnect_changed = true;
