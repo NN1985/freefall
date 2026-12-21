@@ -386,7 +386,7 @@ pub struct Options {
     #[arg(long, default_value = "")]
     pub steer_on_step2: String,
     /// Model reasoning effort (defaults to config.toml or low).
-    #[arg(long, value_parser = ["none", "xlow", "low", "medium", "high"])]
+    #[arg(long, value_parser = ["none", "xlow", "low", "medium", "high", "xhigh"])]
     reasoning_effort: Option<String>,
     /// Screen captures per second, up to 30 (defaults to config.toml or 10).
     #[arg(long)]
@@ -431,6 +431,12 @@ pub struct Options {
     /// Vision model for the planner (default: gpt-6.3-astra).
     #[arg(long, help_heading = "Advanced planning", value_name = "MODEL")]
     planner_model: Option<String>,
+    /// Reasoning effort for planner turns (default: low). Supported values depend on the model.
+    #[arg(long, help_heading = "Advanced planning", value_name = "EFFORT")]
+    planner_reasoning_effort: Option<String>,
+    /// Codex service tier for planner turns: `fast` for priority processing (more quota), or `default`.
+    #[arg(long, help_heading = "Advanced planning", value_name = "TIER")]
+    planner_service_tier: Option<String>,
     /// Seconds between routine planner reviews (5..=3600, default: 15).
     #[arg(long, help_heading = "Advanced planning", value_name = "SECONDS")]
     planner_interval: Option<u64>,
@@ -473,6 +479,16 @@ impl Options {
         config.enabled = self.planner_enabled();
         if let Some(model) = &self.planner_model {
             config.model.clone_from(model);
+        }
+        if let Some(effort) = &self.planner_reasoning_effort {
+            config.reasoning_effort.clone_from(effort);
+        }
+        if let Some(tier) = &self.planner_service_tier {
+            config.service_tier = if tier == "default" {
+                String::new()
+            } else {
+                tier.clone()
+            };
         }
         if let Some(interval) = self.planner_interval {
             config.interval_seconds = interval;
@@ -792,6 +808,14 @@ impl Options {
             (self.planner, "--planner"),
             (self.no_planner, "--no-planner"),
             (self.planner_model.is_some(), "--planner-model"),
+            (
+                self.planner_reasoning_effort.is_some(),
+                "--planner-reasoning-effort",
+            ),
+            (
+                self.planner_service_tier.is_some(),
+                "--planner-service-tier",
+            ),
             (self.planner_interval.is_some(), "--planner-interval"),
             (
                 self.planner_review_on_report.is_some(),

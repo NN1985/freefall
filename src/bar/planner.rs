@@ -106,7 +106,7 @@ impl BarApp {
                 *save_immediate = true;
             }
             ui.label(
-                RichText::new("Mode, model and prompt apply on the next connection.")
+                RichText::new("Mode, model, speed and prompt apply on the next connection.")
                     .size(12.0)
                     .color(p.muted),
             );
@@ -123,6 +123,25 @@ impl BarApp {
             *mark_debounced |= ui
                 .add(TextEdit::singleline(&mut planner.model).desired_width(175.0))
                 .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Effort").size(12.0).color(p.muted));
+            *mark_debounced |= ui
+                .add(
+                    TextEdit::singleline(&mut planner.reasoning_effort)
+                        .desired_width(70.0)
+                        .hint_text("low"),
+                )
+                .on_hover_text("Supported values depend on the model, for example low, medium, high or xhigh.")
+                .changed();
+            let mut fast = !planner.service_tier.is_empty();
+            if toggle_chip(ui, p, &mut fast, "Fast", true, false)
+                .on_hover_text("Priority processing for planner turns. Responds faster and uses more Codex quota.")
+                .clicked()
+            {
+                planner.service_tier = if fast { "fast".into() } else { String::new() };
+                *save_immediate = true;
+            }
         });
         review_timing(
             ui,

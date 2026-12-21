@@ -393,6 +393,7 @@ Freefall reads defaults from `$XDG_CONFIG_HOME/freefall/config.toml` (`%APPDATA%
 - **X11 replies** — In the expanded bar, **Replies** opens settings for the caption monitor, top or bottom placement, text size, visibility and auto-hide. Drag the logo to position it, click to fold and hover to reveal. Only the logo accepts pointer input. Safety notices use the same surface. **Test overlay** draws the selected screens without a connection. Run `freefall --mode linux --demo --monitors all --no-wake-word` for an offline check or `cargo test --test x11_private` with Xvfb and xauth installed.
 - **Multi-monitor (Hyprland & Windows):** Defaults to the focused Hyprland monitor on Linux or the primary monitor on Windows. Pass `--monitors all`, set `monitors = "all"`, or pick **all** in **Settings** to share every active monitor in its physical layout (including negative coordinates and mixed-DPI Windows displays) with ink layers on each display. Target a specific monitor with `--monitors 2`, `--monitors DISPLAY2`, or `--monitors DP-2`.
 - **Typewriter animation:** Replies appear immediately by default. Enable progressive reveal on Wayland layer-shell desktops via **Settings → General → Typewriter animation**, `typewriter = true`, or `--typewriter` (`--no-typewriter` forces instant).
+- **Speed:** Skydive's `reasoning_effort` (`none`, `xlow`, `low`, `medium`, `high`, `xhigh`) is the main latency control; `none` and `xlow` respond fastest. The service exposes no separate speed or service-tier field for the Skydive engine.
 - **Preview context offline:** Inspect exact generated instructions before authenticating or streaming:
   ```sh
   freefall --mode linux --print-context
@@ -470,10 +471,13 @@ model = "gpt-6.3-astra"
 interval_seconds = 15
 review_on_report = true
 use_audio_settings = false
+reasoning_effort = "low"
+service_tier = "fast"
 instructions = "Keep track of milestones. Check the screen before declaring success."
 ```
 
-- To start with a fixed 30-second interval, pass `--planner-interval 30 --planner-review-on-report false`. Command-line overrides apply at the start of each connection. Use `--planner-model`, `--planner-instructions` (alias `--planner-meta-prompt`) or `--no-planner` to override other defaults.
+- To start with a fixed 30-second interval, pass `--planner-interval 30 --planner-review-on-report false`. Command-line overrides apply at the start of each connection. Use `--planner-model`, `--planner-reasoning-effort`, `--planner-service-tier`, `--planner-instructions` (alias `--planner-meta-prompt`) or `--no-planner` to override other defaults.
+- `service_tier = "fast"` (**Settings → Planner → Fast**, sent as Codex `priority`) shortened planner turns by about a quarter in testing and uses more Codex quota. Leave it empty for the default tier. `reasoning_effort` accepts the values the planner model supports, such as `low`, `medium`, `high` or `xhigh`.
 - Microphone, system audio and wake-word defaults are off in this mode. Opt in with the pre-connection controls, explicit native audio flags, or `use_audio_settings = true` to inherit ordinary settings. Audio goes to Skydive only. Type any changes the parent should act on.
 - The parent receives a shared frame, your goal, recent updates, context and session notes, plus Skydive reports, recent labels and ink replies, and a summary of command types and outcomes. Screenshots can contain sensitive information. The planner gets no raw keystrokes or audio.
 - Reviews stop while paused or waiting for your answer. A review error pauses work for retry. A blocked safety check or denied confirmation ends the goal.

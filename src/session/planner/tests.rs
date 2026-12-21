@@ -204,6 +204,10 @@ async fn parent_directs_and_hears_skydive_without_blocking_commands() -> Result<
         "Do not submit",
         "--planner-meta-prompt",
         "High priority first",
+        "--planner-reasoning-effort",
+        "high",
+        "--planner-service-tier",
+        "fast",
     ]);
     opts.set_session_context(Some("Temporary constraint".into()));
     let trace = Trace::default();
@@ -231,6 +235,8 @@ async fn parent_directs_and_hears_skydive_without_blocking_commands() -> Result<
         );
         assert!(!context.to_string().contains("High priority first"));
         assert_eq!(first["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(first["reasoning"]["effort"], "high");
+        assert_eq!(first["service_tier"], "priority");
         let early = json!({"op":"ready","command_id":"before","command":{"type":"computer.click","x":310,"y":360}});
         incoming(&peer, json!({"type":"computer.commands","updates":[early]})).await?;
         assert_eq!(
