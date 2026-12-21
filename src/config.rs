@@ -19,7 +19,7 @@ use crate::{
 
 pub const CONFIG_TOML_NAME: &str = "config.toml";
 pub const LEGACY_JSON_NAME: &str = "session.json";
-pub const REASONING_EFFORTS: &[&str] = &["none", "xlow", "low", "medium", "high"];
+pub const REASONING_EFFORTS: &[&str] = &["none", "xlow", "low", "medium", "high", "xhigh"];
 pub const DEFAULT_REASONING_EFFORT: &str = "low";
 pub const DEFAULT_FPS: f64 = 10.0;
 pub const DEFAULT_MIC: bool = true;
@@ -41,6 +41,10 @@ pub struct PlannerConfig {
     pub interval_seconds: u64,
     pub review_on_report: bool,
     pub use_audio_settings: bool,
+    pub reasoning_effort: String,
+    /// `fast` (sent as `priority`) or another Codex service tier; empty uses the default.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub service_tier: String,
     #[serde(alias = "meta_prompt", skip_serializing_if = "String::is_empty")]
     pub instructions: String,
 }
@@ -53,6 +57,8 @@ impl Default for PlannerConfig {
             interval_seconds: 15,
             review_on_report: true,
             use_audio_settings: false,
+            reasoning_effort: "low".into(),
+            service_tier: String::new(),
             instructions: String::new(),
         }
     }
@@ -88,8 +94,29 @@ impl PlannerConfig {
                     .any(|c| c.is_control() || c.is_whitespace()),
             "Use a non-empty planner model name without spaces"
         );
+        ensure!(
+            is_identifier(&self.reasoning_effort),
+            "Use a planner reasoning_effort such as low, medium, high or xhigh"
+        );
+        ensure!(
+            self.service_tier.is_empty() || is_identifier(&self.service_tier),
+            "Use a planner service_tier such as fast, or leave it empty"
+        );
         Self::validate_interval(self.interval_seconds)
     }
+
+    /// The Codex `service_tier` request value, if any.
+    pub fn request_service_tier(&self) -> Option<&str> {
+        match self.service_tier.as_str() {
+            "" | "default" => None,
+            "fast" => Some("priority"),
+            tier => Some(tier),
+        }
+    }
+}
+
+fn is_identifier(value: &str) -> bool {
+    (1..=32).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,7 +267,7 @@ impl ConfigFile {
         if let Some(effort) = &self.reasoning_effort {
             ensure!(
                 REASONING_EFFORTS.contains(&effort.as_str()),
-                "Use reasoning_effort of none, xlow, low, medium, or high"
+                "Use reasoning_effort of none, xlow, low, medium, high, or xhigh"
             );
         }
         if let Some(fps) = self.fps {
@@ -679,6 +706,19 @@ mod tests {
         };
         assert!(bad_speaker_device.validate().is_err());
 
+        for planner in [
+            PlannerConfig {
+                reasoning_effort: String::new(),
+                ..Default::default()
+            },
+            PlannerConfig {
+                service_tier: "Fast mode".into(),
+                ..Default::default()
+            },
+        ] {
+            assert!(planner.validate().is_err(), "{planner:?}");
+        }
+
         for bad in [
             "10.0.0.2:8080",
             "127.0.0.1:0",
@@ -692,6 +732,22 @@ mod tests {
             };
             assert!(bad_proxy.validate().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn planner_fast_tier_is_sent_as_priority() {
+        let tier = |service_tier: &str| {
+            PlannerConfig {
+                service_tier: service_tier.into(),
+                ..Default::default()
+            }
+            .request_service_tier()
+            .map(str::to_owned)
+        };
+        assert_eq!(tier(""), None);
+        assert_eq!(tier("default"), None);
+        assert_eq!(tier("fast").as_deref(), Some("priority"));
+        assert_eq!(tier("ultrafast").as_deref(), Some("ultrafast"));
     }
 
     #[test]

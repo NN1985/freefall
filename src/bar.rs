@@ -9232,6 +9232,8 @@ mod tests {
             "30",
             "--planner-instructions",
             "one-time notes",
+            "--planner-service-tier",
+            "fast",
         ]);
         opts.load_session_config_in(Some(dir.path()))?;
         let mut state = BarState::new(opts);
@@ -9247,6 +9249,8 @@ mod tests {
         assert_eq!(session.model, "one-time");
         assert_eq!(session.interval_seconds, 30);
         assert_eq!(session.instructions, "one-time notes");
+        assert_eq!(session.service_tier, "fast");
+        assert!(saved.planner.as_ref().unwrap().service_tier.is_empty());
 
         let mut next = Options::parse_from(["freefall", "--bar"]);
         next.load_session_config_in(Some(dir.path()))?;

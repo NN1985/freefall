@@ -211,7 +211,7 @@ class FreefallSettings(
     }
 
     companion object {
-        val EFFORTS = listOf("none", "xlow", "low", "medium", "high")
+        val EFFORTS = listOf("none", "xlow", "low", "medium", "high", "xhigh")
         private const val FILE = "freefall.settings"
         private const val KEY_LIVE_MIC = "live_mic"
         private const val KEY_EFFORT = "effort"

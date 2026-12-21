@@ -155,7 +155,7 @@ fn request(config: &PlannerConfig, context: &Value, mut input: Vec<Value>, jpeg:
         {"type":"input_text","text":context.to_string()},
         {"type":"input_image","image_url":image}
     ]}));
-    json!({
+    let mut request = json!({
         "model": config.model,
         "instructions": instructions,
         "store": false,
@@ -163,10 +163,14 @@ fn request(config: &PlannerConfig, context: &Value, mut input: Vec<Value>, jpeg:
         "tools": tools.into_iter().map(Tool::schema).collect::<Vec<_>>(),
         "tool_choice": "required",
         "parallel_tool_calls": false,
-        "reasoning": {"effort":"low"},
+        "reasoning": {"effort":config.reasoning_effort},
         "include": ["reasoning.encrypted_content"],
         "input": input
-    })
+    });
+    if let Some(tier) = config.request_service_tier() {
+        request["service_tier"] = json!(tier);
+    }
+    request
 }
 
 #[derive(Default)]
