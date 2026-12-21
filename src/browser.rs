@@ -85,6 +85,7 @@ struct OfferSlot {
     cancel: CancellationToken,
     used: bool,
     planner: Option<protocol::PlannerClient>,
+    memory: Option<crate::task_memory::Link>,
 }
 
 struct PendingPeer {
@@ -199,19 +200,19 @@ struct Offer {
 
 async fn offer(State(app): State<Shared>, Json(body): Json<Offer>) -> Result<Response, StatusCode> {
     let id = Uuid::parse_str(&body.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let (cancel, planner) = {
+    let (cancel, planner, memory) = {
         let mut active = app.active.lock().unwrap();
         let slot = active
             .as_mut()
             .filter(|s| s.id == id && !s.used)
             .ok_or(StatusCode::CONFLICT)?;
         slot.used = true;
-        (slot.cancel.clone(), slot.planner.take())
+        (slot.cancel.clone(), slot.planner.take(), slot.memory.take())
     };
     let reply = tokio::select! {
         biased;
         _ = cancel.cancelled()=>return Err(StatusCode::GONE),
-        result = protocol::signal_with_planner(&app.opts,app.screen,&app.capture,&app.trace,&body.sdp,planner)=>result,
+        result = protocol::signal_with_planner(&app.opts,app.screen,&app.capture,&app.trace,&body.sdp,planner,memory)=>result,
     };
     match reply {
         Ok((status, sdp)) if status.is_success() => {
@@ -367,10 +368,9 @@ async fn connection(
         None if opts.bar => return,
         None => (session, None),
     };
-    if let Some(planner) = session.planner_client()
-        && let Some(slot) = app.active.lock().unwrap().as_mut()
-    {
-        slot.planner = Some(planner);
+    if let Some(slot) = app.active.lock().unwrap().as_mut() {
+        slot.planner = session.planner_client();
+        slot.memory = session.memory.clone();
     }
     let mut reason = "Disconnected";
     let mut code = 1000;
@@ -470,6 +470,7 @@ async fn upgrade(
         cancel: app.stop.child_token(),
         used: false,
         planner: None,
+        memory: None,
     });
     let lease = Lease(app.clone(), id);
     Ok(ws
@@ -1211,6 +1212,7 @@ mod tests {
                     cancel: CancellationToken::new(),
                     used: false,
                     planner: None,
+                    memory: None,
                 });
                 assert!(matches!(
                     futures_util::poll!(Box::pin(update_overlay(&app, false))),

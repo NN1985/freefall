@@ -1789,6 +1789,7 @@ dependencies = [
  "eframe",
  "embed-resource",
  "enigo",
+ "flate2",
  "futures-util",
  "half",
  "hound",

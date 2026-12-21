@@ -131,6 +131,7 @@ async fn handshake(
     worker: &mut Worker,
     trace: &Trace,
     planner: Option<protocol::PlannerClient>,
+    memory: Option<crate::task_memory::Link>,
     ice: &Arc<Mutex<IceTracker>>,
 ) -> Result<()> {
     let mut config = json!({"mic":opts.mic(),"play":opts.play_audio(),"input":opts.audio_input,"output":opts.audio_output});
@@ -159,9 +160,16 @@ async fn handshake(
     let offer: Value = serde_json::from_str(&line)?;
     ensure!(offer["kind"] == "offer", "Expected a WebRTC offer");
     let sdp = offer["sdp"].as_str().context("Missing offer SDP")?;
-    let (status, answer) =
-        protocol::signal_with_planner(opts, backend.screen, &backend.capture, trace, sdp, planner)
-            .await?;
+    let (status, answer) = protocol::signal_with_planner(
+        opts,
+        backend.screen,
+        &backend.capture,
+        trace,
+        sdp,
+        planner,
+        memory,
+    )
+    .await?;
     ensure!(status.is_success(), "Skydive offer failed (HTTP {status})");
     ice.lock().unwrap().record_remote_sdp(&answer);
     send(
@@ -214,6 +222,7 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
                 &mut worker,
                 &trace,
                 session.planner_client(),
+                session.memory.clone(),
                 &ice,
             )
             .await?;
@@ -372,6 +381,7 @@ pub async fn run_controlled(
                 &mut worker,
                 &trace,
                 session.planner_client(),
+                session.memory.clone(),
                 &ice,
             )
             .await?;

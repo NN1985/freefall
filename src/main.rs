@@ -11,6 +11,11 @@ use freefall::{eprint, eprintln, print, println};
 use std::{io::IsTerminal, process::ExitCode};
 
 async fn run_async(opts: Options) -> Result<()> {
+    if opts.reset_task_memory {
+        protocol::reset_task_memory(&opts).await?;
+        println!("Local task memory cleared for the selected account and mode.");
+        return Ok(());
+    }
     if opts.login {
         return auth::login_for(&opts.accounts).await;
     }

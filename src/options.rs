@@ -415,6 +415,19 @@ pub struct Options {
     /// Show replies immediately, overriding the typewriter setting.
     #[arg(long, conflicts_with = "typewriter")]
     no_typewriter: bool,
+    /// Experimental: save Skydive task records locally and offer them on reconnect.
+    #[arg(long)]
+    pub task_memory: bool,
+    /// Delete only this account's local task archive for the chosen mode, then exit.
+    #[arg(long, conflicts_with_all = [
+        "task_memory", "bar", "ui", "probe", "login", "demo", "interactive", "update",
+        "check_update", "print_context", "install_gnome_extension", "wake_word", "prompt"
+    ])]
+    #[cfg_attr(
+        any(target_os = "linux", windows),
+        arg(conflicts_with = "list_displays")
+    )]
+    pub reset_task_memory: bool,
     /// Append private session events to a JSONL file.
     #[arg(long, value_name = "FILE")]
     pub trace: Option<PathBuf>,
@@ -880,6 +893,7 @@ impl Options {
 
     fn load_session_config_from(&mut self, config_dir: Option<&Path>) -> Result<()> {
         if self.login
+            || self.reset_task_memory
             || self.probe
             || self.install_gnome_extension
             || self.check_update
@@ -908,6 +922,13 @@ impl Options {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.mode != Mode::Android || !(self.task_memory || self.reset_task_memory),
+            "Task memory is available for desktop and sandbox sessions only"
+        );
+        if self.reset_task_memory {
+            return Ok(());
+        }
         self.planner_config().validate()?;
         ensure!(
             !self.planner || self.planner_enabled(),
@@ -1241,6 +1262,38 @@ pub fn ydotool_socket() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_memory_is_opt_in_and_reset_needs_no_session() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        assert!(!opts.task_memory && !opts.reset_task_memory);
+        let reset = "--reset-task-memory";
+        for flag in [
+            "--bar",
+            "--task-memory",
+            "--login",
+            "--install-gnome-extension",
+        ] {
+            assert!(Options::try_parse_from(["freefall", reset, flag]).is_err());
+        }
+        let mut opts = Options::parse_from([
+            "freefall",
+            reset,
+            "--account",
+            "Work",
+            "--mode",
+            "linux",
+            "--session-config",
+            "missing.toml",
+        ]);
+        opts.load_session_config()?;
+        opts.validate()?;
+        assert_eq!(opts.account.as_deref(), Some("Work"));
+        assert_eq!(opts.mode, Mode::Linux);
+        opts.mode = Mode::Android;
+        assert!(opts.validate().is_err());
+        Ok(())
+    }
 
     #[test]
     fn session_file_supplies_context_and_hyprland_binding_override() -> Result<()> {
