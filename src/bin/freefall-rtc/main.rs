@@ -352,6 +352,16 @@ async fn run(
             IncomingPacket::Json(json) => {
                 let msg: Value = serde_json::from_slice(json)?;
                 match msg["kind"].as_str() {
+                    Some("dc_binary") => {
+                        use base64::{Engine, engine::general_purpose::STANDARD};
+                        let data = STANDARD
+                            .decode(msg["data"].as_str().context("Missing history data")?)?;
+                        ensure!(
+                            (24..=24 + 32 * 1024).contains(&data.len()),
+                            "Invalid history frame size"
+                        );
+                        dc.send(bytes::BytesMut::from(data.as_slice())).await?;
+                    }
                     Some("dc_send") => {
                         dc.send_text(&msg["event"].to_string()).await?;
                     }
