@@ -5308,7 +5308,7 @@ impl BarApp {
                             .strong()
                             .color(p.text),
                     );
-                    if self.state.base_opts.mode != Mode::Android {
+                    if !self.state.base_opts.mode.is_mobile() {
                         let cli_override = self.state.base_opts.task_memory_cli_override();
                         let editable = !self.state.is_active() && cli_override.is_none();
                         let mut enabled = self.state.base_opts.task_memory_enabled();
@@ -5835,7 +5835,7 @@ impl BarApp {
     ) {
         let typewriter_supported = self.state.typewriter_supported();
         let is_windows_mode = self.state.base_opts.mode == Mode::Windows;
-        let show_task_memory = self.state.base_opts.mode != Mode::Android;
+        let show_task_memory = !self.state.base_opts.mode.is_mobile();
         let windows_monitors = self.state.windows_monitors.clone();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Bar").size(12.0).color(p.muted));
@@ -11611,10 +11611,21 @@ mod tests {
         let mut overridden =
             Options::parse_from(["freefall", "--bar", "--mode", "linux", "--no-task-memory"]);
         overridden.load_session_config_in(Some(dir.path()))?;
-        let state = BarState::new(overridden);
+        let mut state = BarState::new(overridden);
         assert!(state.settings.task_memory);
         assert!(!state.base_opts.task_memory_enabled());
         assert!(!state.session_options(None).task_memory_enabled());
+        state.settings.fps = 12.0;
+        let saved = state.settings.save_now().expect("save other setting");
+        let _ = state.apply_saved_config(&saved);
+        assert!(!state.session_options(None).task_memory_enabled());
+        assert_eq!(ConfigFile::load_from_path(&path)?.task_memory, Some(true));
+
+        let mut ios = Options::parse_from(["freefall", "--bar", "--mode", "ios"]);
+        ios.load_session_config_in(Some(dir.path()))?;
+        let ios_state = BarState::new(ios);
+        assert!(!ios_state.base_opts.task_memory_enabled());
+        assert!(!ios_state.session_options(None).task_memory_enabled());
         Ok(())
     }
 }

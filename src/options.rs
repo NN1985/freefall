@@ -690,12 +690,10 @@ impl Options {
     }
 
     pub fn task_memory_enabled(&self) -> bool {
-        if self.no_task_memory {
+        if self.mode.is_mobile() || self.no_task_memory {
             false
-        } else if self.task_memory {
-            true
         } else {
-            self.mode != Mode::Android && self.loaded_config.task_memory.unwrap_or(false)
+            self.task_memory || self.loaded_config.task_memory.unwrap_or(false)
         }
     }
 
@@ -959,7 +957,7 @@ impl Options {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.mode != Mode::Android || !(self.task_memory || self.reset_task_memory),
+            !self.mode.is_mobile() || !(self.task_memory || self.reset_task_memory),
             "Task memory is available for desktop and sandbox sessions only"
         );
         if self.reset_task_memory {
@@ -1330,13 +1328,19 @@ mod tests {
         opts.validate()?;
         assert_eq!(opts.account.as_deref(), Some("Work"));
         assert_eq!(opts.mode, Mode::Linux);
-        opts.mode = Mode::Android;
-        assert!(opts.validate().is_err());
+        for mobile in [Mode::Android, Mode::Ios] {
+            opts.mode = mobile;
+            assert!(opts.validate().is_err());
+            let mut explicit = Options::parse_from(["freefall", "--task-memory"]);
+            explicit.mode = mobile;
+            assert!(!explicit.task_memory_enabled());
+            assert!(explicit.validate().is_err());
+        }
         Ok(())
     }
 
     #[test]
-    fn task_memory_config_supports_cli_overrides_and_android_fallback() -> Result<()> {
+    fn task_memory_config_supports_cli_overrides_and_mobile_fallback() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "task_memory = true\n")?;
@@ -1374,16 +1378,37 @@ mod tests {
                 .contains(&"--no-task-memory")
         );
 
-        let mut android = Options::parse_from([
+        for mode in ["android", "ios"] {
+            let mut mobile = Options::parse_from([
+                "freefall",
+                "--mode",
+                mode,
+                "--config",
+                path.to_str().unwrap(),
+            ]);
+            mobile.load_session_config()?;
+            mobile.validate()?;
+            assert!(!mobile.task_memory_enabled());
+        }
+
+        std::fs::write(&path, "task_memory = false\n")?;
+        let mut enabled = Options::parse_from([
             "freefall",
             "--mode",
-            "android",
+            "linux",
             "--config",
             path.to_str().unwrap(),
+            "--task-memory",
         ]);
-        android.load_session_config()?;
-        android.validate()?;
-        assert!(!android.task_memory_enabled());
+        enabled.load_session_config()?;
+        enabled.validate()?;
+        assert!(enabled.task_memory_enabled());
+        assert_eq!(enabled.task_memory_cli_override(), Some("--task-memory"));
+        assert!(
+            enabled
+                .cli_config_override_flags()
+                .contains(&"--task-memory")
+        );
         Ok(())
     }
 
