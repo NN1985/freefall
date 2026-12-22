@@ -5,8 +5,6 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const DBUS_PATH = '/org/freefall/Overlay';
-// Wayland app_id (and X11 WM_CLASS) of the floating control bar window.
-const BAR_APP_ID = 'freefall-bar';
 const DBUS_IFACE = `
 <node>
   <interface name="org.freefall.Overlay">
@@ -58,65 +56,9 @@ export default class FreefallOverlayExtension extends Extension {
 
         this._dbus = Gio.DBusExportedObject.wrapJSObject(DBUS_IFACE, this);
         this._dbus.export(Gio.DBus.session, DBUS_PATH);
-
-        // Wayland clients cannot ask Mutter to keep a window above others or
-        // show it on every workspace, so the extension pins the bar instead.
-        this._watched = new Map();
-        this._pinned = new Set();
-        this._windowCreatedId = global.display.connect(
-            'window-created', (_display, win) => this._watchWindow(win));
-        for (const actor of global.get_window_actors())
-            this._watchWindow(actor.meta_window);
-    }
-
-    _watchWindow(win) {
-        if (!win || this._watched.has(win))
-            return;
-        // The app_id can arrive after the window is created.
-        const ids = [
-            win.connect('notify::wm-class', () => this._pinIfBar(win)),
-            win.connect('unmanaged', () => this._unwatchWindow(win)),
-        ];
-        this._watched.set(win, ids);
-        this._pinIfBar(win);
-    }
-
-    _unwatchWindow(win) {
-        const ids = this._watched.get(win);
-        if (ids) {
-            for (const id of ids)
-                win.disconnect(id);
-            this._watched.delete(win);
-        }
-        this._pinned.delete(win);
-    }
-
-    _pinIfBar(win) {
-        if (this._pinned.has(win))
-            return;
-        if (win.get_wm_class() !== BAR_APP_ID &&
-            win.get_wm_class_instance() !== BAR_APP_ID)
-            return;
-        win.make_above();
-        win.stick();
-        this._pinned.add(win);
     }
 
     disable() {
-        if (this._windowCreatedId) {
-            global.display.disconnect(this._windowCreatedId);
-            this._windowCreatedId = 0;
-        }
-        if (this._watched) {
-            for (const win of this._pinned) {
-                win.unmake_above();
-                win.unstick();
-            }
-            for (const win of [...this._watched.keys()])
-                this._unwatchWindow(win);
-            this._watched = null;
-            this._pinned = null;
-        }
         if (this._dbus) {
             this._dbus.flush();
             this._dbus.unexport();
