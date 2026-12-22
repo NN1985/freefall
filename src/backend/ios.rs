@@ -20,6 +20,7 @@ use super::{
 use crate::{
     cursor::Cursor,
     frame::{FrameEncoding, VideoFrame},
+    mirror::Mirror,
     options::Options,
     protocol::Screen,
 };
@@ -111,10 +112,16 @@ pub struct IosCapture {
     dimensions: Dimensions,
     latest_mjpeg: LatestFrame,
     mjpeg_started: Arc<AtomicBool>,
+    mirror: Option<Mirror>,
 }
 
 impl IosCapture {
-    pub fn new(config: IosConfig, screen: Screen, dimensions: Dimensions) -> Self {
+    pub fn new(
+        config: IosConfig,
+        screen: Screen,
+        dimensions: Dimensions,
+        mirror: Option<Mirror>,
+    ) -> Self {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .build()
@@ -127,6 +134,7 @@ impl IosCapture {
             dimensions,
             latest_mjpeg: Arc::new(Mutex::new(None)),
             mjpeg_started: Arc::new(AtomicBool::new(false)),
+            mirror,
         }
     }
 
@@ -159,8 +167,18 @@ impl IosCapture {
     ) -> Result<VideoFrame> {
         let screen = self.screen;
         let dims = self.dimensions.clone();
+        let mirror = self.mirror.clone();
         tokio::task::spawn_blocking(move || {
-            convert_frame(data, format, screen, Some(dims), banner.as_ref(), encoding)
+            let raw = if mirror.is_some() {
+                FrameEncoding::NativeRaw
+            } else {
+                encoding
+            };
+            let frame = convert_frame(data, format, screen, Some(dims), banner.as_ref(), raw)?;
+            match mirror {
+                Some(mirror) => mirror.compose(frame, encoding),
+                None => Ok(frame),
+            }
         })
         .await?
     }
@@ -732,7 +750,7 @@ mod tests {
             mjpeg_url: None,
         };
         let dims = Arc::new(RwLock::new((0, 0)));
-        let capture = IosCapture::new(cfg.clone(), SCREEN, dims.clone());
+        let capture = IosCapture::new(cfg.clone(), SCREEN, dims.clone(), None);
         let jpeg = capture
             .frame(None, FrameEncoding::Jpeg)
             .await?
@@ -866,7 +884,7 @@ mod tests {
             mjpeg_url: Some(format!("http://{mjpeg_addr}")),
         };
         let dims = Arc::new(RwLock::new((0, 0)));
-        let capture = IosCapture::new(cfg, SCREEN, dims.clone());
+        let capture = IosCapture::new(cfg, SCREEN, dims.clone(), None);
         let frame = capture
             .frame(None, FrameEncoding::Jpeg)
             .await?

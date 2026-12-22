@@ -202,6 +202,17 @@ pub enum Transport {
     Chrome,
 }
 
+/// Where Skydive's drawings and replies appear when controlling an iPhone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum IosView {
+    /// Draw over a live view of the phone in a window on this computer.
+    #[default]
+    Window,
+    /// Show written replies in the bar and terminal, without drawings.
+    Text,
+}
+
 /// Input transport for GNOME and KDE XDG Desktop Portal sessions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -341,6 +352,12 @@ pub struct Options {
     /// Optional WebDriverAgent MJPEG stream URL for --mode ios (defaults to port 9100 when --ios-wda-url uses port 8100; pass "off" to force /screenshot).
     #[arg(long, value_name = "URL")]
     pub ios_mjpeg_url: Option<String>,
+    /// Where drawings and replies appear in --mode ios (default: window).
+    #[arg(long, value_enum, value_name = "VIEW")]
+    ios_view: Option<IosView>,
+    /// Internal: show phone frames from stdin.
+    #[arg(long, hide = true)]
+    pub mirror_window: bool,
     /// Initial instruction. Without options freefall runs a two-click sandbox task.
     #[arg(long)]
     prompt: Option<String>,
@@ -663,6 +680,16 @@ impl Options {
         self.session_hyprland_bindings = Some(enabled);
     }
 
+    pub fn ios_view(&self) -> IosView {
+        self.ios_view
+            .or(self.loaded_config.ios_view)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn ios_text_only(&self) -> bool {
+        self.mode == Mode::Ios && self.ios_view() == IosView::Text
+    }
+
     pub fn portal_input(&self) -> PortalInputMode {
         self.portal_input
             .or(self.loaded_config.portal_input)
@@ -805,6 +832,7 @@ impl Options {
             (self.hyprland_bindings, "--hyprland-bindings"),
             (self.no_hyprland_bindings, "--no-hyprland-bindings"),
             (self.portal_input.is_some(), "--portal-input"),
+            (self.ios_view.is_some(), "--ios-view"),
             (self.monitors.is_some(), "--monitors"),
             (self.typewriter, "--typewriter"),
             (self.no_typewriter, "--no-typewriter"),
@@ -1995,6 +2023,7 @@ argv = ["uname", "-sm"]
             rtc_http_proxy: None,
             ios_wda_url: None,
             ios_mjpeg_url: None,
+            ios_view: None,
             actions: Actions::default(),
         };
         updated.set_wake_config(&WakeConfig {
