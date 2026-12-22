@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.15.0" date="2026-12-21">
+      <description>
+        <p>Adds an experimental iPhone mode and opt-in task memory, restyles the control bar, pins it across GNOME workspaces, and keeps sessions alive through short screen capture stalls.</p>
+      </description>
+    </release>
     <release version="0.14.0" date="2026-12-20">
       <description>
         <p>Adds planner reasoning-effort and fast service-tier settings, and the xhigh Skydive reasoning effort.</p>

@@ -2,19 +2,20 @@
 
 All notable changes to Freefall are documented in this file.
 
-## [Unreleased]
+## [0.15.0]
 
 ### Added
 - Experimental `--mode ios`, which views and controls an iPhone through WebDriverAgent from Linux, Windows or macOS. Set its address with `--ios-wda-url`, `FREEFALL_IOS_WDA_URL` or `ios_wda_url` in `config.toml`. Drawings and replies appear over a live view of the phone in a window on your computer; `--ios-view text` or `ios_view = "text"` shows written replies only.
 - Opt-in experimental task memory across Skydive sessions on Linux, Windows and sandbox (`task_memory = true` in `config.toml`, `--task-memory` / `--no-task-memory`, or **Task memory (beta)** in `--bar` **Settings → General** and **Context**). Local archives live under the user state directory per account and mode and can be cleared with `--reset-task-memory`.
 - GNOME Shell extension support for pinning the Wayland control bar (`freefall-bar`) above other windows and across workspaces.
 
+### Changed
+- Restyled the floating desktop control bar with a neutral monochrome light/dark capsule design while keeping the Freefall mark and wordmark in brand colors, icon-only session and send buttons, animated microphone level bars, switch toggles, underlined Settings tabs with segmented controls, and automatic compositor resize retries.
+
 ### Fixed
 - Fixed a panic on Linux when exiting the control bar caused by constructing the system tray shutdown timeout outside the Tokio runtime.
 - A short screen capture stall no longer ends a live session. Capture now retries for 10 seconds, with input blocked and no old frames sent, and `grim` gets 3 seconds per frame instead of 1.5. `--monitors all` on Hyprland skips monitors that are powered off when the session starts.
 
-### Changed
-- Restyled the floating desktop control bar with a neutral monochrome light/dark capsule design while keeping the Freefall mark and wordmark in brand colors, icon-only session and send buttons, animated microphone level bars, switch toggles, underlined Settings tabs with segmented controls, and automatic compositor resize retries.
 ## [0.14.0]
 
 ### Added
