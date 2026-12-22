@@ -980,6 +980,8 @@ impl SettingsEditor {
                 PlannerConfig::default(),
             ),
             rtc_http_proxy: base.rtc_http_proxy.clone(),
+            ios_wda_url: base.ios_wda_url.clone(),
+            ios_mjpeg_url: base.ios_mjpeg_url.clone(),
             actions: self.actions.clone(),
         };
         cfg.validate()?;
@@ -1400,7 +1402,7 @@ impl BarState {
         let mic = opts.mic();
         let system_audio = opts.system_audio();
         let wake_word = opts.wake_word_enabled();
-        let overlay = opts.overlay() && opts.mode != Mode::Android;
+        let overlay = opts.overlay() && !opts.mode.is_mobile();
         let hyprland_bindings = opts.share_hyprland_bindings();
         let monitors = opts.monitors();
         let prompt_draft = opts.prompt().to_owned();
@@ -1462,7 +1464,7 @@ impl BarState {
         if self.is_active() {
             return None;
         }
-        let preserve_overlay = self.base_opts.mode == Mode::Android;
+        let preserve_overlay = self.base_opts.mode.is_mobile();
         let preserve_audio = self.base_opts.transport() == Transport::Chrome;
         let s = &mut self.settings;
         let previous = (s.mic, s.wake_enabled, s.overlay, s.monitors.clone());
@@ -1490,7 +1492,7 @@ impl BarState {
         let prev_text_only = self.base_opts.planner_text_only();
         let prev_mic = self.base_opts.mic();
         let prev_system_audio = self.base_opts.system_audio();
-        let prev_overlay = self.base_opts.overlay() && self.base_opts.mode != Mode::Android;
+        let prev_overlay = self.base_opts.overlay() && !self.base_opts.mode.is_mobile();
         let prev_hyprland_bindings = self.base_opts.share_hyprland_bindings();
         let prev_monitors = self.base_opts.monitors();
         let mut prev_wake = self.base_opts.wake_config();
@@ -1501,7 +1503,7 @@ impl BarState {
 
         let new_mic = self.base_opts.mic();
         let new_system_audio = self.base_opts.system_audio();
-        let new_overlay = self.base_opts.overlay() && self.base_opts.mode != Mode::Android;
+        let new_overlay = self.base_opts.overlay() && !self.base_opts.mode.is_mobile();
         let new_hyprland_bindings = self.base_opts.share_hyprland_bindings();
         let new_monitors = self.base_opts.monitors();
         let new_wake = self.base_opts.wake_config();
@@ -2764,7 +2766,7 @@ impl DriverPrefs {
     fn from_options(opts: &Options) -> Self {
         Self {
             system_audio: opts.system_audio(),
-            overlay: opts.overlay() && opts.mode != Mode::Android,
+            overlay: opts.overlay() && !opts.mode.is_mobile(),
             hyprland_bindings: opts.share_hyprland_bindings(),
             monitors: opts.monitors(),
             session_context: opts.session_context().map(ToOwned::to_owned),
@@ -2878,7 +2880,7 @@ fn start_session(
             }
         };
         let has_desktop_overlay = backend.renderer.is_some()
-            && !matches!(session_opts.mode, Mode::Sandbox | Mode::Android);
+            && !matches!(session_opts.mode, Mode::Sandbox | Mode::Android | Mode::Ios);
         emit(
             &events_clone,
             &repaint_clone,
@@ -3390,7 +3392,7 @@ fn spawn_driver(
                         BarAction::ApplyConfig(cfg) => {
                             let prev_text_only = base_opts.planner_text_only();
                             let prev_overlay =
-                                base_opts.overlay() && base_opts.mode != Mode::Android;
+                                base_opts.overlay() && !base_opts.mode.is_mobile();
                             let prev_system_audio = base_opts.system_audio();
                             let prev_hyprland_bindings = base_opts.share_hyprland_bindings();
                             let prev_monitors = base_opts.monitors();
@@ -3439,7 +3441,7 @@ fn spawn_driver(
                             }
 
                             let new_overlay =
-                                base_opts.overlay() && base_opts.mode != Mode::Android;
+                                base_opts.overlay() && !base_opts.mode.is_mobile();
                             let new_system_audio = base_opts.system_audio();
                             let new_hyprland_bindings = base_opts.share_hyprland_bindings();
                             let new_monitors = base_opts.monitors();
@@ -5059,7 +5061,7 @@ impl BarApp {
                 self.dispatch(action);
             }
 
-            let overlay_supported = self.state.base_opts.mode != Mode::Android;
+            let overlay_supported = !self.state.base_opts.mode.is_mobile();
             let actions = self.state.base_opts.has_local_actions() && self.state.overlay;
             let overlay_btn = toggle_chip(
                 ui,
@@ -7148,6 +7150,7 @@ impl BarApp {
             Mode::Windows => "Windows",
             Mode::Sandbox => "Sandbox",
             Mode::Android => "Android",
+            Mode::Ios => "iOS",
         }
     }
 
@@ -9444,6 +9447,7 @@ mod tests {
               "portal_input": "dbus",
               "fps": 12.25,
               "rtc_http_proxy": "127.0.0.1:8080",
+              "ios_wda_url": "http://127.0.0.1:8100",
               "wake_word": {
                 "enabled": false,
                 "threshold": 0.35
@@ -9539,6 +9543,10 @@ mod tests {
 
         let on_disk = ConfigFile::load_from_path(&toml_path)?;
         assert_eq!(on_disk.rtc_http_proxy.as_deref(), Some("127.0.0.1:8080"));
+        assert_eq!(
+            on_disk.ios_wda_url.as_deref(),
+            Some("http://127.0.0.1:8100")
+        );
         assert_eq!(on_disk.bar_theme, Some(BarTheme::Dark));
         assert_eq!(on_disk.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(on_disk.context.as_deref(), Some("Keep permanent context"));
