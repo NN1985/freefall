@@ -251,7 +251,7 @@ function displayText(text) {
 }
 
 function receive(s, data) {
-  if (s !== current || s.ws.readyState !== WebSocket.OPEN) return;
+  if (s !== current || s.ws.readyState !== WebSocket.OPEN || typeof data !== 'string') return;
   s.lastEvent = Date.now();
   const event = JSON.parse(data);
   s.ws.send(JSON.stringify({kind:'dc_recv', raw:data}));
@@ -437,9 +437,11 @@ async function connect(s) {
     const msg = JSON.parse(ev.data);
     if (msg.kind === 'dc_send' && s.dc?.readyState === 'open') {
       s.dc.send(JSON.stringify(msg.event));
-    } else if (msg.kind === 'dc_binary' && s.dc?.readyState === 'open') {
-      const frame = Uint8Array.from(atob(msg.data), c => c.charCodeAt(0));
-      if (frame.length >= 24 && frame.length <= 24 + 32 * 1024) s.dc.send(frame);
+    } else if (msg.kind === 'dc_binary' && s.dc?.readyState === 'open' && typeof msg.data === 'string' && msg.data.length <= 43724) {
+      try {
+        const frame = Uint8Array.from(atob(msg.data), c => c.charCodeAt(0));
+        if (frame.length >= 24 && frame.length <= 24 + 32 * 1024) s.dc.send(frame);
+      } catch {}
     } else if (msg.kind === 'confirm_request') {
       showConfirm(s, msg);
     } else if (msg.kind === 'confirm_clear') {

@@ -743,7 +743,9 @@ impl Session<'_> {
         for packet in replies {
             sent_page |=
                 packet["kind"] == "dc_binary" || packet["event"]["type"] == "memory.history.page";
-            let revision = packet["event"]["revision"].as_u64();
+            let revision = (packet["event"]["type"] == "memory.updated")
+                .then(|| packet["event"]["revision"].as_u64())
+                .flatten();
             self.send(packet).await?;
             if let Some(revision) = revision {
                 let status = format!("[Memory] Committed revision {revision}");
@@ -764,6 +766,7 @@ impl Session<'_> {
         // history request before sending a reconnect prompt. Keep reading
         // the ordered channel while either one is pending.
         let mut draft: Option<String> = None;
+        let mut sent_history_page = false;
         let mut deadline = None;
         loop {
             let next = if let (Some(at), Some(link)) = (deadline, &self.memory) {
@@ -771,7 +774,9 @@ impl Session<'_> {
                     biased;
                     _ = tokio::time::sleep_until(at) => {
                         deadline = None;
-                        self.send_memory_replies(link.flush_initial_page().await?).await?;
+                        if self.send_memory_replies(link.flush_initial_page().await?).await? {
+                            sent_history_page = true;
+                        }
                         if let Some(text) = draft.take() {
                             self.event(protocol::text_event(&text)).await?;
                         }
@@ -880,19 +885,19 @@ impl Session<'_> {
                     let raw = packet["raw"].as_str().context("Missing channel payload")?;
                     let event: Value = serde_json::from_str(raw)?;
                     let kind = event["type"].as_str().context("Missing event type")?;
-                    if kind.starts_with("memory.") {
-                        if let Some(link) = &self.memory {
-                            let requested = kind == "memory.history.request";
-                            let replies = link.receive(event).await?;
-                            if requested && replies.is_empty() {
-                                deadline =
-                                    Some(tokio::time::Instant::now() + Duration::from_secs(3));
-                            }
-                            if self.send_memory_replies(replies).await? {
-                                deadline = None;
-                                if let Some(text) = draft.take() {
-                                    self.event(protocol::text_event(&text)).await?;
-                                }
+                    if kind.starts_with("memory.")
+                        && let Some(link) = &self.memory
+                    {
+                        let requested = kind == "memory.history.request";
+                        let replies = link.receive(event).await?;
+                        if requested && replies.is_empty() {
+                            deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                        }
+                        if self.send_memory_replies(replies).await? {
+                            sent_history_page = true;
+                            deadline = None;
+                            if let Some(text) = draft.take() {
+                                self.event(protocol::text_event(&text)).await?;
                             }
                         }
                         continue;
@@ -902,9 +907,13 @@ impl Session<'_> {
                     {
                         link.receive(event.clone()).await?;
                         if let Some(text) = link.take_draft() {
-                            draft = Some(text);
-                            deadline =
-                                Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+                            if sent_history_page {
+                                self.event(protocol::text_event(&text)).await?;
+                            } else {
+                                draft = Some(text);
+                                deadline =
+                                    Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+                            }
                         }
                         // A session echo may include the snapshot from our offer.
                         self.trace.record("in", &json!({"type":kind}));
@@ -1869,6 +1878,82 @@ mod tests {
         assert!(recorded.contains("session.created"));
         assert!(!recorded.contains("private"));
         assert!(!recorded.contains("memory.update"));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_memory_sends_prompt_immediately_if_history_preceded_session_created() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let opts = Options::parse_from(["freefall", "--task-memory", "--prompt", "early page"]);
+        let backend = Backend::open(&opts).await?;
+        let trace = Trace::default();
+        let key = "early".to_owned();
+        {
+            let first = crate::task_memory::Link::default();
+            first
+                .prepare(dir.path().into(), key.clone(), json!({}))
+                .await?;
+            first
+                .receive(json!({
+                    "type": "memory.update", "update": {"base_revision": 0, "update_id": "a"}
+                }))
+                .await?;
+        }
+
+        let (session, incoming, mut peer) = pair(&opts, &trace, &backend.capture);
+        session
+            .memory
+            .as_ref()
+            .unwrap()
+            .prepare(dir.path().into(), key, backend.screen.session(&opts))
+            .await?;
+        let (tx, _rx) = mpsc::channel(2);
+        receive(
+            &peer,
+            json!({
+                "type": "memory.history.request", "page_index": 0, "origin_revision": 1,
+            }),
+        )
+        .await?;
+        receive(&peer, json!({"type": "session.created"})).await?;
+        peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+        session.receive(incoming, tx).await?;
+        let Packet::Json(page) = peer.outgoing.try_recv()? else {
+            bail!("missing page")
+        };
+        assert_eq!(page["event"]["type"], "memory.history.page");
+        let Packet::Json(prompt) = peer.outgoing.try_recv()? else {
+            bail!("missing prompt")
+        };
+        assert_eq!(prompt["event"]["type"], "input.text.append");
+        assert_eq!(prompt["event"]["text"], "early page");
+        assert!(peer.outgoing.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_memory_disabled_leaves_memory_events_traced_and_inert() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("trace.jsonl");
+        let trace = Trace::open(Some(&path))?;
+        let opts = Options::parse_from(["freefall"]);
+        let backend = Backend::open(&opts).await?;
+        let (session, incoming, mut peer) = pair(&opts, &trace, &backend.capture);
+        assert!(session.memory.is_none());
+        let (tx, mut rx) = mpsc::channel(2);
+        receive(&peer, json!({"type": "session.created"})).await?;
+        receive(
+            &peer,
+            json!({"type": "memory.update", "update": {"base_revision": 0, "update_id": "a"}}),
+        )
+        .await?;
+        peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+        session.receive(incoming, tx).await?;
+        assert!(peer.outgoing.try_recv().is_err());
+        assert!(rx.try_recv().is_err());
+        let recorded = std::fs::read_to_string(path)?;
+        assert!(recorded.contains("memory.update"));
         Ok(())
     }
 

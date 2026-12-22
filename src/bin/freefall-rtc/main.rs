@@ -247,6 +247,25 @@ fn forward_channel(dc: Arc<dyn DataChannel>, emit: impl Fn(Value) + Send + 'stat
     });
 }
 
+const MIN_BINARY_HISTORY_FRAME: usize = 24;
+const MAX_BINARY_HISTORY_FRAME: usize = 24 + 32 * 1024;
+const MAX_BINARY_HISTORY_BASE64: usize = MAX_BINARY_HISTORY_FRAME.div_ceil(3) * 4;
+
+fn decode_binary_frame(msg: &Value) -> Result<Vec<u8>> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let encoded = msg["data"].as_str().context("Missing history data")?;
+    ensure!(
+        encoded.len() <= MAX_BINARY_HISTORY_BASE64,
+        "Invalid history frame size"
+    );
+    let data = STANDARD.decode(encoded)?;
+    ensure!(
+        (MIN_BINARY_HISTORY_FRAME..=MAX_BINARY_HISTORY_FRAME).contains(&data.len()),
+        "Invalid history frame size"
+    );
+    Ok(data)
+}
+
 async fn run(
     pc: &Peer,
     events: &Events,
@@ -353,13 +372,7 @@ async fn run(
                 let msg: Value = serde_json::from_slice(json)?;
                 match msg["kind"].as_str() {
                     Some("dc_binary") => {
-                        use base64::{Engine, engine::general_purpose::STANDARD};
-                        let data = STANDARD
-                            .decode(msg["data"].as_str().context("Missing history data")?)?;
-                        ensure!(
-                            (24..=24 + 32 * 1024).contains(&data.len()),
-                            "Invalid history frame size"
-                        );
+                        let data = decode_binary_frame(&msg)?;
                         dc.send(bytes::BytesMut::from(data.as_slice())).await?;
                     }
                     Some("dc_send") => {
@@ -608,6 +621,110 @@ mod tests {
             client.pc.close()?;
             service.pc.close()?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn binary_history_frame_decoder_enforces_size_bounds() -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        for valid in [MIN_BINARY_HISTORY_FRAME, MAX_BINARY_HISTORY_FRAME] {
+            let raw = vec![0xAB; valid];
+            let msg = json!({"kind": "dc_binary", "data": STANDARD.encode(&raw)});
+            assert_eq!(decode_binary_frame(&msg)?, raw);
+        }
+        for invalid in [0, MIN_BINARY_HISTORY_FRAME - 1, MAX_BINARY_HISTORY_FRAME + 1] {
+            let msg = json!({"kind": "dc_binary", "data": STANDARD.encode(vec![0u8; invalid])});
+            assert!(decode_binary_frame(&msg).is_err(), "size {invalid}");
+        }
+        assert!(decode_binary_frame(&json!({"kind": "dc_binary", "data": "!!!"})).is_err());
+        assert!(decode_binary_frame(&json!({"kind": "dc_binary"})).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn binary_history_frame_travels_as_binary_on_channel_zero() -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use webrtc::peer_connection::{PeerConnection, SettingEngineBuilder};
+        let (events, _tracks) = Events::new(|_| {});
+        let local = peer::build(
+            SettingEngineBuilder::new()
+                .with_include_loopback_candidate(true)
+                .build(),
+            events.clone(),
+            &["127.0.0.1:0"],
+            &[],
+        )
+        .await?;
+        let dc = local
+            .create_data_channel("", Some(peer::command_channel()))
+            .await?;
+        local
+            .set_local_description(local.create_offer(None).await?)
+            .await?;
+        time::timeout(Duration::from_secs(5), events.gathered()).await?;
+        let offer = local.local_description().await.context("offer")?;
+
+        let (gathered, done) = tokio::sync::oneshot::channel();
+        let remote = PeerConnectionBuilder::new()
+            .with_setting_engine(
+                SettingEngineBuilder::new()
+                    .with_include_loopback_candidate(true)
+                    .build(),
+            )
+            .with_handler(Arc::new(Remote {
+                gathering: Mutex::new(Some(gathered)),
+            }))
+            .with_udp_addrs(vec!["127.0.0.1:0".to_owned()])
+            .with_tcp_addrs(Vec::<String>::new())
+            .build()
+            .await?;
+        let service = remote
+            .create_data_channel("", Some(peer::command_channel()))
+            .await?;
+        remote.set_remote_description(offer).await?;
+        remote
+            .set_local_description(remote.create_answer(None).await?)
+            .await?;
+        time::timeout(Duration::from_secs(5), done).await??;
+        let answer = remote.local_description().await.context("answer")?;
+        local.set_remote_description(answer).await?;
+
+        time::timeout(Duration::from_secs(10), async {
+            while !matches!(
+                dc.poll().await.context("local channel closed")?,
+                DataChannelEvent::OnOpen
+            ) {}
+            while !matches!(
+                service.poll().await.context("service channel closed")?,
+                DataChannelEvent::OnOpen
+            ) {}
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+
+        let mut frame = Vec::with_capacity(28);
+        frame.extend(2u64.to_be_bytes());
+        frame.extend(0u64.to_be_bytes());
+        frame.extend(0u32.to_be_bytes());
+        frame.extend(1u32.to_be_bytes());
+        frame.extend([0x1f, 0x8b, 0x08, 0x00]);
+        let decoded = decode_binary_frame(&json!({"kind": "dc_binary", "data": STANDARD.encode(&frame)}))?;
+        dc.send(bytes::BytesMut::from(decoded.as_slice())).await?;
+
+        let received = time::timeout(Duration::from_secs(5), async {
+            loop {
+                match service.poll().await.context("service channel closed")? {
+                    DataChannelEvent::OnMessage(msg) => break Ok::<_, anyhow::Error>(msg),
+                    _ => continue,
+                }
+            }
+        })
+        .await??;
+        assert!(!received.is_string);
+        assert_eq!(received.data.as_ref(), frame.as_slice());
+
+        local.close().await?;
+        remote.close().await?;
         Ok(())
     }
 
