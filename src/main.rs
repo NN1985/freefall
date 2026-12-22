@@ -11,6 +11,22 @@ use freefall::{eprint, eprintln, print, println};
 use std::{io::IsTerminal, process::ExitCode};
 
 async fn run_async(opts: Options) -> Result<()> {
+    if opts.reset_task_memory {
+        let scope = if opts.mode == freefall::options::Mode::Sandbox {
+            "sandbox"
+        } else {
+            "desktop"
+        };
+        if protocol::reset_task_memory(&opts).await? {
+            println!("Removed local {scope} task memory for the selected account.");
+        } else {
+            println!("No local {scope} task memory found for the selected account.");
+            if opts.mode == freefall::options::Mode::Sandbox {
+                println!("Use --mode linux or --mode windows to clear desktop task memory.");
+            }
+        }
+        return Ok(());
+    }
     if opts.login {
         return auth::login_for(&opts.accounts).await;
     }

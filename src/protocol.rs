@@ -1131,6 +1131,20 @@ impl Trace {
     }
 }
 
+fn memory_directory() -> Result<std::path::PathBuf> {
+    Ok(crate::config::default_state_dir()
+        .context("No user state directory")?
+        .join("task-memory"))
+}
+
+pub async fn reset_task_memory(opts: &Options) -> Result<bool> {
+    let creds = auth::resolve_for(&opts.accounts).await?;
+    crate::task_memory::reset(
+        &memory_directory()?,
+        &creds.task_memory_key(opts.mode == Mode::Sandbox)?,
+    )
+}
+
 pub async fn signal(
     opts: &Options,
     screen: Screen,
@@ -1138,7 +1152,7 @@ pub async fn signal(
     trace: &Trace,
     sdp: &str,
 ) -> Result<(StatusCode, String)> {
-    signal_with_planner(opts, screen, capture, trace, sdp, None).await
+    signal_with_planner(opts, screen, capture, trace, sdp, None, None).await
 }
 
 // Bind reviews to the account that successfully opened this connection.
@@ -1151,10 +1165,26 @@ pub(crate) async fn signal_with_planner(
     trace: &Trace,
     sdp: &str,
     planner: Option<PlannerClient>,
+    memory: Option<crate::task_memory::Link>,
 ) -> Result<(StatusCode, String)> {
     let creds = auth::resolve_for(&opts.accounts).await?;
     let http = creds.client()?;
-    let session = screen.prepare_session(opts, capture).await?;
+    let mut session = screen.prepare_session(opts, capture).await?;
+    if opts.task_memory_enabled() {
+        let link = memory.context("Task memory requires a session transport")?;
+        let dir = memory_directory()?;
+        session = link
+            .prepare(
+                dir,
+                creds.task_memory_key(opts.mode == Mode::Sandbox)?,
+                session,
+            )
+            .await?;
+        println!(
+            "[Memory] Starting at revision {} (resume={})",
+            session["state_snapshot"]["revision"], session["history"]["resume"]
+        );
+    }
     trace.record("start", &json!({"mode":opts.mode, "transport":opts.transport(), "prompt":opts.prompt(), "ink":screen.ink}));
     let reply = http
         .post("https://chatgpt.com/realtime/sd")

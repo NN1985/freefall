@@ -448,6 +448,23 @@ Each action maps an exact name and short description to a fixed `argv` array (ex
 > [!CAUTION]
 > Configured `@ff` actions execute automatically as your user and their stdout is sent to Skydive in outbound video. Only allowlist commands you trust to run repeatedly, and keep secrets out of descriptions and output.
 
+### Remember tasks across connections (experimental)
+
+Set `task_memory = true` in `config.toml` (or `session.json`), enable **Task memory (beta)** in `--bar` (**Settings → General** or **Context** while disconnected), or override per run with `--task-memory` / `--no-task-memory`. Toggling it in the bar saves to `config.toml`, keeping configuration separate from the local task archive. Available for Linux, Windows and sandbox sessions (ignored in Android and iOS modes). Each user and account has a separate archive. Native and Chromium sessions share it. Sandbox sessions use their own archive.
+
+When enabled, Freefall saves task records locally and sends the snapshot and requested history pages back to Skydive on reconnect. Freefall tries to resume unfinished work. [Live testing](docs/protocol.md#task-history-on-reconnect) confirmed text recall for a completed task. Voice recall and resuming unfinished tasks remain unverified.
+
+> [!WARNING]
+> Requests and task titles can be stored in plain text. Keep the archive private. It lives under `$XDG_STATE_HOME/freefall/task-memory` (default `~/.local/state/freefall/task-memory`) or `%LOCALAPPDATA%\freefall\task-memory` on Windows. On load, Freefall filters expired items and deletes archives at least 30 days old.
+
+Turning off task memory stops future saves and uploads but keeps the local archive. **Clear on disconnect** clears only the temporary session notes. To delete a local archive, close the session and run the matching command while still signed in. Add `--account NAME` for a named account. This can refresh your login but does not start a Skydive session or delete server data.
+
+```sh
+freefall --mode linux --reset-task-memory
+freefall.exe --mode windows --reset-task-memory
+freefall --mode sandbox --reset-task-memory
+```
+
 ### Advanced · parent-directed sessions (`--planner`)
 
 Open **Planner** beside **Context** in the expanded bar and turn on **Direct Skydive** before connecting, or use `--planner` for one run. Type a goal in the bar, `--interactive` terminal, `--ui` page or `--prompt`. A parent Codex model decides what to do next and checks the result. Skydive waits for a directive, chooses individual actions and reports back. Each parent turn uses **additional Codex quota**.
@@ -469,7 +486,7 @@ For a temporary change, type `/planner interval 30` and `/planner reports off` d
 <details>
 <summary><strong>Planner configuration and data sharing</strong></summary>
 
-Save the parent's standing instructions in **Settings → Planner → Persistent meta prompt** or in `config.toml`. Freefall includes them in every parent turn. Task memory lasts for one goal.
+Save the parent's standing instructions in **Settings → Planner → Persistent meta prompt** or in `config.toml`. Freefall includes them in every parent turn. The planner keeps its working memory for one goal.
 
 ```toml
 [planner]

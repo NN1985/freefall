@@ -472,6 +472,7 @@ pub struct Session<'a> {
     disconnected: AtomicBool,
     observer: Option<mpsc::UnboundedSender<SessionEvent>>,
     planner: Option<Box<Planner>>,
+    pub(crate) memory: Option<crate::task_memory::Link>,
 }
 
 pub fn pair<'a>(
@@ -505,6 +506,9 @@ pub fn pair<'a>(
         disconnected: AtomicBool::new(false),
         observer: None,
         planner: Planner::new(opts).map(Box::new),
+        memory: opts
+            .task_memory_enabled()
+            .then(crate::task_memory::Link::default),
     };
     (
         session,
@@ -775,13 +779,59 @@ impl Session<'_> {
         }
     }
 
+    // Bypass the ordinary event trace for history, which can contain old prompts.
+    async fn send_memory_replies(&self, replies: Vec<Value>) -> Result<bool> {
+        let mut sent_page = false;
+        for packet in replies {
+            sent_page |=
+                packet["kind"] == "dc_binary" || packet["event"]["type"] == "memory.history.page";
+            let revision = (packet["event"]["type"] == "memory.updated")
+                .then(|| packet["event"]["revision"].as_u64())
+                .flatten();
+            self.send(packet).await?;
+            if let Some(revision) = revision {
+                let status = format!("[Memory] Committed revision {revision}");
+                println!("{status}");
+                self.notify(SessionEvent::Log(status));
+            }
+        }
+        Ok(sent_page)
+    }
+
     async fn receive(
         &self,
         mut input: mpsc::Receiver<StampedPacket>,
         commands: mpsc::Sender<Command>,
     ) -> Result<()> {
         let mut batch_seq: u64 = 0;
-        while let Some(StampedPacket { packet, ingress }) = input.recv().await {
+        // Wait briefly for the first update on a new archive, or for the
+        // history request before sending a reconnect prompt. Keep reading
+        // the ordered channel while either one is pending.
+        let mut draft: Option<String> = None;
+        let mut sent_history_page = false;
+        let mut deadline = None;
+        loop {
+            let next = if let (Some(at), Some(link)) = (deadline, &self.memory) {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(at) => {
+                        deadline = None;
+                        if self.send_memory_replies(link.flush_initial_page().await?).await? {
+                            sent_history_page = true;
+                        }
+                        if let Some(text) = draft.take() {
+                            self.event(protocol::text_event(&text)).await?;
+                        }
+                        continue;
+                    }
+                    next = input.recv() => next,
+                }
+            } else {
+                input.recv().await
+            };
+            let Some(StampedPacket { packet, ingress }) = next else {
+                break;
+            };
             match packet["kind"].as_str().unwrap_or_default() {
                 "voice_activity" => self.touch(),
                 "ice_state" => {
@@ -876,8 +926,44 @@ impl Session<'_> {
                 "dc_recv" => {
                     let raw = packet["raw"].as_str().context("Missing channel payload")?;
                     let event: Value = serde_json::from_str(raw)?;
-                    self.trace.record("in", &event);
                     let kind = event["type"].as_str().context("Missing event type")?;
+                    if kind.starts_with("memory.")
+                        && let Some(link) = &self.memory
+                    {
+                        let requested = kind == "memory.history.request";
+                        let replies = link.receive(event).await?;
+                        if requested && replies.is_empty() {
+                            deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                        }
+                        if self.send_memory_replies(replies).await? {
+                            sent_history_page = true;
+                            deadline = None;
+                            if let Some(text) = draft.take() {
+                                self.event(protocol::text_event(&text)).await?;
+                            }
+                        }
+                        continue;
+                    }
+                    let raw = if kind == "session.created"
+                        && let Some(link) = &self.memory
+                    {
+                        link.receive(event.clone()).await?;
+                        if let Some(text) = link.take_draft() {
+                            if sent_history_page {
+                                self.event(protocol::text_event(&text)).await?;
+                            } else {
+                                draft = Some(text);
+                                deadline =
+                                    Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+                            }
+                        }
+                        // A session echo may include the snapshot from our offer.
+                        self.trace.record("in", &json!({"type":kind}));
+                        "[task memory enabled]"
+                    } else {
+                        self.trace.record("in", &event);
+                        raw
+                    };
                     if kind == "telemetry.frame" {
                         continue;
                     }
@@ -1693,6 +1779,226 @@ mod tests {
         peer.incoming
             .send(json!({"kind":"dc_recv","raw":event.to_string()}))
             .await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_memory_sends_the_prompt_once_if_history_arrives_late() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mem_dir = dir.path().join("task-memory");
+        let opts = Options::parse_from(["freefall", "--task-memory", "--prompt", "new question"]);
+        let backend = Backend::open(&opts).await?;
+        let trace = Trace::default();
+        let key = "test".to_owned();
+        {
+            let first = crate::task_memory::Link::default();
+            first
+                .prepare(mem_dir.clone(), key.clone(), json!({}))
+                .await?;
+            first
+                .receive(json!({
+                    "type": "memory.update", "update": {"base_revision":0, "update_id":"a"}
+                }))
+                .await?;
+        }
+
+        let (session, incoming, mut peer) = pair(&opts, &trace, &backend.capture);
+        let memory = session.memory.as_ref().unwrap();
+        memory
+            .prepare(mem_dir, key, backend.screen.session(&opts))
+            .await?;
+        let (tx, _rx) = mpsc::channel(2);
+        let service = async {
+            receive(&peer, json!({"type":"session.created"})).await?;
+            let Some(Packet::Json(prompt)) = peer.outgoing.recv().await else {
+                bail!("missing prompt")
+            };
+            assert_eq!(prompt["event"]["text"], "new question");
+            receive(
+                &peer,
+                json!({
+                    "type": "memory.history.request", "page_index": 0, "origin_revision": 1,
+                }),
+            )
+            .await?;
+            peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(session.receive(incoming, tx), service)
+        })
+        .await??;
+        let Packet::Json(page) = peer.outgoing.try_recv()? else {
+            bail!("missing late page")
+        };
+        assert_eq!(page["event"]["type"], "memory.history.page");
+        assert!(peer.outgoing.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_memory_session_roundtrip_over_both_transports() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mem_dir = dir.path().join("task-memory");
+        let path = dir.path().join("trace.jsonl");
+        let trace = Trace::open(Some(&path))?;
+        for (index, transport) in ["rust", "chrome"].into_iter().enumerate() {
+            let opts = Options::parse_from([
+                "freefall",
+                "--task-memory",
+                "--transport",
+                transport,
+                "--prompt",
+                "new question",
+            ]);
+            let backend = Backend::open(&opts).await?;
+            let (session, incoming, mut peer) = pair(&opts, &trace, &backend.capture);
+            let offer = session
+                .memory
+                .as_ref()
+                .unwrap()
+                .prepare(
+                    mem_dir.clone(),
+                    "test".into(),
+                    backend.screen.session(&opts),
+                )
+                .await?;
+            assert_eq!(offer["state_snapshot"]["revision"], index);
+            if index == 0 {
+                assert!(offer["input"][0]["submission_id"].is_string());
+            } else {
+                assert!(offer.get("input").is_none());
+            }
+            let (tx, mut rx) = mpsc::channel(2);
+            receive(
+                &peer,
+                json!({
+                    "type": "session.created",
+                    "session": {"state_revision":index, "state_snapshot":{"tasks":[{"title":"private"}]}}
+                }),
+            )
+            .await?;
+            if index == 0 {
+                receive(
+                    &peer,
+                    json!({
+                        "type": "memory.update",
+                        "update": {
+                            "base_revision": 0, "update_id": "a",
+                            "upsert_items": [{"id":"sealed","created":1,"ciphertext":"private"}]
+                        }
+                    }),
+                )
+                .await?;
+            } else {
+                receive(
+                    &peer,
+                    json!({
+                        "type": "memory.history.request",
+                        "page_index": 0, "origin_revision": 1, "stream": "gzip-binary-v1"
+                    }),
+                )
+                .await?;
+            }
+            peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+            session.receive(incoming, tx).await?;
+            let Packet::Json(reply) = peer.outgoing.try_recv()? else {
+                panic!("expected memory response")
+            };
+            if index == 0 {
+                assert_eq!(reply["event"]["type"], "memory.updated");
+            } else {
+                assert_eq!(reply["kind"], "dc_binary");
+                let Packet::Json(message) = peer.outgoing.try_recv()? else {
+                    panic!("expected deferred question")
+                };
+                assert_eq!(message["event"]["type"], "input.text.append");
+                assert_eq!(message["event"]["text"], "new question");
+                assert!(peer.outgoing.try_recv().is_err());
+            }
+            assert!(rx.try_recv().is_err());
+        }
+        let recorded = std::fs::read_to_string(path)?;
+        assert!(recorded.contains("session.created"));
+        assert!(!recorded.contains("private"));
+        assert!(!recorded.contains("memory.update"));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_memory_sends_prompt_immediately_if_history_preceded_session_created() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mem_dir = dir.path().join("task-memory");
+        let opts = Options::parse_from(["freefall", "--task-memory", "--prompt", "early page"]);
+        let backend = Backend::open(&opts).await?;
+        let trace = Trace::default();
+        let key = "early".to_owned();
+        {
+            let first = crate::task_memory::Link::default();
+            first
+                .prepare(mem_dir.clone(), key.clone(), json!({}))
+                .await?;
+            first
+                .receive(json!({
+                    "type": "memory.update", "update": {"base_revision": 0, "update_id": "a"}
+                }))
+                .await?;
+        }
+
+        let (session, incoming, mut peer) = pair(&opts, &trace, &backend.capture);
+        session
+            .memory
+            .as_ref()
+            .unwrap()
+            .prepare(mem_dir, key, backend.screen.session(&opts))
+            .await?;
+        let (tx, _rx) = mpsc::channel(2);
+        receive(
+            &peer,
+            json!({
+                "type": "memory.history.request", "page_index": 0, "origin_revision": 1,
+            }),
+        )
+        .await?;
+        receive(&peer, json!({"type": "session.created"})).await?;
+        peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+        session.receive(incoming, tx).await?;
+        let Packet::Json(page) = peer.outgoing.try_recv()? else {
+            bail!("missing page")
+        };
+        assert_eq!(page["event"]["type"], "memory.history.page");
+        let Packet::Json(prompt) = peer.outgoing.try_recv()? else {
+            bail!("missing prompt")
+        };
+        assert_eq!(prompt["event"]["type"], "input.text.append");
+        assert_eq!(prompt["event"]["text"], "early page");
+        assert!(peer.outgoing.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_memory_disabled_leaves_memory_events_traced_and_inert() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("trace.jsonl");
+        let trace = Trace::open(Some(&path))?;
+        let opts = Options::parse_from(["freefall"]);
+        let backend = Backend::open(&opts).await?;
+        let (session, incoming, mut peer) = pair(&opts, &trace, &backend.capture);
+        assert!(session.memory.is_none());
+        let (tx, mut rx) = mpsc::channel(2);
+        receive(&peer, json!({"type": "session.created"})).await?;
+        receive(
+            &peer,
+            json!({"type": "memory.update", "update": {"base_revision": 0, "update_id": "a"}}),
+        )
+        .await?;
+        peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+        session.receive(incoming, tx).await?;
+        assert!(peer.outgoing.try_recv().is_err());
+        assert!(rx.try_recv().is_err());
+        let recorded = std::fs::read_to_string(path)?;
+        assert!(recorded.contains("memory.update"));
         Ok(())
     }
 

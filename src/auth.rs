@@ -256,6 +256,20 @@ impl Credentials {
         self.account_id.as_deref()
     }
 
+    pub(crate) fn task_memory_key(&self, sandbox: bool) -> Result<String> {
+        let payload =
+            decode_jwt_payload(self.access_token()).context("No identity for task memory")?;
+        let subject = payload["sub"]
+            .as_str()
+            .context("Missing user identity for task memory")?;
+        crate::task_memory::namespace(
+            self.account_id()
+                .context("Missing account for task memory")?,
+            subject,
+            sandbox,
+        )
+    }
+
     pub fn source(&self) -> &AuthSource {
         &self.source
     }
@@ -2174,6 +2188,40 @@ mod tests {
         let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
         let body = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
         format!("{header}.{body}.signature")
+    }
+
+    #[test]
+    fn task_memory_keys_follow_the_signaling_identity_across_refresh() -> Result<()> {
+        let credentials = |claims: Value, account: Option<&str>| {
+            Credentials::new(
+                make_jwt(&claims),
+                account.map(str::to_owned),
+                AuthSource::Env,
+            )
+        };
+        let key = credentials(json!({"sub":"user","exp":100}), Some("A")).task_memory_key(false)?;
+        let renewed = credentials(json!({"sub":"user","exp":200}), Some("A"));
+        assert_eq!(key, renewed.task_memory_key(false)?);
+        assert_ne!(key, renewed.task_memory_key(true)?);
+        assert_ne!(
+            key,
+            credentials(json!({"sub":"user"}), Some("B")).task_memory_key(false)?
+        );
+        assert_ne!(
+            key,
+            credentials(json!({"sub":"other"}), Some("A")).task_memory_key(false)?
+        );
+        assert!(
+            credentials(json!({}), Some("A"))
+                .task_memory_key(false)
+                .is_err()
+        );
+        assert!(
+            credentials(json!({"sub":"user"}), None)
+                .task_memory_key(false)
+                .is_err()
+        );
+        Ok(())
     }
 
     pub(super) fn base_env() -> ResolveEnv {
