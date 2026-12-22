@@ -56,6 +56,7 @@ fn page(opts: &Options, screen: Screen) -> String {
         Mode::Linux => "Linux desktop",
         Mode::Windows => "Windows desktop",
         Mode::Android => "Android",
+        Mode::Ios => "iOS",
     }
     .to_owned();
     if opts.mode != Mode::Sandbox && screen.ink && opts.has_local_actions() {

@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Experimental `--mode ios`, which views and controls an iPhone through WebDriverAgent from Linux, Windows or macOS. Set its address with `--ios-wda-url`, `FREEFALL_IOS_WDA_URL` or `ios_wda_url` in `config.toml`. Drawing and on-screen text replies are not available in this mode.
+
 ## [0.14.0]
 
 ### Added

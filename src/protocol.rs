@@ -88,6 +88,9 @@ impl Screen {
     ) -> Value {
         let platform = match opts.mode {
             Mode::Android => "Android touchscreen device (single-tap/swipe UI, no macOS menu bar)",
+            Mode::Ios => {
+                "iOS touchscreen device (single-tap/swipe UI, no macOS menu bar; press home or escape to return to the Home Screen)"
+            }
             Mode::Linux if niri.is_some() => {
                 "Linux desktop running Niri. Use Ctrl for app shortcuts such as copy, paste and new tab. Keys go to the focused app. Use hotkey spotlight to open the app launcher, type the application name with text, then press enter. Check the screen for the resulting window"
             }
@@ -1314,6 +1317,7 @@ mod tests {
             (Mode::Sandbox, true, false),
             (Mode::Windows, true, false),
             (Mode::Android, true, false),
+            (Mode::Ios, true, false),
         ] {
             opts.mode = mode;
             opts.set_share_hyprland_bindings(share);

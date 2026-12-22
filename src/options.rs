@@ -96,11 +96,16 @@ pub enum Mode {
     Linux,
     Windows,
     Android,
+    Ios,
 }
 
 impl Mode {
     pub fn is_desktop(self) -> bool {
         matches!(self, Self::Linux | Self::Windows)
+    }
+
+    pub fn is_mobile(self) -> bool {
+        matches!(self, Self::Android | Self::Ios)
     }
 }
 
@@ -330,6 +335,12 @@ pub struct Options {
     /// Capture target.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,
+    /// WebDriverAgent HTTP base URL for --mode ios (default: $FREEFALL_IOS_WDA_URL, ios_wda_url in the config, or http://127.0.0.1:8100).
+    #[arg(long, value_name = "URL")]
+    pub ios_wda_url: Option<String>,
+    /// Optional WebDriverAgent MJPEG stream URL for --mode ios (defaults to port 9100 when --ios-wda-url uses port 8100; pass "off" to force /screenshot).
+    #[arg(long, value_name = "URL")]
+    pub ios_mjpeg_url: Option<String>,
     /// Initial instruction. Without options freefall runs a two-click sandbox task.
     #[arg(long)]
     prompt: Option<String>,
@@ -2118,6 +2129,8 @@ argv = ["uname", "-sm"]
             }),
             wake_word: None,
             rtc_http_proxy: None,
+            ios_wda_url: None,
+            ios_mjpeg_url: None,
             actions: Actions::default(),
         };
         updated.set_wake_config(&WakeConfig {
