@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
     time::{Instant, sleep, timeout},
 };
@@ -204,74 +204,84 @@ impl ProcessTree {
         status
     }
 
+    async fn reap_child(&mut self, limit: Duration) {
+        if !self.exited && timeout(limit, self.child.wait()).await.is_ok() {
+            self.exited = true;
+        }
+    }
+
     pub async fn terminate(&mut self, grace: Duration) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            use rustix::process::{Signal, kill_process_group};
+            let _ = kill_process_group(pgid, Signal::TERM);
+            let deadline = Instant::now() + grace;
+            if !self.exited
+                && tokio::time::timeout_at(deadline, self.child.wait())
+                    .await
+                    .is_ok()
+            {
+                self.exited = true;
+            }
+            while Instant::now() < deadline && process_group_alive(pgid) {
+                sleep(Duration::from_millis(25)).await;
+            }
+            if self.exited && !process_group_alive(pgid) {
+                self.pgid = None;
+                return;
+            }
+        }
+        #[cfg(windows)]
+        let (child_wait, group_wait) = (grace, grace.min(Duration::from_secs(2)));
+        #[cfg(not(windows))]
+        let (child_wait, group_wait) = (Duration::from_secs(1), Duration::from_millis(500));
+        self.force_kill(child_wait, group_wait).await;
+    }
+
+    pub async fn kill(&mut self) {
+        self.force_kill(Duration::from_secs(1), Duration::from_millis(500))
+            .await;
+    }
+
+    async fn force_kill(&mut self, child_wait: Duration, group_wait: Duration) {
         #[cfg(unix)]
         {
             use rustix::process::{Signal, kill_process_group};
-            if let Some(pgid) = self.pgid.take() {
-                let _ = kill_process_group(pgid, Signal::TERM);
-                let deadline = Instant::now() + grace;
-                if !self.exited
-                    && tokio::time::timeout_at(deadline, self.child.wait())
-                        .await
-                        .is_ok()
-                {
-                    self.exited = true;
-                }
+            let pgid = self.pgid.take();
+            if let Some(pgid) = pgid {
+                let _ = kill_process_group(pgid, Signal::KILL);
+            }
+            if !self.exited {
+                let _ = self.child.start_kill();
+                self.reap_child(child_wait).await;
+            }
+            if let Some(pgid) = pgid {
+                let deadline = Instant::now() + group_wait;
                 while Instant::now() < deadline && process_group_alive(pgid) {
                     sleep(Duration::from_millis(25)).await;
-                }
-                if !self.exited || process_group_alive(pgid) {
-                    let _ = kill_process_group(pgid, Signal::KILL);
-                    if !self.exited {
-                        let _ = self.child.start_kill();
-                        if timeout(Duration::from_secs(1), self.child.wait())
-                            .await
-                            .is_ok()
-                        {
-                            self.exited = true;
-                        }
-                    }
-                    let kill_deadline = Instant::now() + Duration::from_millis(500);
-                    while Instant::now() < kill_deadline && process_group_alive(pgid) {
-                        sleep(Duration::from_millis(25)).await;
-                    }
-                }
-            } else if !self.exited {
-                let _ = self.child.start_kill();
-                if timeout(Duration::from_secs(1), self.child.wait())
-                    .await
-                    .is_ok()
-                {
-                    self.exited = true;
                 }
             }
         }
         #[cfg(windows)]
         {
-            if let Some(job) = self.job.take() {
+            let job = self.job.take();
+            if let Some(job) = &job {
                 job.terminate();
-                if !self.exited && timeout(grace, self.child.wait()).await.is_ok() {
-                    self.exited = true;
-                }
-                let deadline = Instant::now() + grace.min(Duration::from_secs(2));
+            } else if !self.exited {
+                let _ = self.child.start_kill();
+            }
+            self.reap_child(child_wait).await;
+            if let Some(job) = job {
+                let deadline = Instant::now() + group_wait;
                 while Instant::now() < deadline && job.has_active_processes() {
                     sleep(Duration::from_millis(25)).await;
                 }
                 drop(job);
-            } else if !self.exited {
-                let _ = self.child.start_kill();
-                if timeout(Duration::from_secs(1), self.child.wait())
-                    .await
-                    .is_ok()
-                {
-                    self.exited = true;
-                }
             }
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = grace;
+            let _ = (child_wait, group_wait);
             if !self.exited {
                 let _ = self.child.kill().await;
                 let _ = self.child.wait().await;
@@ -297,16 +307,44 @@ impl Drop for ProcessTree {
 
 pub async fn output(cmd: &mut Command, limit: Duration) -> Result<Vec<u8>> {
     let name = cmd.as_std().get_program().to_string_lossy().into_owned();
-    let result = timeout(limit, cmd.output())
-        .await
-        .with_context(|| format!("{name} timed out"))?
-        .with_context(|| format!("Starting {name}"))?;
-    ensure!(
-        result.status.success(),
-        "{name} exited with {}",
-        result.status
-    );
-    Ok(result.stdout)
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut tree = ProcessTree::spawn(cmd).with_context(|| format!("Starting {name}"))?;
+    let mut stdout = tree
+        .child
+        .stdout
+        .take()
+        .with_context(|| format!("Missing {name} stdout"))?;
+    let mut stderr = tree
+        .child
+        .stderr
+        .take()
+        .with_context(|| format!("Missing {name} stderr"))?;
+
+    let read_out = async move {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).await?;
+        Ok::<Vec<u8>, std::io::Error>(buf)
+    };
+    let drain_err = async move {
+        let mut sink = tokio::io::sink();
+        tokio::io::copy(&mut stderr, &mut sink).await?;
+        Ok::<(), std::io::Error>(())
+    };
+
+    let result = timeout(limit, async {
+        tokio::try_join!(read_out, drain_err, tree.wait())
+    })
+    .await;
+
+    let (bytes, (), status) = match result {
+        Ok(res) => res.with_context(|| format!("Running {name}"))?,
+        Err(elapsed) => {
+            tree.kill().await;
+            return Err(anyhow::Error::from(elapsed).context(format!("{name} timed out")));
+        }
+    };
+    ensure!(status.success(), "{name} exited with {status}");
+    Ok(bytes)
 }
 
 pub async fn run(program: &str, args: &[&str]) -> Result<String> {
@@ -374,5 +412,46 @@ impl Worker {
         )
         .await??;
         self.expect("ok").await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn output_kills_and_reaps_timed_out_process_group() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("child.pid");
+        let mut cmd = command("sh");
+        cmd.args([
+            "-c",
+            "sleep 30 & echo $! > \"$1\"; wait",
+            "sh",
+            pid_file.to_str().context("pid file path")?,
+        ]);
+
+        let err = output(&mut cmd, Duration::from_millis(250))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(
+            err.chain()
+                .any(|cause| cause.is::<tokio::time::error::Elapsed>()),
+            "expected Elapsed in error chain: {err:#}"
+        );
+
+        let raw_pid: i32 = fs::read_to_string(&pid_file)?.trim().parse()?;
+        let child_pid = rustix::process::Pid::from_raw(raw_pid).context("valid pid")?;
+        let alive = rustix::process::test_kill_process(child_pid).is_ok();
+        if alive {
+            let _ = rustix::process::kill_process(child_pid, rustix::process::Signal::KILL);
+        }
+        assert!(
+            !alive,
+            "grandchild process {raw_pid} survived process::output timeout"
+        );
+        Ok(())
     }
 }

@@ -7,6 +7,9 @@ All notable changes to Freefall are documented in this file.
 ### Added
 - Experimental `--mode ios`, which views and controls an iPhone through WebDriverAgent from Linux, Windows or macOS. Set its address with `--ios-wda-url`, `FREEFALL_IOS_WDA_URL` or `ios_wda_url` in `config.toml`. Drawing and on-screen text replies are not available in this mode.
 
+### Fixed
+- Tolerated transient mid-session screen capture stalls for up to 10 seconds with exponential backoff (blocking input and never sending stale frames while stalled), raised Linux `grim` capture timeout to 3 seconds while reaping timed-out subprocess groups, and skipped DPMS-off Hyprland outputs when starting `--monitors all`.
+
 ## [0.14.0]
 
 ### Added
