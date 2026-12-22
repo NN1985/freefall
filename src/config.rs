@@ -14,7 +14,7 @@ use tempfile::NamedTempFile;
 use crate::{
     actions::Actions,
     audio_devices::validate_device_name,
-    options::{BarTheme, Monitors, PortalInputMode, WakeConfig},
+    options::{BarTheme, IosView, Monitors, PortalInputMode, WakeConfig},
 };
 
 pub const CONFIG_TOML_NAME: &str = "config.toml";
@@ -246,6 +246,12 @@ pub struct ConfigFile {
     pub planner: Option<PlannerConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtc_http_proxy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ios_wda_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ios_mjpeg_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ios_view: Option<IosView>,
     #[serde(skip_serializing_if = "Actions::is_empty")]
     pub(crate) actions: Actions,
 }
@@ -628,6 +634,9 @@ mod tests {
                 ..Default::default()
             }),
             rtc_http_proxy: Some("127.0.0.1:8080".into()),
+            ios_wda_url: Some("http://127.0.0.1:8100".into()),
+            ios_mjpeg_url: Some("off".into()),
+            ios_view: Some(IosView::Text),
             actions: Actions::default(),
         };
         cfg.set_wake_config(&WakeConfig {

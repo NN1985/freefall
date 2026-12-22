@@ -264,7 +264,7 @@ pub fn script(screen: Screen) -> Vec<DemoStep> {
 /// Report desktop preview failures instead of passing an invisible sandbox
 /// preview when a requested Windows or X11 overlay cannot open.
 pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, bool)> {
-    if opts.overlay() && opts.mode != Mode::Android {
+    if opts.overlay() && !opts.mode.is_mobile() {
         #[cfg(windows)]
         {
             let mut win_opts = opts.clone();

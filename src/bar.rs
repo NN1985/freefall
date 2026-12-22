@@ -38,7 +38,7 @@ use crate::{
     },
     demo,
     ink::Tone,
-    options::{BarTheme, Mode, Monitors, Options, PortalInputMode, Transport, WakeConfig},
+    options::{BarTheme, IosView, Mode, Monitors, Options, PortalInputMode, Transport, WakeConfig},
     protocol::{ProbeReport, ProbeSeverity, Screen, Trace},
     renderer::Renderer,
     session::{ConfirmRequest, ConnectionState, ControlCommand, PlannerStatus, SessionEvent},
@@ -785,6 +785,7 @@ pub struct SettingsEditor {
     pub typewriter: Option<bool>,
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
+    pub ios_view: IosView,
     pub monitors: Monitors,
     pub context: String,
     pub mic: bool,
@@ -848,6 +849,7 @@ impl SettingsEditor {
             typewriter: cfg.typewriter,
             hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
             portal_input: cfg.portal_input.unwrap_or_default(),
+            ios_view: cfg.ios_view.unwrap_or_default(),
             monitors: cfg.monitors.clone().unwrap_or_default(),
             context: cfg.context.clone().unwrap_or_default(),
             mic: cfg.mic.unwrap_or(crate::config::DEFAULT_MIC),
@@ -985,6 +987,9 @@ impl SettingsEditor {
                 PlannerConfig::default(),
             ),
             rtc_http_proxy: base.rtc_http_proxy.clone(),
+            ios_wda_url: base.ios_wda_url.clone(),
+            ios_mjpeg_url: base.ios_mjpeg_url.clone(),
+            ios_view: merge_setting(base.ios_view, self.ios_view, IosView::default()),
             actions: self.actions.clone(),
         };
         cfg.validate()?;
@@ -2888,7 +2893,8 @@ fn start_session(
             }
         };
         let has_desktop_overlay = backend.renderer.is_some()
-            && !matches!(session_opts.mode, Mode::Sandbox | Mode::Android);
+            && !matches!(session_opts.mode, Mode::Sandbox | Mode::Android)
+            && !session_opts.ios_text_only();
         emit(
             &events_clone,
             &repaint_clone,
@@ -5120,7 +5126,9 @@ impl BarApp {
                 !session_running && overlay_supported,
                 false,
             )
-            .on_hover_text(if actions {
+            .on_hover_text(if self.state.base_opts.mode == Mode::Ios {
+                "Show Skydive's drawings and replies on this computer"
+            } else if actions {
                 "Click-through desktop ink overlay and configured @ff actions"
             } else {
                 "Click-through desktop ink overlay"
@@ -6044,6 +6052,38 @@ impl BarApp {
                     ("Show reply text one character at a time.", p.muted)
                 };
                 ui.label(RichText::new(hint).size(11.5).color(color));
+            });
+        }
+
+        if self.state.base_opts.mode == Mode::Ios {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Phone replies").size(12.0).color(p.muted));
+                for (view, label, hint) in [
+                    (
+                        IosView::Window,
+                        "window",
+                        "Draw over a live view of the phone",
+                    ),
+                    (
+                        IosView::Text,
+                        "text",
+                        "Show written replies in this bar, without drawings",
+                    ),
+                ] {
+                    let tint = if s.ios_view == view {
+                        p.accent_tint()
+                    } else {
+                        p.off_tint()
+                    };
+                    if button(ui, label, tint, Lead::None, true, ButtonSpec::CHIP)
+                        .on_hover_text(hint)
+                        .clicked()
+                        && s.ios_view != view
+                    {
+                        s.ios_view = view;
+                        *save_immediate = true;
+                    }
+                }
             });
         }
 
@@ -7215,6 +7255,7 @@ impl BarApp {
             Mode::Windows => "Windows",
             Mode::Sandbox => "Sandbox",
             Mode::Android => "Android",
+            Mode::Ios => "iOS",
         }
     }
 
@@ -9718,6 +9759,7 @@ mod tests {
               "portal_input": "dbus",
               "fps": 12.25,
               "rtc_http_proxy": "127.0.0.1:8080",
+              "ios_wda_url": "http://127.0.0.1:8100",
               "wake_word": {
                 "enabled": false,
                 "threshold": 0.35
@@ -9813,6 +9855,10 @@ mod tests {
 
         let on_disk = ConfigFile::load_from_path(&toml_path)?;
         assert_eq!(on_disk.rtc_http_proxy.as_deref(), Some("127.0.0.1:8080"));
+        assert_eq!(
+            on_disk.ios_wda_url.as_deref(),
+            Some("http://127.0.0.1:8100")
+        );
         assert_eq!(on_disk.bar_theme, Some(BarTheme::Dark));
         assert_eq!(on_disk.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(on_disk.context.as_deref(), Some("Keep permanent context"));

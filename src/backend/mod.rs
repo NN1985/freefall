@@ -2,6 +2,7 @@
 mod android;
 pub(crate) mod bindings;
 pub(crate) mod capture;
+mod ios;
 mod keys;
 mod linux;
 #[cfg(target_os = "linux")]
@@ -33,6 +34,7 @@ use tokio::time::sleep;
 use crate::{
     actions::Actions,
     ink::{Tone, is_drawing},
+    mirror::{self, Mirror},
     options::{Mode, Options},
     overlay::{OutputTarget, WinOverlayTarget},
     protocol::Screen,
@@ -42,6 +44,7 @@ use crate::{
 use android::Android;
 pub use capture::{Capture, OutputTransform};
 use capture::{Compositor, Monitor, Source, current_compositor};
+use ios::{Ios, IosCapture, IosConfig};
 use linux::Linux;
 use windows::Windows;
 
@@ -68,6 +71,7 @@ enum Input {
     Linux(Box<Linux>),
     Windows(Box<Windows>),
     Android(Android),
+    Ios(Ios),
 }
 
 pub struct Backend {
@@ -265,6 +269,27 @@ impl Backend {
                 let input = Input::Android(Android::new(dimensions));
                 (screen, capture, None, input)
             }
+            Mode::Ios => {
+                let dimensions = Arc::new(RwLock::new((0, 0)));
+                let screen = ios::SCREEN;
+                let config = IosConfig::from_options(opts);
+                let (mirror, renderer) = if !opts.overlay() {
+                    (None, None)
+                } else if opts.ios_text_only() {
+                    (None, Some(mirror::text_replies()))
+                } else {
+                    let (mirror, renderer) = Mirror::open(screen, !opts.print_context)?;
+                    (Some(mirror), Some(renderer))
+                };
+                let capture = Capture::new(Source::Ios(IosCapture::new(
+                    config.clone(),
+                    screen,
+                    dimensions.clone(),
+                    mirror,
+                )));
+                let input = Input::Ios(Ios::new(config, dimensions));
+                (screen, capture, renderer, input)
+            }
         };
         screen.ink = renderer.is_some();
         // Windows font discovery can exceed the deadline for the first frame.
@@ -412,13 +437,16 @@ impl Backend {
             Input::Linux(linux) => linux.execute(kind, cmd).await?,
             Input::Windows(windows) => windows.execute(kind, cmd).await?,
             Input::Android(android) => android.execute(kind, cmd).await?,
+            Input::Ios(ios) => ios.execute(kind, cmd).await?,
         }
         Ok(false)
     }
 
     pub(crate) fn discard_pending_gesture(&mut self) {
-        if let Input::Android(device) = &mut self.input {
-            device.cancel_drag();
+        match &mut self.input {
+            Input::Android(device) => device.cancel_drag(),
+            Input::Ios(device) => device.cancel_drag(),
+            _ => {}
         }
     }
 
@@ -429,6 +457,7 @@ impl Backend {
             }
             Input::Windows(windows) => windows.execute("computer.release", &Value::Null).await?,
             Input::Android(device) => device.cancel_drag(),
+            Input::Ios(device) => device.cancel_drag(),
             _ => {}
         }
         Ok(())
@@ -507,6 +536,39 @@ mod tests {
         let opts = Options::parse_from(["freefall", "--mode", "android"]);
         let mut device = Backend::open(&opts).await?;
         assert!(matches!(device.input, Input::Android(_)));
+        assert!(!device.screen.ink);
+        assert!(
+            device
+                .execute(&json!({"type":"computer.ink"}))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ios_drawing_follows_the_overlay_and_view_settings() -> Result<()> {
+        let text = json!({"type":"computer.ink","tool":"text1","text":"Hi","points":[[9,9]]});
+        let pen = json!({"type":"computer.ink","tool":"pen","points":[[9,9],[99,99]]});
+        for (args, writes, draws) in [
+            (&[][..], true, true),
+            (&["--ios-view", "text"][..], true, false),
+        ] {
+            let mut opts = Options::parse_from([&["freefall", "--mode", "ios"], args].concat());
+            opts.print_context = true;
+            let mut device = Backend::open(&opts).await?;
+            assert!(device.screen.ink);
+            assert_eq!(device.execute(&text).await.is_ok(), writes);
+            assert_eq!(device.execute(&pen).await.is_ok(), draws);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wda_enables_ios_input_with_no_drawing() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--mode", "ios", "--no-overlay"]);
+        let mut device = Backend::open(&opts).await?;
+        assert!(matches!(device.input, Input::Ios(_)));
         assert!(!device.screen.ink);
         assert!(
             device
