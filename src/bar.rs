@@ -6057,33 +6057,35 @@ impl BarApp {
 
         if self.state.base_opts.mode == Mode::Ios {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Phone replies").size(12.0).color(p.muted));
-                for (view, label, hint) in [
-                    (
-                        IosView::Window,
-                        "window",
-                        "Draw over a live view of the phone",
-                    ),
-                    (
-                        IosView::Text,
-                        "text",
-                        "Show written replies in this bar, without drawings",
-                    ),
-                ] {
-                    let tint = if s.ios_view == view {
-                        p.accent_tint()
-                    } else {
-                        p.off_tint()
-                    };
-                    if button(ui, label, tint, Lead::None, true, ButtonSpec::CHIP)
-                        .on_hover_text(hint)
-                        .clicked()
-                        && s.ios_view != view
-                    {
-                        s.ios_view = view;
-                        *save_immediate = true;
+                row_label(ui, p, "Phone replies");
+                segmented(ui, p, |ui| {
+                    for (view, label, hint) in [
+                        (
+                            IosView::Window,
+                            "window",
+                            "Draw over a live view of the phone",
+                        ),
+                        (
+                            IosView::Text,
+                            "text",
+                            "Show written replies in this bar, without drawings",
+                        ),
+                    ] {
+                        let tint = if s.ios_view == view {
+                            p.segment_on()
+                        } else {
+                            p.segment_off()
+                        };
+                        if button(ui, label, tint, Lead::None, true, ButtonSpec::SEGMENT)
+                            .on_hover_text(hint)
+                            .clicked()
+                            && s.ios_view != view
+                        {
+                            s.ios_view = view;
+                            *save_immediate = true;
+                        }
                     }
-                }
+                });
             });
         }
 
