@@ -170,7 +170,7 @@ The native Kotlin/Compose Android app ([`android/`](android/)) runs directly on 
 | **Windows** *(x86_64)* | DXGI/GDI cursor capture (`--monitors` / `--monitors all`) | Persistent native Win32 layered window per monitor (`WS_EX_LAYERED \| WS_EX_TRANSPARENT`) | `enigo` (`SendInput`, virtual-desktop multi-monitor) | Native WASAPI (`cpal`) + WASAPI loopback (`--system-audio`) |
 | **Android** *(on-device app, [`android/`](android/))* | Shizuku `UserService` (~100 ms) or Portal fallback (~400 ms) | Two-window native overlay: click-through ink, leader callouts & tap ripples + draggable HUD pill & controls card | Shizuku `UiAutomation` / Portal touch, swipe, typing & nav keys | Native Android WebRTC (`microphone` FGS) + dictation |
 | **Android** *(PC via ADB)* | `adb exec-out screencap` (540×1200 portrait) | Not available | `adb shell input` (taps, swipes, ASCII text, nav keys) | — |
-| **iPhone** *(via WebDriverAgent, experimental)* | WebDriverAgent MJPEG or `/screenshot` (540×1170 portrait) | Not available | WebDriverAgent taps, swipes, typing & Home/volume buttons | — |
+| **iPhone** *(via WebDriverAgent, experimental)* | WebDriverAgent MJPEG or `/screenshot` (540×1170 portrait) | Live phone window on your computer, or text only | WebDriverAgent taps, swipes, typing & Home/volume buttons | — |
 | **Sandbox** *(default)* | Built-in synthetic two-button desktop (pure Rust) | Rendered directly into the sandbox stream | Virtual pointer, keyboard, and buttons | Optional |
 
 <details>
@@ -185,12 +185,12 @@ The native Kotlin/Compose Android app ([`android/`](android/)) runs directly on 
   ```sh
   ANDROID_SERIAL=emulator-5554 freefall --mode android --interactive --timeout 60
   ```
-- **iPhone (via WebDriverAgent, experimental):** Freefall controls the phone over HTTP from Linux, Windows or macOS. It has no drawing surface on iOS, so Skydive can act but cannot draw or write replies. Tested from macOS against an iPhone XS Max on iOS 18.
+- **iPhone (via WebDriverAgent, experimental):** Freefall controls the phone over HTTP from Linux, Windows or macOS. iOS does not let apps draw over each other, so drawings and replies appear on your computer, over a live view of the phone. Use `--ios-view text` (or `ios_view = "text"` in `config.toml`) for written replies in the bar and terminal only, or `--no-overlay` for neither. Tested from Linux and macOS against an iPhone XS Max on iOS 18.
   Start a signed [WebDriverAgent](https://github.com/appium/WebDriverAgent) on the phone (building it needs Xcode once), then:
   ```sh
   freefall --mode ios --ios-wda-url http://PHONE_IP:8100 --interactive
   ```
-  `FREEFALL_IOS_WDA_URL` and `ios_wda_url` in `config.toml` also set the address. Video comes from port 9100; change it with `ios_mjpeg_url`, or use `"off"` for screenshots only. Set **Auto-Lock** to **Never** while connected: text typed just after the phone locks is lost. WebDriverAgent has no authentication, so anyone on the same network can control the phone while it runs.
+  `FREEFALL_IOS_WDA_URL` and `ios_wda_url` in `config.toml` also set the address. Video comes from port 9100; change it with `ios_mjpeg_url`, or use `"off"` for screenshots only. Set **Auto-Lock** to **Never** while connected: the view goes black when the phone locks, and text typed just after that is lost. WebDriverAgent has no authentication, so anyone on the same network can control the phone while it runs.
 - **Sandbox (default mode):** Running `freefall` with no flags starts a real Skydive session against a synthetic two-button task without sharing your desktop. With `--ui`, `--mic`, or `--interactive`, the sandbox waits for your request. Native desktop sessions enable the microphone by default when capture is available (`pacat` on Linux); pass `--no-mic` or set `mic = false` in `config.toml` to turn it off.
 
 </details>

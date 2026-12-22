@@ -96,6 +96,15 @@ fn main() -> ExitCode {
     } else {
         Options::parse()
     };
+    if opts.mirror_window {
+        return match freefall::mirror::run_window() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("freefall: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if opts.bar {
         freefall::output::enable_bar_mode();
     }
