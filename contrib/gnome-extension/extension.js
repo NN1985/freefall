@@ -1,11 +1,12 @@
 import Cairo from 'cairo';
 import Gio from 'gi://Gio';
+import Meta from 'gi://Meta';
 import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const DBUS_PATH = '/org/freefall/Overlay';
-// Wayland app_id (and X11 WM_CLASS) of the floating control bar window.
+// Wayland app_id of the floating control bar window.
 const BAR_APP_ID = 'freefall-bar';
 const DBUS_IFACE = `
 <node>
@@ -70,36 +71,47 @@ export default class FreefallOverlayExtension extends Extension {
     }
 
     _watchWindow(win) {
-        if (!win || this._watched.has(win))
+        if (!win || this._watched.has(win) ||
+            win.get_client_type() !== Meta.WindowClientType.WAYLAND ||
+            win.is_override_redirect() ||
+            win.get_window_type() !== Meta.WindowType.NORMAL)
             return;
-        // The app_id can arrive after the window is created.
-        const ids = [
-            win.connect('notify::wm-class', () => this._pinIfBar(win)),
-            win.connect('unmanaged', () => this._unwatchWindow(win)),
-        ];
+        const unmanagedId = win.connect('unmanaged', () => this._unwatchWindow(win));
+        const ids = {unmanagedId, wmClassId: 0};
         this._watched.set(win, ids);
-        this._pinIfBar(win);
+        if (!this._pinIfBar(win)) {
+            // The app_id can arrive after the window is created.
+            ids.wmClassId = win.connect('notify::wm-class', () => {
+                if (this._pinIfBar(win) && ids.wmClassId) {
+                    win.disconnect(ids.wmClassId);
+                    ids.wmClassId = 0;
+                }
+            });
+        }
     }
 
     _unwatchWindow(win) {
-        const ids = this._watched.get(win);
+        const ids = this._watched?.get(win);
         if (ids) {
-            for (const id of ids)
-                win.disconnect(id);
+            if (ids.wmClassId)
+                win.disconnect(ids.wmClassId);
+            if (ids.unmanagedId)
+                win.disconnect(ids.unmanagedId);
             this._watched.delete(win);
         }
-        this._pinned.delete(win);
+        this._pinned?.delete(win);
     }
 
     _pinIfBar(win) {
         if (this._pinned.has(win))
-            return;
+            return true;
         if (win.get_wm_class() !== BAR_APP_ID &&
             win.get_wm_class_instance() !== BAR_APP_ID)
-            return;
+            return false;
         win.make_above();
         win.stick();
         this._pinned.add(win);
+        return true;
     }
 
     disable() {
