@@ -34,6 +34,7 @@ use tokio::time::sleep;
 use crate::{
     actions::Actions,
     ink::{Tone, is_drawing},
+    mirror::{self, Mirror},
     options::{Mode, Options},
     overlay::{OutputTarget, WinOverlayTarget},
     protocol::Screen,
@@ -272,13 +273,22 @@ impl Backend {
                 let dimensions = Arc::new(RwLock::new((0, 0)));
                 let screen = ios::SCREEN;
                 let config = IosConfig::from_options(opts);
+                let (mirror, renderer) = if !opts.overlay() {
+                    (None, None)
+                } else if opts.ios_text_only() {
+                    (None, Some(mirror::text_replies()))
+                } else {
+                    let (mirror, renderer) = Mirror::open(screen, !opts.print_context)?;
+                    (Some(mirror), Some(renderer))
+                };
                 let capture = Capture::new(Source::Ios(IosCapture::new(
                     config.clone(),
                     screen,
                     dimensions.clone(),
+                    mirror,
                 )));
                 let input = Input::Ios(Ios::new(config, dimensions));
-                (screen, capture, None, input)
+                (screen, capture, renderer, input)
             }
         };
         screen.ink = renderer.is_some();
@@ -537,8 +547,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ios_drawing_follows_the_overlay_and_view_settings() -> Result<()> {
+        let text = json!({"type":"computer.ink","tool":"text1","text":"Hi","points":[[9,9]]});
+        let pen = json!({"type":"computer.ink","tool":"pen","points":[[9,9],[99,99]]});
+        for (args, writes, draws) in [
+            (&[][..], true, true),
+            (&["--ios-view", "text"][..], true, false),
+        ] {
+            let mut opts = Options::parse_from([&["freefall", "--mode", "ios"], args].concat());
+            opts.print_context = true;
+            let mut device = Backend::open(&opts).await?;
+            assert!(device.screen.ink);
+            assert_eq!(device.execute(&text).await.is_ok(), writes);
+            assert_eq!(device.execute(&pen).await.is_ok(), draws);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn wda_enables_ios_input_with_no_drawing() -> Result<()> {
-        let opts = Options::parse_from(["freefall", "--mode", "ios"]);
+        let opts = Options::parse_from(["freefall", "--mode", "ios", "--no-overlay"]);
         let mut device = Backend::open(&opts).await?;
         assert!(matches!(device.input, Input::Ios(_)));
         assert!(!device.screen.ink);

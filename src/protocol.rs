@@ -151,11 +151,21 @@ impl Screen {
         });
         if self.ink {
             computer["drawing"] = json!({"supported":["ink","annotations.clear"]});
-            context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels.");
+            let text_only = opts.ios_text_only();
+            if text_only {
+                context.push_str(" The only drawing tool is text1. Its text goes to a panel beside the phone and never appears in the video, so any position works. Do not use pens or the eraser.");
+            } else {
+                context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels.");
+            }
+            if opts.mode == Mode::Ios && !text_only {
+                context.push_str(" The user sees drawings over a live view of the phone on their computer, not on the phone itself.");
+            }
             if x11_replies {
                 context.push_str(" For diagram labels and callouts, start the text1 text with '@label ' and supply a point at the target. Draw each box as a closed pen stroke first, then place its short label inside. Omit the prefix for ordinary floating replies.");
             }
-            if !directed {
+            if !directed && text_only {
+                context.push_str(" Answer spoken or typed questions with a brief text1 ink reply.");
+            } else if !directed {
                 context.push_str(" Answer spoken or typed questions on screen with a brief, readable text1 ink reply. Leave room for the reply and keep it visible until the next request.");
             }
             if opts.has_local_actions() {
@@ -1438,6 +1448,28 @@ mod tests {
                 && win_ctx.contains("hotkey spotlight")
                 && win_ctx.contains("Start search")
         );
+    }
+
+    #[test]
+    fn ios_context_describes_where_replies_appear() {
+        let mut screen = Screen {
+            width: 540,
+            height: 1170,
+            ink: true,
+        };
+        let context = |screen: Screen, args: &[&str]| {
+            let opts = Options::parse_from([&["freefall", "--mode", "ios"], args].concat());
+            screen.session(&opts)["context"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let window = context(screen, &[]);
+        assert!(window.contains("pen2") && window.contains("live view of the phone"));
+        let text = context(screen, &["--ios-view", "text"]);
+        assert!(text.contains("only drawing tool is text1") && !text.contains("pen2"));
+        screen.ink = false;
+        assert!(!context(screen, &[]).contains("text1"));
     }
 
     #[test]

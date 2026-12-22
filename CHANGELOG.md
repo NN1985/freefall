@@ -5,7 +5,7 @@ All notable changes to Freefall are documented in this file.
 ## [Unreleased]
 
 ### Added
-- Experimental `--mode ios`, which views and controls an iPhone through WebDriverAgent from Linux, Windows or macOS. Set its address with `--ios-wda-url`, `FREEFALL_IOS_WDA_URL` or `ios_wda_url` in `config.toml`. Drawing and on-screen text replies are not available in this mode.
+- Experimental `--mode ios`, which views and controls an iPhone through WebDriverAgent from Linux, Windows or macOS. Set its address with `--ios-wda-url`, `FREEFALL_IOS_WDA_URL` or `ios_wda_url` in `config.toml`. Drawings and replies appear over a live view of the phone in a window on your computer; `--ios-view text` or `ios_view = "text"` shows written replies only.
 - Opt-in experimental task memory across Skydive sessions on Linux, Windows and sandbox (`task_memory = true` in `config.toml`, `--task-memory` / `--no-task-memory`, or **Task memory (beta)** in `--bar` **Settings → General** and **Context**). Local archives live under the user state directory per account and mode and can be cleared with `--reset-task-memory`.
 
 ## [0.14.0]
