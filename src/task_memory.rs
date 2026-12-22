@@ -95,7 +95,12 @@ pub(crate) fn reset(dir: &Path, key: &str) -> Result<bool> {
     }
     let lock_path = dir.join(format!("{key}.lock"));
     let archive_path = dir.join(format!("{key}.json"));
-    if fs::symlink_metadata(&lock_path).is_err() && fs::symlink_metadata(&archive_path).is_err() {
+    let missing = |p: &Path| match fs::symlink_metadata(p) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    };
+    if missing(&lock_path)? && missing(&archive_path)? {
         return Ok(false);
     }
     let (_lock, path) = Store::lock_path(dir, key)?;
@@ -338,16 +343,14 @@ impl Archive {
             self.next_task_id = self.next_task_id.max(id);
         }
         for id in list(u, "delete_file_ids")? {
-            self.files
-                .remove(id.as_str().context("Invalid record ID")?);
+            self.files.remove(id.as_str().context("Invalid record ID")?);
         }
         for entry in list(u, "upsert_files")? {
             self.files
                 .insert(text(entry, "id")?.to_owned(), entry.clone());
         }
         for id in list(u, "delete_item_ids")? {
-            self.items
-                .remove(id.as_str().context("Invalid record ID")?);
+            self.items.remove(id.as_str().context("Invalid record ID")?);
         }
         let upsert_items = list(u, "upsert_items")?;
         ensure!(
@@ -1072,7 +1075,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut s = Store::open(dir.path(), "priv")?;
         s.handle(&first())?;
-        let lock_mode = fs::metadata(dir.path().join("priv.lock"))?.permissions().mode() & 0o777;
+        let lock_mode = fs::metadata(dir.path().join("priv.lock"))?
+            .permissions()
+            .mode()
+            & 0o777;
         let data_mode = fs::metadata(&s.path)?.permissions().mode() & 0o777;
         assert_eq!(lock_mode, 0o600);
         assert_eq!(data_mode, 0o600);
@@ -1091,7 +1097,8 @@ mod tests {
     }
 
     #[test]
-    fn mid_session_page_zero_repins_to_current_revision_while_page_one_stays_stable() -> Result<()> {
+    fn mid_session_page_zero_repins_to_current_revision_while_page_one_stays_stable() -> Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let mut s = Store::open(dir.path(), "x")?;
         s.handle(&first())?;

@@ -632,7 +632,11 @@ mod tests {
             let msg = json!({"kind": "dc_binary", "data": STANDARD.encode(&raw)});
             assert_eq!(decode_binary_frame(&msg)?, raw);
         }
-        for invalid in [0, MIN_BINARY_HISTORY_FRAME - 1, MAX_BINARY_HISTORY_FRAME + 1] {
+        for invalid in [
+            0,
+            MIN_BINARY_HISTORY_FRAME - 1,
+            MAX_BINARY_HISTORY_FRAME + 1,
+        ] {
             let msg = json!({"kind": "dc_binary", "data": STANDARD.encode(vec![0u8; invalid])});
             assert!(decode_binary_frame(&msg).is_err(), "size {invalid}");
         }
@@ -708,7 +712,8 @@ mod tests {
         frame.extend(0u32.to_be_bytes());
         frame.extend(1u32.to_be_bytes());
         frame.extend([0x1f, 0x8b, 0x08, 0x00]);
-        let decoded = decode_binary_frame(&json!({"kind": "dc_binary", "data": STANDARD.encode(&frame)}))?;
+        let decoded =
+            decode_binary_frame(&json!({"kind": "dc_binary", "data": STANDARD.encode(&frame)}))?;
         dc.send(bytes::BytesMut::from(decoded.as_slice())).await?;
 
         let received = time::timeout(Duration::from_secs(5), async {

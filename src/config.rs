@@ -219,6 +219,8 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub typewriter: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_memory: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hyprland_bindings: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub portal_input: Option<PortalInputMode>,
@@ -610,6 +612,7 @@ mod tests {
             system_audio: Some(true),
             overlay: Some(false),
             typewriter: Some(true),
+            task_memory: Some(true),
             hyprland_bindings: Some(false),
             portal_input: Some(PortalInputMode::Dbus),
             monitors: Some(Monitors::All),
@@ -655,6 +658,7 @@ mod tests {
         cfg.save_to_path(&toml_path)?;
         let raw_toml = std::fs::read_to_string(&toml_path)?;
         assert!(raw_toml.contains("bar_theme = \"dark\""));
+        assert!(raw_toml.contains("task_memory = true"));
         assert!(raw_toml.contains("mic_device = \"alsa_input.usb-Blue_Yeti-00.mono-fallback\""));
         assert!(
             raw_toml.contains("speaker_device = \"alsa_output.pci-0000_00_1f.3.analog-stereo\"")

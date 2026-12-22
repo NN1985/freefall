@@ -503,7 +503,9 @@ pub fn pair<'a>(
         disconnected: AtomicBool::new(false),
         observer: None,
         planner: Planner::new(opts).map(Box::new),
-        memory: opts.task_memory.then(crate::task_memory::Link::default),
+        memory: opts
+            .task_memory_enabled()
+            .then(crate::task_memory::Link::default),
     };
     (
         session,

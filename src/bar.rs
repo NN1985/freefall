@@ -577,7 +577,6 @@ pub enum BarAction {
     SendText(String),
     UpdateSessionContext(Option<String>),
     SetClearContextOnDisconnect(bool),
-    SetTaskMemory(bool),
     InjectSessionContext(String),
     ConfirmResponse {
         command_id: String,
@@ -779,6 +778,7 @@ pub struct SettingsEditor {
     pub auto_connect: bool,
     pub overlay: bool,
     pub typewriter: Option<bool>,
+    pub task_memory: bool,
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
     pub monitors: Monitors,
@@ -842,6 +842,7 @@ impl SettingsEditor {
             auto_connect: cfg.auto_connect.unwrap_or(false),
             overlay: cfg.overlay.unwrap_or(true),
             typewriter: cfg.typewriter,
+            task_memory: cfg.task_memory.unwrap_or(false),
             hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
             portal_input: cfg.portal_input.unwrap_or_default(),
             monitors: cfg.monitors.clone().unwrap_or_default(),
@@ -951,6 +952,7 @@ impl SettingsEditor {
             system_audio: merge_setting(base.system_audio, self.system_audio, false),
             overlay: merge_setting(base.overlay, self.overlay, true),
             typewriter: self.typewriter,
+            task_memory: merge_setting(base.task_memory, self.task_memory, false),
             monitors: merge_setting(
                 base.monitors.clone(),
                 self.monitors.clone(),
@@ -3247,9 +3249,6 @@ fn spawn_driver(
                         BarAction::UpdateSessionContext(context) => {
                             prefs.set_session_context(context);
                         }
-                        BarAction::SetTaskMemory(enabled) => {
-                            base_opts.task_memory = enabled;
-                        }
                         BarAction::SetClearContextOnDisconnect(clear) => {
                             prefs.clear_context_on_disconnect = clear;
                         }
@@ -5290,6 +5289,7 @@ impl BarApp {
         let mut clear_on_disconnect_changed = false;
         let mut inject_clicked = false;
         let mut promote_clicked = false;
+        let mut save_task_memory = None;
 
         Frame::new()
             .fill(p.log_bg)
@@ -5307,23 +5307,33 @@ impl BarApp {
                             .color(p.text),
                     );
                     if self.state.base_opts.mode != Mode::Android {
-                        let idle = !self.state.is_active();
+                        let cli_override = self.state.base_opts.task_memory_cli_override();
+                        let editable = !self.state.is_active() && cli_override.is_none();
+                        let mut enabled = self.state.base_opts.task_memory_enabled();
+                        let disabled_hint = match cli_override {
+                            Some(flag) => format!(
+                                "Overridden for this run by {flag}. Edit the saved default in Settings → General."
+                            ),
+                            None => "Disconnect before changing task memory.".to_owned(),
+                        };
                         let memory = toggle_chip(
                             ui,
                             &p,
-                            &mut self.state.base_opts.task_memory,
+                            &mut enabled,
                             "Task memory (beta)",
-                            idle,
+                            editable,
                             false,
                         )
                         .on_hover_text(
                             "Save tasks locally and send them to Skydive on reconnect. \
-                             Saved requests can be read on this computer. Turning this off keeps the archive. \
-                             The notes below are separate.",
+                             Saved to config.toml; requests can be read on this computer. \
+                             Turning this off keeps the archive. The notes below are separate.",
                         )
-                        .on_disabled_hover_text("Disconnect before changing task memory.");
-                        if memory.clicked() {
-                            self.dispatch(BarAction::SetTaskMemory(self.state.base_opts.task_memory));
+                        .on_disabled_hover_text(disabled_hint);
+                        if memory.clicked() && editable {
+                            let previous = self.state.settings.task_memory;
+                            self.state.settings.task_memory = enabled;
+                            save_task_memory = Some(previous);
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5439,8 +5449,18 @@ impl BarApp {
                         }
                     });
                 });
+                if let SaveStatus::Error(err) = &self.state.settings.status {
+                    ui.label(RichText::new(err).size(11.5).color(p.red_text));
+                }
             });
 
+        if let Some(previous) = save_task_memory {
+            if let Some(cfg) = self.state.settings.save_now() {
+                self.apply_saved_config(ctx, &cfg);
+            } else {
+                self.state.settings.task_memory = previous;
+            }
+        }
         if clear_on_disconnect_changed {
             self.dispatch(BarAction::SetClearContextOnDisconnect(
                 self.state.clear_context_on_disconnect,
@@ -5813,6 +5833,7 @@ impl BarApp {
     ) {
         let typewriter_supported = self.state.typewriter_supported();
         let is_windows_mode = self.state.base_opts.mode == Mode::Windows;
+        let show_task_memory = self.state.base_opts.mode != Mode::Android;
         let windows_monitors = self.state.windows_monitors.clone();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Bar").size(12.0).color(p.muted));
@@ -5959,6 +5980,23 @@ impl BarApp {
             )
             .on_hover_text("Automatically check GitHub Releases for newer Freefall versions")
             .clicked()
+            {
+                *save_immediate = true;
+            }
+            if show_task_memory
+                && toggle_chip(
+                    ui,
+                    p,
+                    &mut s.task_memory,
+                    "Task memory (beta)",
+                    true,
+                    false,
+                )
+                .on_hover_text(
+                    "Save Skydive tasks locally and send them on reconnect. \
+                     Saved requests can be read on this computer. Turning this off keeps the archive.",
+                )
+                .clicked()
             {
                 *save_immediate = true;
             }
@@ -11541,6 +11579,34 @@ mod tests {
             .expect("ready-to-exit should request shutdown");
         assert!(exit.quit);
         assert_eq!(exit.action, Some(BarAction::Shutdown));
+        Ok(())
+    }
+
+    #[test]
+    fn task_memory_setting_saves_to_config_and_respects_cli_override() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut opts = Options::parse_from(["freefall", "--bar", "--mode", "linux"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let path = opts.save_config_path()?;
+        let mut state = BarState::new(opts);
+        assert!(!state.base_opts.task_memory_enabled());
+
+        state.settings.task_memory = true;
+        let saved = state.settings.save_now().expect("save task_memory");
+        let action = state.apply_saved_config(&saved);
+        assert!(matches!(action, BarAction::ApplyConfig(_)));
+        assert!(state.base_opts.task_memory_enabled());
+        assert!(state.session_options(None).task_memory_enabled());
+        let reloaded = ConfigFile::load_from_path(&path)?;
+        assert_eq!(reloaded.task_memory, Some(true));
+
+        let mut overridden =
+            Options::parse_from(["freefall", "--bar", "--mode", "linux", "--no-task-memory"]);
+        overridden.load_session_config_in(Some(dir.path()))?;
+        let state = BarState::new(overridden);
+        assert!(state.settings.task_memory);
+        assert!(!state.base_opts.task_memory_enabled());
+        assert!(!state.session_options(None).task_memory_enabled());
         Ok(())
     }
 }

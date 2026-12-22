@@ -416,12 +416,15 @@ pub struct Options {
     #[arg(long, conflicts_with = "typewriter")]
     no_typewriter: bool,
     /// Experimental: save Skydive task records locally and offer them on reconnect.
-    #[arg(long)]
-    pub task_memory: bool,
+    #[arg(long, conflicts_with = "no_task_memory")]
+    task_memory: bool,
+    /// Disable local task memory, overriding config.toml.
+    #[arg(long, conflicts_with = "task_memory")]
+    no_task_memory: bool,
     /// Delete only this account's local task archive for the chosen mode, then exit.
     #[arg(long, conflicts_with_all = [
-        "task_memory", "bar", "ui", "probe", "login", "demo", "interactive", "update",
-        "check_update", "print_context", "install_gnome_extension", "wake_word", "prompt"
+        "task_memory", "no_task_memory", "bar", "ui", "probe", "login", "demo", "interactive",
+        "update", "check_update", "print_context", "install_gnome_extension", "wake_word", "prompt"
     ])]
     #[cfg_attr(
         any(target_os = "linux", windows),
@@ -675,6 +678,26 @@ impl Options {
         !self.no_typewriter && (self.typewriter || self.loaded_config.typewriter.unwrap_or(false))
     }
 
+    pub fn task_memory_enabled(&self) -> bool {
+        if self.no_task_memory {
+            false
+        } else if self.task_memory {
+            true
+        } else {
+            self.mode != Mode::Android && self.loaded_config.task_memory.unwrap_or(false)
+        }
+    }
+
+    pub fn task_memory_cli_override(&self) -> Option<&'static str> {
+        if self.task_memory {
+            Some("--task-memory")
+        } else if self.no_task_memory {
+            Some("--no-task-memory")
+        } else {
+            None
+        }
+    }
+
     pub fn wake_word_enabled(&self) -> bool {
         if self.no_wake_word {
             false
@@ -810,6 +833,8 @@ impl Options {
             (self.monitors.is_some(), "--monitors"),
             (self.typewriter, "--typewriter"),
             (self.no_typewriter, "--no-typewriter"),
+            (self.task_memory, "--task-memory"),
+            (self.no_task_memory, "--no-task-memory"),
             (self.auto_connect, "--auto-connect"),
             (self.play_audio, "--play-audio"),
             (self.speaker_device.is_some(), "--speaker-device"),
@@ -1266,11 +1291,15 @@ mod tests {
     #[test]
     fn task_memory_is_opt_in_and_reset_needs_no_session() -> Result<()> {
         let opts = Options::parse_from(["freefall"]);
-        assert!(!opts.task_memory && !opts.reset_task_memory);
+        assert!(!opts.task_memory_enabled() && !opts.reset_task_memory);
+        assert!(
+            Options::try_parse_from(["freefall", "--task-memory", "--no-task-memory"]).is_err()
+        );
         let reset = "--reset-task-memory";
         for flag in [
             "--bar",
             "--task-memory",
+            "--no-task-memory",
             "--login",
             "--install-gnome-extension",
         ] {
@@ -1292,6 +1321,58 @@ mod tests {
         assert_eq!(opts.mode, Mode::Linux);
         opts.mode = Mode::Android;
         assert!(opts.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn task_memory_config_supports_cli_overrides_and_android_fallback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "task_memory = true\n")?;
+
+        let mut from_cfg = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--config",
+            path.to_str().unwrap(),
+        ]);
+        from_cfg.load_session_config()?;
+        from_cfg.validate()?;
+        assert!(from_cfg.task_memory_enabled());
+        assert_eq!(from_cfg.task_memory_cli_override(), None);
+
+        let mut disabled = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--config",
+            path.to_str().unwrap(),
+            "--no-task-memory",
+        ]);
+        disabled.load_session_config()?;
+        disabled.validate()?;
+        assert!(!disabled.task_memory_enabled());
+        assert_eq!(
+            disabled.task_memory_cli_override(),
+            Some("--no-task-memory")
+        );
+        assert!(
+            disabled
+                .cli_config_override_flags()
+                .contains(&"--no-task-memory")
+        );
+
+        let mut android = Options::parse_from([
+            "freefall",
+            "--mode",
+            "android",
+            "--config",
+            path.to_str().unwrap(),
+        ]);
+        android.load_session_config()?;
+        android.validate()?;
+        assert!(!android.task_memory_enabled());
         Ok(())
     }
 
@@ -2003,6 +2084,7 @@ argv = ["uname", "-sm"]
             "--wake-model-dir",
             "/tmp/cli-kws",
             "--no-wake-chimes",
+            "--no-task-memory",
             #[cfg(any(target_os = "linux", windows))]
             "--system-audio",
         ];
@@ -2018,6 +2100,7 @@ argv = ["uname", "-sm"]
             overlay: Some(true),
             monitors: Some(Monitors::Focused),
             typewriter: Some(true),
+            task_memory: Some(true),
             hyprland_bindings: Some(true),
             portal_input: Some(PortalInputMode::Dbus),
             auto_connect: Some(false),
@@ -2064,6 +2147,7 @@ argv = ["uname", "-sm"]
         assert!(!opts.overlay());
         assert_eq!(opts.monitors(), Monitors::All);
         assert!(!opts.typewriter_enabled());
+        assert!(!opts.task_memory_enabled());
         assert!(!opts.share_hyprland_bindings());
         assert_eq!(opts.portal_input(), PortalInputMode::Eis);
         assert!(opts.auto_connect());
@@ -2092,6 +2176,7 @@ argv = ["uname", "-sm"]
         plain.apply_config(&updated);
         assert_eq!(plain.monitors(), Monitors::Focused);
         assert!(plain.typewriter_enabled());
+        assert!(plain.task_memory_enabled());
         assert_eq!(plain.bar_theme(), BarTheme::Dark);
         assert!(plain.close_to_tray());
         assert!(!plain.mic());

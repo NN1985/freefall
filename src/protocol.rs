@@ -1157,7 +1157,7 @@ pub(crate) async fn signal_with_planner(
     let creds = auth::resolve_for(&opts.accounts).await?;
     let http = creds.client()?;
     let mut session = screen.prepare_session(opts, capture).await?;
-    if opts.task_memory {
+    if opts.task_memory_enabled() {
         let link = memory.context("Task memory requires a session transport")?;
         let dir = memory_directory()?;
         session = link
