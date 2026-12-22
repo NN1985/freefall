@@ -985,6 +985,12 @@ impl Session<'_> {
                         marker_text(&raw.chars().take(500).collect::<String>())
                     );
                     let command = match kind {
+                        "error"
+                            if !*self.ready.borrow()
+                                && event["error"]["code"] == "rate_limit_exceeded" =>
+                        {
+                            bail!("Skydive usage limit reached.");
+                        }
                         "session.created" => {
                             self.ready.send_replace(true);
                             self.notify(SessionEvent::State(ConnectionState::Connected));
@@ -4156,6 +4162,30 @@ mod tests {
             tokio::try_join!(session.run(&mut backend, events), driver)
         })
         .await??;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_reports_skydive_usage_limit_before_timeout() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        receive(
+            &peer,
+            json!({
+                "type": "error",
+                "error": {
+                    "type": "rate_limit_error",
+                    "code": "rate_limit_exceeded",
+                    "message": "You have reached your usage limit."
+                }
+            }),
+        )
+        .await?;
+
+        let err = session.run(&mut backend, events).await.unwrap_err();
+        assert_eq!(err.to_string(), "Skydive usage limit reached.");
         Ok(())
     }
 
