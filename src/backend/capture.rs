@@ -35,6 +35,7 @@ type Rect = (i32, i32, u32, u32);
 const WAYLAND_CAPTURE_AUTO: u8 = 0;
 const WAYLAND_CAPTURE_GRIM: u8 = 1;
 const WAYLAND_CAPTURE_XCAP: u8 = 2;
+const GRIM_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Compositor {
@@ -976,11 +977,15 @@ impl Monitor {
                 let shown = outputs
                     .iter()
                     .filter(|v| {
-                        v["disabled"] != true && v["mirrorOf"].as_str().is_none_or(|m| m == "none")
+                        v["disabled"] != true
+                            && v["dpmsStatus"] != false
+                            && v["mirrorOf"].as_str().is_none_or(|m| m == "none")
                     })
                     .map(Self::hyprland_rect)
                     .collect::<Result<Vec<_>>>()?;
                 if shown.len() < 2 {
+                    let (name, (x, y, w, h)) =
+                        shown.first().copied().unwrap_or((name, (x, y, w, h)));
                     return Ok(Self::grim_output(GrimOutput {
                         compositor: Compositor::Hyprland,
                         name,
@@ -1909,7 +1914,7 @@ async fn capture_grim(
             .arg("-s")
             .arg(scale().to_string());
     }
-    let bytes = output(cmd.arg("-"), Duration::from_millis(1500)).await?;
+    let bytes = output(cmd.arg("-"), GRIM_TIMEOUT).await?;
     if stale.is_some_and(StaleCheck::is_stale) {
         return Ok(None);
     }
@@ -3345,6 +3350,27 @@ mod tests {
         let by_index = Monitor::hyprland(&list, &Monitors::Select("2".into()))?;
         assert_eq!(by_index.output.as_deref(), Some("HDMI-A-1"));
         assert!(Monitor::hyprland(&list, &Monitors::Select("DP-9".into())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hyprland_all_skips_dpms_off_outputs() -> Result<()> {
+        let list = json!([
+            {"focused":true,"name":"DP-1","width":1920,"height":1080,"scale":1.0,"x":0,"y":0,"dpmsStatus":false},
+            {"focused":false,"name":"DP-2","width":1920,"height":1080,"scale":1.0,"x":1920,"y":0,"dpmsStatus":true},
+        ]);
+        let mon = Monitor::hyprland(&list, &Monitors::All)?;
+        assert_eq!(mon.output.as_deref(), Some("DP-2"));
+        assert!(mon.outputs.is_empty());
+
+        let three = json!([
+            {"focused":true,"name":"DP-1","width":1920,"height":1080,"scale":1.0,"x":0,"y":0,"dpmsStatus":true},
+            {"focused":false,"name":"DP-2","width":1920,"height":1080,"scale":1.0,"x":1920,"y":0,"dpmsStatus":false},
+            {"focused":false,"name":"DP-3","width":1920,"height":1080,"scale":1.0,"x":3840,"y":0,"dpmsStatus":true},
+        ]);
+        let multi = Monitor::hyprland(&three, &Monitors::All)?;
+        let names: Vec<&str> = multi.outputs.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["DP-1", "DP-3"]);
         Ok(())
     }
 }
