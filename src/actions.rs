@@ -330,6 +330,7 @@ mod tests {
             (Mode::Windows, false, false),
             (Mode::Sandbox, true, false),
             (Mode::Android, true, false),
+            (Mode::Ios, true, false),
         ] {
             opts.mode = mode;
             let mut screen = SCREEN;

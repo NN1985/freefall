@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
 
+use super::ios::IosCapture;
 #[cfg(target_os = "linux")]
 use super::portal::{PortalCapture, PortalOpenResult};
 #[cfg(windows)]
@@ -1421,6 +1422,7 @@ pub(crate) enum Source {
     Linux(Display),
     Windows(Monitor),
     Android(Screen, Dimensions),
+    Ios(IosCapture),
 }
 
 pub(crate) const MAX_BANNER_CHARS: usize = 576;
@@ -1872,6 +1874,10 @@ impl Source {
                 }
                 (bytes, ImageFormat::Png, *screen, Some(dimensions.clone()))
             }
+            Self::Ios(ios) => {
+                let frame = ios.frame(banner, encoding).await?;
+                return Ok((!is_stale()).then_some(frame));
+            }
         };
         let frame = tokio::task::spawn_blocking(move || {
             convert_frame(data, format, screen, dimensions, banner.as_ref(), encoding)
@@ -2185,7 +2191,7 @@ pub(crate) fn encode_rgba(
     )
 }
 
-fn convert_frame(
+pub(crate) fn convert_frame(
     data: Vec<u8>,
     format: ImageFormat,
     screen: Screen,
