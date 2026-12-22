@@ -13,6 +13,8 @@ All notable changes to Freefall are documented in this file.
 - Fixed a panic on Linux when exiting the control bar caused by constructing the system tray shutdown timeout outside the Tokio runtime.
 - A short screen capture stall no longer ends a live session. Capture now retries for 10 seconds, with input blocked and no old frames sent, and `grim` gets 3 seconds per frame instead of 1.5. `--monitors all` on Hyprland skips monitors that are powered off when the session starts.
 
+### Changed
+- Restyled the floating desktop control bar with a neutral monochrome light/dark capsule design while keeping the Freefall mark and wordmark in brand colors, icon-only session and send buttons, animated microphone level bars, switch toggles, underlined Settings tabs with segmented controls, and automatic compositor resize retries.
 ## [0.14.0]
 
 ### Added
