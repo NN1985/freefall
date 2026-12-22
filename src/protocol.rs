@@ -1119,12 +1119,12 @@ impl Trace {
 }
 
 fn memory_directory() -> Result<std::path::PathBuf> {
-    Ok(auth::freefall_auth_path()
+    Ok(crate::config::default_state_dir()
         .context("No user state directory")?
-        .with_file_name("task-memory"))
+        .join("task-memory"))
 }
 
-pub async fn reset_task_memory(opts: &Options) -> Result<()> {
+pub async fn reset_task_memory(opts: &Options) -> Result<bool> {
     let creds = auth::resolve_for(&opts.accounts).await?;
     crate::task_memory::reset(
         &memory_directory()?,

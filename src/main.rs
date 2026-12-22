@@ -12,8 +12,19 @@ use std::{io::IsTerminal, process::ExitCode};
 
 async fn run_async(opts: Options) -> Result<()> {
     if opts.reset_task_memory {
-        protocol::reset_task_memory(&opts).await?;
-        println!("Local task memory cleared for the selected account and mode.");
+        let scope = if opts.mode == freefall::options::Mode::Sandbox {
+            "sandbox"
+        } else {
+            "desktop"
+        };
+        if protocol::reset_task_memory(&opts).await? {
+            println!("Removed local {scope} task memory for the selected account.");
+        } else {
+            println!("No local {scope} task memory found for the selected account.");
+            if opts.mode == freefall::options::Mode::Sandbox {
+                println!("Use --mode linux or --mode windows to clear desktop task memory.");
+            }
+        }
         return Ok(());
     }
     if opts.login {

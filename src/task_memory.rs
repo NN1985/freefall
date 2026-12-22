@@ -21,6 +21,7 @@ const PAGE: usize = 200;
 const MAX_STORE: usize = 32 << 20;
 const MAX_SNAPSHOT: usize = 7 << 20;
 const MAX_ITEMS: usize = 10_000;
+const MAX_RECENT_COMMITS: usize = 128;
 const RETENTION_DAYS: u64 = 30;
 const LIFETIME: u64 = RETENTION_DAYS * 86_400;
 
@@ -85,12 +86,119 @@ impl Link {
     }
 }
 
-pub(crate) fn reset(dir: &Path, key: &str) -> Result<()> {
+pub(crate) fn reset(dir: &Path, key: &str) -> Result<bool> {
+    validate_key(key)?;
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Ok(meta) => validate_private_dir_meta(&meta)?,
+        Err(e) => return Err(e.into()),
+    }
+    let lock_path = dir.join(format!("{key}.lock"));
+    let archive_path = dir.join(format!("{key}.json"));
+    if fs::symlink_metadata(&lock_path).is_err() && fs::symlink_metadata(&archive_path).is_err() {
+        return Ok(false);
+    }
     let (_lock, path) = Store::lock_path(dir, key)?;
     match fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
+}
+
+fn validate_key(key: &str) -> Result<()> {
+    ensure!(
+        !key.is_empty()
+            && key.len() <= 128
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "Invalid task memory key"
+    );
+    Ok(())
+}
+
+fn validate_private_dir_meta(meta: &fs::Metadata) -> Result<()> {
+    ensure!(
+        meta.is_dir() && !meta.is_symlink(),
+        "Invalid memory directory"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            meta.mode() & 0o077 == 0 && meta.uid() == rustix::process::geteuid().as_raw(),
+            "Task memory directory must be private and owned by this user (0700)"
+        );
+    }
+    Ok(())
+}
+
+fn validate_private_file(file: &File, label: &str) -> Result<()> {
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && !meta.is_symlink(),
+        "Expected a regular {label}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            meta.nlink() == 1
+                && meta.mode() & 0o077 == 0
+                && meta.uid() == rustix::process::geteuid().as_raw(),
+            "{label} must be private and owned by this user (0600)"
+        );
+    }
+    Ok(())
+}
+
+fn open_private_lock(path: &Path) -> Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT prevents following a link for the lock file.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path).context("Opening task memory lock")?;
+    validate_private_file(&file, "task memory lock")?;
+    Ok(file)
+}
+
+fn read_private_archive(path: &Path) -> Result<Option<Vec<u8>>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("Opening task memory archive"),
+    };
+    validate_private_file(&file, "task memory archive")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_STORE as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_STORE, "Archive exceeds size limit");
+    Ok(Some(bytes))
 }
 
 // Use the authenticated identity, never the display name or active profile index.
@@ -223,23 +331,41 @@ impl Archive {
                 .max(id.checked_add(1).context("Task ID overflow")?);
             self.tasks.insert(id, t.clone());
         }
-        if let Some(id) = u.get("next_task_id").and_then(Value::as_u64) {
+        if let Some(raw) = u.get("next_task_id")
+            && !raw.is_null()
+        {
+            let id = raw.as_u64().context("Invalid next_task_id")?;
             self.next_task_id = self.next_task_id.max(id);
         }
-        for (which, entries) in [("file", &mut self.files), ("item", &mut self.items)] {
-            for id in list(u, &format!("delete_{which}_ids"))? {
-                entries.remove(id.as_str().context("Invalid record ID")?);
-            }
-            for entry in list(u, &format!("upsert_{which}s"))? {
-                entries.insert(text(entry, "id")?.to_owned(), entry.clone());
-            }
+        for id in list(u, "delete_file_ids")? {
+            self.files
+                .remove(id.as_str().context("Invalid record ID")?);
         }
+        for entry in list(u, "upsert_files")? {
+            self.files
+                .insert(text(entry, "id")?.to_owned(), entry.clone());
+        }
+        for id in list(u, "delete_item_ids")? {
+            self.items
+                .remove(id.as_str().context("Invalid record ID")?);
+        }
+        let upsert_items = list(u, "upsert_items")?;
         ensure!(
-            self.items.len() <= MAX_ITEMS,
+            upsert_items.len() <= MAX_ITEMS,
             "Task history full, reset the archive"
         );
-        if let Some(seq) = u["last_item_sequence"].as_u64() {
-            self.last_item_sequence = Some(seq);
+        for entry in upsert_items {
+            self.items
+                .insert(text(entry, "id")?.to_owned(), entry.clone());
+            ensure!(
+                self.items.len() <= MAX_ITEMS,
+                "Task history full, reset the archive"
+            );
+        }
+        if let Some(raw) = u.get("last_item_sequence")
+            && !raw.is_null()
+        {
+            self.last_item_sequence = Some(raw.as_u64().context("Invalid last_item_sequence")?);
         }
         self.revision = self.revision.checked_add(1).context("Revision overflow")?;
         Ok(())
@@ -285,6 +411,7 @@ struct Store {
 
 impl Store {
     fn lock_path(dir: &Path, key: &str) -> Result<(ArchiveLock, PathBuf)> {
+        validate_key(key)?;
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -293,13 +420,8 @@ impl Store {
             builder.mode(0o700);
         }
         builder.create(dir)?;
-        ensure!(!dir.is_symlink(), "Invalid memory directory");
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(format!("{key}.lock")))?;
+        validate_private_dir_meta(&fs::symlink_metadata(dir)?)?;
+        let lock = open_private_lock(&dir.join(format!("{key}.lock")))?;
         lock.try_lock()
             .context("Archive in use, close the other session first")?;
         let lock = ArchiveLock(lock);
@@ -310,16 +432,21 @@ impl Store {
 
     fn open(dir: &Path, key: &str) -> Result<Self> {
         let (lock, path) = Self::lock_path(dir, key)?;
-        let mut archive = match File::open(&path) {
-            Ok(file) => {
-                let mut bytes = Vec::new();
-                file.take(MAX_STORE as u64 + 1).read_to_end(&mut bytes)?;
-                ensure!(bytes.len() <= MAX_STORE, "Archive exceeds size limit");
+        let mut archive = match read_private_archive(&path)? {
+            Some(bytes) => {
                 let data: Archive = serde_json::from_slice(&bytes)
                     .map_err(|_| anyhow::anyhow!("Invalid archive, refusing to overwrite"))?;
                 ensure!(
-                    data.version == 1
+                    data.version == 1,
+                    "Unsupported task memory archive version {}, refusing to overwrite",
+                    data.version
+                );
+                ensure!(
+                    !data.id.is_empty()
+                        && data.id.len() <= 256
+                        && data.next_task_id >= 1
                         && data.items.len() <= MAX_ITEMS
+                        && data.recent.len() <= MAX_RECENT_COMMITS
                         && data.recent.back().map_or(0, |x| x.revision) == data.revision,
                     "Inconsistent archive"
                 );
@@ -330,8 +457,7 @@ impl Store {
                     data
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Archive::fresh()?,
-            Err(e) => return Err(e.into()),
+            None => Archive::fresh()?,
         };
         let opened = now()?;
         archive.items.retain(|_, v| !expired(v, opened));
@@ -404,7 +530,9 @@ impl Store {
 
     fn commit(&mut self, u: &Value) -> Result<Value> {
         let id = text(u, "update_id")?;
-        let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(u)?).into();
+        let raw_update = serde_json::to_vec(u)?;
+        ensure!(raw_update.len() <= MAX_SNAPSHOT, "Update too large");
+        let digest: [u8; 32] = Sha256::digest(&raw_update).into();
         let revision = if let Some(old) = self.archive.recent.iter().find(|c| c.id == id) {
             ensure!(old.digest == digest, "Conflicting duplicate memory update");
             old.revision
@@ -416,7 +544,7 @@ impl Store {
                 revision: next.revision,
                 digest,
             });
-            if next.recent.len() > 128 {
+            if next.recent.len() > MAX_RECENT_COMMITS {
                 next.recent.pop_front();
             }
             next.snapshot()?;
@@ -424,6 +552,12 @@ impl Store {
             ensure!(bytes.len() <= MAX_STORE, "Local task memory exceeds 32 MiB");
             let dir = self.path.parent().context("No archive directory")?;
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tmp.as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
             tmp.write_all(&bytes)?;
             tmp.as_file().sync_all()?;
             tmp.persist(&self.path).map_err(|e| e.error)?;
@@ -441,6 +575,14 @@ impl Store {
     }
 
     fn assemble(&mut self, c: &Value) -> Result<Option<Value>> {
+        let result = self.assemble_inner(c);
+        if result.is_err() {
+            self.parts = None;
+        }
+        result
+    }
+
+    fn assemble_inner(&mut self, c: &Value) -> Result<Option<Value>> {
         let id = text(c, "update_id")?;
         let index = num(c, "index")?;
         let count = num(c, "count")?;
@@ -466,8 +608,12 @@ impl Store {
             .as_str()
             .filter(|s| s.len() <= 65536)
             .context("Invalid chunk data")?;
-        p.data.extend(STANDARD.decode(bytes)?);
-        ensure!(p.data.len() <= MAX_SNAPSHOT, "Update too large");
+        let decoded = STANDARD.decode(bytes)?;
+        ensure!(
+            p.data.len().saturating_add(decoded.len()) <= MAX_SNAPSHOT,
+            "Update too large"
+        );
+        p.data.extend(decoded);
         p.next += 1;
         if p.next < count {
             return Ok(None);
@@ -537,16 +683,16 @@ impl Store {
         let rev = num(req, "origin_revision")?;
         let page = num(req, "page_index")?;
         ensure!(page <= (MAX_ITEMS / PAGE) as u64, "Page index too large");
-        if self.history.is_none() {
-            self.history = Some(if self.origin.revision == rev && rev > 0 {
+        if self.history.is_none() || page == 0 {
+            let selected = if self.origin.revision == rev && rev > 0 {
                 self.origin.clone()
-            } else {
-                ensure!(
-                    rev == self.archive.revision || (rev == 0 && self.origin.revision == 0),
-                    "Unknown history revision"
-                );
+            } else if rev == self.archive.revision || (rev == 0 && self.origin.revision == 0) {
                 Arc::new(self.archive.clone())
-            });
+            } else {
+                bail!("Unknown history revision");
+            };
+            self.history = Some(selected);
+            self.page_time = now()?;
         }
         let history = self.history.as_ref().unwrap();
         ensure!(
@@ -876,9 +1022,89 @@ mod tests {
             s.handle(&first())?;
             assert!(reset(dir.path(), k).is_err());
         }
-        reset(dir.path(), "one")?;
+        assert!(reset(dir.path(), "one")?);
+        assert!(!reset(dir.path(), "one")?);
         assert_eq!(Store::open(dir.path(), "one")?.archive.revision, 0);
         assert_eq!(Store::open(dir.path(), "two")?.archive.revision, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reset_absent_directory_does_not_create_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("task-memory");
+        assert!(!reset(&missing, "one")?);
+        assert!(!missing.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn path_traversal_keys_are_rejected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for bad in ["", "../escape", "a/b", "a\\b", "foo.json", "..", "."] {
+            assert!(Store::open(dir.path(), bad).is_err(), "{bad:?}");
+            assert!(reset(dir.path(), bad).is_err(), "{bad:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_archive_version_is_refused_without_overwrite() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut s = Store::open(dir.path(), "x")?;
+        s.handle(&first())?;
+        let path = s.path.clone();
+        drop(s);
+        let mut raw: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        raw["version"] = json!(2);
+        let bytes = serde_json::to_vec(&raw)?;
+        fs::write(&path, &bytes)?;
+        let err = Store::open(dir.path(), "x").err().unwrap();
+        assert!(err.to_string().contains("version 2"));
+        assert_eq!(fs::read(&path)?, bytes);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_and_lock_use_private_permissions_and_reject_symlinks() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir()?;
+        let mut s = Store::open(dir.path(), "priv")?;
+        s.handle(&first())?;
+        let lock_mode = fs::metadata(dir.path().join("priv.lock"))?.permissions().mode() & 0o777;
+        let data_mode = fs::metadata(&s.path)?.permissions().mode() & 0o777;
+        assert_eq!(lock_mode, 0o600);
+        assert_eq!(data_mode, 0o600);
+        let path = s.path.clone();
+        drop(s);
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        assert!(Store::open(dir.path(), "priv").is_err());
+
+        let target = dir.path().join("target.json");
+        fs::write(&target, b"{}")?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+        symlink(&target, dir.path().join("link.json"))?;
+        assert!(Store::open(dir.path(), "link").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mid_session_page_zero_repins_to_current_revision_while_page_one_stays_stable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut s = Store::open(dir.path(), "x")?;
+        s.handle(&first())?;
+        assert_eq!(unpack(&s.handle(&request(1, 0))?, 1, 0)?.len(), 2);
+        s.commit(&json!({
+            "base_revision": 1,
+            "update_id": "b",
+            "upsert_items": [{"id": "3", "created": 3, "text": "later"}]
+        }))?;
+        // Subsequent page on the earlier revision stays pinned.
+        assert!(unpack(&s.handle(&request(1, 1))?, 1, 1)?.is_empty());
+        // A new page 0 at the current revision refreshes the pinned snapshot.
+        assert_eq!(unpack(&s.handle(&request(2, 0))?, 2, 0)?.len(), 3);
         Ok(())
     }
 
