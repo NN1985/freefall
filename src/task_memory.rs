@@ -791,13 +791,19 @@ mod tests {
         ))?)
     }
 
+    fn store_dir() -> Result<(tempfile::TempDir, PathBuf)> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("task-memory");
+        Ok((root, path))
+    }
+
     #[tokio::test]
     async fn reconnect_with_same_identity_and_restore_history() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let (_root, dir) = store_dir()?;
         let key = namespace("acct", "user", false)?;
         let link = Link::default();
         let offer = link
-            .prepare(dir.path().into(), key.clone(), json!({"input":[1]}))
+            .prepare(dir.clone(), key.clone(), json!({"input":[1]}))
             .await?;
         assert_eq!(offer["history"]["resume"], false);
         assert_eq!(offer["state_snapshot"]["revision"], 0);
@@ -811,7 +817,7 @@ mod tests {
         assert_eq!(unpack(&out[1..], 0, 0)?[1]["ciphertext"], "sealed");
         drop(link);
         let next = Link::default();
-        let resumed = next.prepare(dir.path().into(), key, json!({})).await?;
+        let resumed = next.prepare(dir, key, json!({})).await?;
         assert_eq!(resumed["history"]["id"], offer["history"]["id"]);
         assert_eq!(resumed["history"]["number"], 2);
         assert_eq!(resumed["history"]["resume"], true);
@@ -830,10 +836,9 @@ mod tests {
 
     #[tokio::test]
     async fn queued_first_page_can_expire_without_mutation() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let (_root, dir) = store_dir()?;
         let link = Link::default();
-        link.prepare(dir.path().into(), "test".into(), json!({}))
-            .await?;
+        link.prepare(dir, "test".into(), json!({})).await?;
         assert!(link.receive(request(0, 0)).await?.is_empty());
         assert!(unpack(&link.flush_initial_page().await?, 0, 0)?.is_empty());
         assert!(link.flush_initial_page().await?.is_empty());
@@ -842,8 +847,8 @@ mod tests {
 
     #[test]
     fn finished_tasks_start_new_stream_without_losing_archive() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut old = Store::open(dir.path(), "x")?;
+        let (_root, dir) = store_dir()?;
+        let mut old = Store::open(&dir, "x")?;
         let mut event = first();
         event["update"]["upsert_tasks"][0]["state"] = json!("done");
         event["update"]["upsert_tasks"][0]["hidden"] = json!(true);
@@ -851,7 +856,7 @@ mod tests {
         old.handle(&event)?;
         let id = old.archive.id.clone();
         drop(old);
-        let mut new = Store::open(dir.path(), "x")?;
+        let mut new = Store::open(&dir, "x")?;
         let mut offer = json!({"input": [{
             "role":"user", "type":"message", "content":[{"type":"input_text","text":"recall?"}]
         }]});
@@ -873,34 +878,34 @@ mod tests {
 
     #[test]
     fn isolation_lock_and_corruption() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let (_root, dir) = store_dir()?;
         let key = namespace("a", "u", false)?;
-        let mut s = Store::open(dir.path(), &key)?;
+        let mut s = Store::open(&dir, &key)?;
         s.handle(&first())?;
-        assert!(Store::open(dir.path(), &key).is_err());
+        assert!(Store::open(&dir, &key).is_err());
         for k in [
             namespace("b", "u", false)?,
             namespace("a", "v", false)?,
             namespace("a", "u", true)?,
         ] {
-            assert_eq!(Store::open(dir.path(), &k)?.archive.revision, 0);
+            assert_eq!(Store::open(&dir, &k)?.archive.revision, 0);
         }
         assert!(namespace("", "u", false).is_err());
         let path = s.path.clone();
         drop(s);
         fs::write(&path, b"corrupt")?;
-        assert!(Store::open(dir.path(), &key).is_err());
+        assert!(Store::open(&dir, &key).is_err());
         assert_eq!(fs::read(path)?, b"corrupt");
         Ok(())
     }
 
     #[test]
     fn commit_is_atomic_idempotent_and_checks_revisions() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut s = Store::open(dir.path(), "x")?;
+        let (_root, dir) = store_dir()?;
+        let mut s = Store::open(&dir, "x")?;
         s.handle(&first())?;
         drop(s);
-        let mut s = Store::open(dir.path(), "x")?;
+        let mut s = Store::open(&dir, "x")?;
         assert_eq!(s.handle(&first())?[0]["event"]["revision"], 1);
         let mut bad = first();
         bad["update"]["upsert_items"] = json!([]);
@@ -927,8 +932,8 @@ mod tests {
 
     #[test]
     fn invalid_chunks_and_disk_failure_do_not_ack() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut s = Store::open(dir.path(), "x")?;
+        let (_root, dir) = store_dir()?;
+        let mut s = Store::open(&dir, "x")?;
         let update = serde_json::to_vec(&first()["update"])?;
         let part = |index: u64, data: &[u8]| {
             json!({
@@ -943,7 +948,7 @@ mod tests {
             s.handle(&part(1, &update[13..]))?[0]["event"]["revision"],
             1
         );
-        s.path = dir.path().join("absent/no-file");
+        s.path = dir.join("absent/no-file");
         assert!(
             s.commit(&json!({"base_revision":1,"update_id":"b"}))
                 .is_err()
@@ -954,8 +959,8 @@ mod tests {
 
     #[test]
     fn page_chunks_are_ordered_and_bounded() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut s = Store::open(dir.path(), "x")?;
+        let (_root, dir) = store_dir()?;
+        let mut s = Store::open(&dir, "x")?;
         let records: Vec<_> = (0..201)
             .map(|i| {
                 let opaque: String = (0..8)
@@ -987,8 +992,8 @@ mod tests {
 
     #[test]
     fn untrusted_references_cannot_access_local_files() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut s = Store::open(dir.path(), "x")?;
+        let (_root, dir) = store_dir()?;
+        let mut s = Store::open(&dir, "x")?;
         assert!(
             s.handle(&json!({"type":"session.created","session":{"state_revision":2}}))
                 .is_err()
@@ -1007,35 +1012,34 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn closing_a_session_unlocks_even_if_a_child_inherited_the_descriptor() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = Store::open(dir.path(), "x")?;
+        let (_root, dir) = store_dir()?;
+        let store = Store::open(&dir, "x")?;
         let inherited = store._lock.0.try_clone()?;
-        assert!(Store::open(dir.path(), "x").is_err());
+        assert!(Store::open(&dir, "x").is_err());
         drop(store);
-        let _new_session = Store::open(dir.path(), "x")?;
+        let _new_session = Store::open(&dir, "x")?;
         drop(inherited);
         Ok(())
     }
 
     #[test]
     fn reset_is_scoped_and_refuses_an_active_writer() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let (_root, dir) = store_dir()?;
         for k in ["one", "two"] {
-            let mut s = Store::open(dir.path(), k)?;
+            let mut s = Store::open(&dir, k)?;
             s.handle(&first())?;
-            assert!(reset(dir.path(), k).is_err());
+            assert!(reset(&dir, k).is_err());
         }
-        assert!(reset(dir.path(), "one")?);
-        assert!(!reset(dir.path(), "one")?);
-        assert_eq!(Store::open(dir.path(), "one")?.archive.revision, 0);
-        assert_eq!(Store::open(dir.path(), "two")?.archive.revision, 1);
+        assert!(reset(&dir, "one")?);
+        assert!(!reset(&dir, "one")?);
+        assert_eq!(Store::open(&dir, "one")?.archive.revision, 0);
+        assert_eq!(Store::open(&dir, "two")?.archive.revision, 1);
         Ok(())
     }
 
     #[test]
     fn reset_absent_directory_does_not_create_files() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let missing = dir.path().join("task-memory");
+        let (_root, missing) = store_dir()?;
         assert!(!reset(&missing, "one")?);
         assert!(!missing.exists());
         Ok(())
@@ -1043,18 +1047,18 @@ mod tests {
 
     #[test]
     fn path_traversal_keys_are_rejected() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let (_root, dir) = store_dir()?;
         for bad in ["", "../escape", "a/b", "a\\b", "foo.json", "..", "."] {
-            assert!(Store::open(dir.path(), bad).is_err(), "{bad:?}");
-            assert!(reset(dir.path(), bad).is_err(), "{bad:?}");
+            assert!(Store::open(&dir, bad).is_err(), "{bad:?}");
+            assert!(reset(&dir, bad).is_err(), "{bad:?}");
         }
         Ok(())
     }
 
     #[test]
     fn unsupported_archive_version_is_refused_without_overwrite() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut s = Store::open(dir.path(), "x")?;
+        let (_root, dir) = store_dir()?;
+        let mut s = Store::open(&dir, "x")?;
         s.handle(&first())?;
         let path = s.path.clone();
         drop(s);
@@ -1062,7 +1066,7 @@ mod tests {
         raw["version"] = json!(2);
         let bytes = serde_json::to_vec(&raw)?;
         fs::write(&path, &bytes)?;
-        let err = Store::open(dir.path(), "x").err().unwrap();
+        let err = Store::open(&dir, "x").err().unwrap();
         assert!(err.to_string().contains("version 2"));
         assert_eq!(fs::read(&path)?, bytes);
         Ok(())
@@ -1072,35 +1076,40 @@ mod tests {
     #[test]
     fn archive_and_lock_use_private_permissions_and_reject_symlinks() -> Result<()> {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let dir = tempfile::tempdir()?;
-        let mut s = Store::open(dir.path(), "priv")?;
+        let (root, dir) = store_dir()?;
+        let mut s = Store::open(&dir, "priv")?;
         s.handle(&first())?;
-        let lock_mode = fs::metadata(dir.path().join("priv.lock"))?
-            .permissions()
-            .mode()
-            & 0o777;
+        let dir_mode = fs::metadata(&dir)?.permissions().mode() & 0o777;
+        let lock_mode = fs::metadata(dir.join("priv.lock"))?.permissions().mode() & 0o777;
         let data_mode = fs::metadata(&s.path)?.permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
         assert_eq!(lock_mode, 0o600);
         assert_eq!(data_mode, 0o600);
         let path = s.path.clone();
         drop(s);
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-        assert!(Store::open(dir.path(), "priv").is_err());
+        assert!(Store::open(&dir, "priv").is_err());
 
-        let target = dir.path().join("target.json");
+        let target = dir.join("target.json");
         fs::write(&target, b"{}")?;
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
-        symlink(&target, dir.path().join("link.json"))?;
-        assert!(Store::open(dir.path(), "link").is_err());
+        symlink(&target, dir.join("link.json"))?;
+        assert!(Store::open(&dir, "link").is_err());
+
+        let loose = root.path().join("loose");
+        fs::create_dir(&loose)?;
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755))?;
+        assert!(Store::open(&loose, "priv").is_err());
+        assert!(reset(&loose, "priv").is_err());
         Ok(())
     }
 
     #[test]
     fn mid_session_page_zero_repins_to_current_revision_while_page_one_stays_stable() -> Result<()>
     {
-        let dir = tempfile::tempdir()?;
-        let mut s = Store::open(dir.path(), "x")?;
+        let (_root, dir) = store_dir()?;
+        let mut s = Store::open(&dir, "x")?;
         s.handle(&first())?;
         assert_eq!(unpack(&s.handle(&request(1, 0))?, 1, 0)?.len(), 2);
         s.commit(&json!({
@@ -1117,13 +1126,13 @@ mod tests {
 
     #[test]
     fn expired_items_are_never_sent() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut s = Store::open(dir.path(), "x")?;
+        let (_root, dir) = store_dir()?;
+        let mut s = Store::open(&dir, "x")?;
         let mut event = first();
         event["update"]["upsert_items"][0]["expires_at"] = json!(1.0);
         s.handle(&event)?;
         drop(s);
-        let mut s = Store::open(dir.path(), "x")?;
+        let mut s = Store::open(&dir, "x")?;
         let records = unpack(&s.handle(&request(1, 0))?, 1, 0)?;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["id"], "2");
@@ -1132,12 +1141,12 @@ mod tests {
 
     #[test]
     fn old_archive_is_not_replayed() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut s = Store::open(dir.path(), "x")?;
+        let (_root, dir) = store_dir()?;
+        let mut s = Store::open(&dir, "x")?;
         s.archive.created = 0;
         s.handle(&first())?;
         drop(s);
-        let s = Store::open(dir.path(), "x")?;
+        let s = Store::open(&dir, "x")?;
         assert_eq!(s.archive.revision, 0);
         assert!(!s.path.exists());
         Ok(())

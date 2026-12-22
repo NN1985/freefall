@@ -1745,6 +1745,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn task_memory_sends_the_prompt_once_if_history_arrives_late() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let mem_dir = dir.path().join("task-memory");
         let opts = Options::parse_from(["freefall", "--task-memory", "--prompt", "new question"]);
         let backend = Backend::open(&opts).await?;
         let trace = Trace::default();
@@ -1752,7 +1753,7 @@ mod tests {
         {
             let first = crate::task_memory::Link::default();
             first
-                .prepare(dir.path().into(), key.clone(), json!({}))
+                .prepare(mem_dir.clone(), key.clone(), json!({}))
                 .await?;
             first
                 .receive(json!({
@@ -1764,7 +1765,7 @@ mod tests {
         let (session, incoming, mut peer) = pair(&opts, &trace, &backend.capture);
         let memory = session.memory.as_ref().unwrap();
         memory
-            .prepare(dir.path().into(), key, backend.screen.session(&opts))
+            .prepare(mem_dir, key, backend.screen.session(&opts))
             .await?;
         let (tx, _rx) = mpsc::channel(2);
         let service = async {
@@ -1798,6 +1799,7 @@ mod tests {
     #[tokio::test]
     async fn task_memory_session_roundtrip_over_both_transports() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let mem_dir = dir.path().join("task-memory");
         let path = dir.path().join("trace.jsonl");
         let trace = Trace::open(Some(&path))?;
         for (index, transport) in ["rust", "chrome"].into_iter().enumerate() {
@@ -1816,7 +1818,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .prepare(
-                    dir.path().into(),
+                    mem_dir.clone(),
                     "test".into(),
                     backend.screen.session(&opts),
                 )
@@ -1887,6 +1889,7 @@ mod tests {
     async fn task_memory_sends_prompt_immediately_if_history_preceded_session_created() -> Result<()>
     {
         let dir = tempfile::tempdir()?;
+        let mem_dir = dir.path().join("task-memory");
         let opts = Options::parse_from(["freefall", "--task-memory", "--prompt", "early page"]);
         let backend = Backend::open(&opts).await?;
         let trace = Trace::default();
@@ -1894,7 +1897,7 @@ mod tests {
         {
             let first = crate::task_memory::Link::default();
             first
-                .prepare(dir.path().into(), key.clone(), json!({}))
+                .prepare(mem_dir.clone(), key.clone(), json!({}))
                 .await?;
             first
                 .receive(json!({
@@ -1908,7 +1911,7 @@ mod tests {
             .memory
             .as_ref()
             .unwrap()
-            .prepare(dir.path().into(), key, backend.screen.session(&opts))
+            .prepare(mem_dir, key, backend.screen.session(&opts))
             .await?;
         let (tx, _rx) = mpsc::channel(2);
         receive(
