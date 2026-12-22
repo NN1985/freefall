@@ -488,10 +488,11 @@ mod linux_impl {
                         handle.shutdown().await;
                     });
                 } else {
-                    let _ = self.runtime.block_on(tokio::time::timeout(
-                        Duration::from_millis(500),
-                        handle.shutdown(),
-                    ));
+                    // The timeout needs the runtime's timer, so create it inside the runtime.
+                    self.runtime.block_on(async move {
+                        let _ = tokio::time::timeout(Duration::from_millis(500), handle.shutdown())
+                            .await;
+                    });
                 }
             }
         }
