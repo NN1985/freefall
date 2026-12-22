@@ -6,6 +6,7 @@ All notable changes to Freefall are documented in this file.
 
 ### Added
 - Experimental `--mode ios`, which views and controls an iPhone through WebDriverAgent from Linux, Windows or macOS. Set its address with `--ios-wda-url`, `FREEFALL_IOS_WDA_URL` or `ios_wda_url` in `config.toml`. Drawings and replies appear over a live view of the phone in a window on your computer; `--ios-view text` or `ios_view = "text"` shows written replies only.
+- GNOME Shell extension support for pinning the Wayland control bar (`freefall-bar`) above other windows and across workspaces.
 
 ### Fixed
 - Fixed a panic on Linux when exiting the control bar caused by constructing the system tray shutdown timeout outside the Tokio runtime.
