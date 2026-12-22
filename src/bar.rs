@@ -1618,6 +1618,11 @@ impl BarState {
         self.live_overlay.unwrap_or(true)
     }
 
+    /// Whether the Test overlay control can draw in the current mode and connection state.
+    pub fn can_test_overlay(&self) -> bool {
+        self.overlay && (self.base_opts.mode != Mode::Ios || self.live_overlay.is_some())
+    }
+
     /// Toggle local overlay ink visibility without erasing drawings when a desktop overlay is live.
     pub fn toggle_overlay_visibility(&mut self) -> Option<BarAction> {
         let visible = self.live_overlay?;
@@ -5141,18 +5146,25 @@ impl BarApp {
                     self.dispatch(BarAction::ClearOverlay);
                 }
 
+                let can_test = self.state.can_test_overlay();
                 let test = action_button(
                     ui,
                     &p,
                     "Test overlay",
                     p.accent_tint(),
-                    self.state.overlay,
+                    can_test,
                     ButtonSpec::CHIP,
                 );
-                if test
-                    .on_hover_text("Draw a local sample click-through ink box & label")
-                    .clicked()
-                {
+                let test_hint = if self.state.base_opts.mode == Mode::Ios {
+                    if can_test {
+                        "Draw a sample box and label on the active phone mirror window"
+                    } else {
+                        "Connect with Phone replies set to window to test drawings"
+                    }
+                } else {
+                    "Draw a local sample click-through ink box & label"
+                };
+                if test.on_hover_text(test_hint).clicked() {
                     self.dispatch(BarAction::TestOverlay {
                         overlay: self.state.overlay,
                     });
@@ -11664,6 +11676,68 @@ mod tests {
         let ios_state = BarState::new(ios);
         assert!(!ios_state.base_opts.task_memory_enabled());
         assert!(!ios_state.session_options(None).task_memory_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn ios_bar_views_persist_settings_and_gate_overlay_controls() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("freefall").join("config.toml");
+
+        let mut opts = Options::parse_from(["freefall", "--bar", "--mode", "ios", "--no-mic"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+        assert!(state.overlay);
+        assert_eq!(state.settings.ios_view, IosView::Window);
+        assert!(!state.can_test_overlay());
+
+        // Switching Phone replies to text saves config.toml and updates session options.
+        state.settings.ios_view = IosView::Text;
+        let saved = state.settings.save_now().expect("save ios_view = text");
+        assert_eq!(saved.ios_view, Some(IosView::Text));
+        state.apply_saved_config(&saved);
+        assert!(state.session_options(None).ios_text_only());
+        assert_eq!(
+            ConfigFile::load_from_path(&config_path)?.ios_view,
+            Some(IosView::Text)
+        );
+
+        // Text-only sessions keep LiveOverlay absent and forward replies to status and logs.
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_bar_event(BarEvent::LiveOverlay(None));
+        assert!(!state.can_test_overlay());
+        assert_eq!(state.toggle_overlay_visibility(), None);
+        state.apply_event(SessionEvent::Reply("Battery is at 82%.".into()));
+        assert_eq!(state.status_line, "Battery is at 82%.");
+        assert!(state.logs.iter().any(|e| e.text == "Battery is at 82%."));
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+
+        // Switching back to window persists and enables Hide ink + Test overlay when connected.
+        state.settings.ios_view = IosView::Window;
+        let saved = state.settings.save_now().expect("save ios_view = window");
+        assert_eq!(saved.ios_view, Some(IosView::Window));
+        state.apply_saved_config(&saved);
+        assert!(!state.session_options(None).ios_text_only());
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_bar_event(BarEvent::LiveOverlay(Some(true)));
+        assert!(state.can_test_overlay());
+        assert_eq!(
+            state.toggle_overlay_visibility(),
+            Some(BarAction::SetOverlayVisible(false))
+        );
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+
+        // Saving bar defaults in iOS mode persists the Overlay toggle (unlike Android).
+        state.overlay = false;
+        let saved = state.save_bar_defaults().expect("save ios bar defaults");
+        assert_eq!(saved.overlay, Some(false));
+
+        // Explicit --ios-view CLI flag keeps precedence over config.toml and is surfaced.
+        let mut cli =
+            Options::parse_from(["freefall", "--bar", "--mode", "ios", "--ios-view", "text"]);
+        cli.load_session_config_in(Some(dir.path()))?;
+        assert_eq!(cli.ios_view(), IosView::Text);
+        assert!(cli.cli_config_override_flags().contains(&"--ios-view"));
         Ok(())
     }
 }

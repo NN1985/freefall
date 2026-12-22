@@ -1,7 +1,7 @@
 {
   "uuid": "freefall-overlay@freefall.local",
   "name": "Freefall Click-Through Overlay",
-  "description": "Renders click-through Cairo ink annotations and status banners for freefall on GNOME Wayland.",
+  "description": "Renders click-through Cairo ink annotations and pins the freefall control bar above windows across workspaces on GNOME Wayland.",
   "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
   "version": 1,
   "url": "https://github.com/colonelpanic8/freefall"

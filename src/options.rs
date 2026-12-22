@@ -2491,4 +2491,56 @@ argv = ["uname", "-sm"]
         assert_eq!(deduped, vec![sys_chrome, user_chrome, sys_edge]);
         Ok(())
     }
+
+    #[test]
+    fn ios_view_flag_overrides_config_and_only_affects_ios_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "ios_view = \"text\"\n")?;
+
+        let mut from_cfg = Options::parse_from([
+            "freefall",
+            "--mode",
+            "ios",
+            "--config",
+            path.to_str().unwrap(),
+        ]);
+        from_cfg.load_session_config()?;
+        assert_eq!(from_cfg.ios_view(), IosView::Text);
+        assert!(from_cfg.ios_text_only());
+        assert!(!from_cfg.cli_config_override_flags().contains(&"--ios-view"));
+
+        let mut overridden = Options::parse_from([
+            "freefall",
+            "--mode",
+            "ios",
+            "--config",
+            path.to_str().unwrap(),
+            "--ios-view",
+            "window",
+        ]);
+        overridden.load_session_config()?;
+        assert_eq!(overridden.ios_view(), IosView::Window);
+        assert!(!overridden.ios_text_only());
+        assert!(
+            overridden
+                .cli_config_override_flags()
+                .contains(&"--ios-view")
+        );
+
+        for mode in ["sandbox", "linux", "windows", "android"] {
+            let mut other = Options::parse_from([
+                "freefall",
+                "--mode",
+                mode,
+                "--config",
+                path.to_str().unwrap(),
+                "--ios-view",
+                "text",
+            ]);
+            other.load_session_config()?;
+            assert!(!other.ios_text_only(), "mode {mode} must ignore ios_view");
+        }
+        Ok(())
+    }
 }
