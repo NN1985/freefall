@@ -1610,6 +1610,11 @@ impl BarState {
         }
     }
 
+    /// Whether the mic button draws live level bars instead of a static icon.
+    pub fn mic_wave_active(&self) -> bool {
+        self.mic_on() && self.mic_listening()
+    }
+
     /// Whether live overlay ink is currently visible (`true` when no live overlay is active).
     pub fn overlay_visible(&self) -> bool {
         self.live_overlay.unwrap_or(true)
@@ -3937,7 +3942,6 @@ fn should_emit_bar_input(
 struct BarApp {
     state: BarState,
     palette: Palette,
-    // The bar no longer draws the brand marks; the textures stay loaded for the tray and tests.
     #[allow(dead_code)]
     wordmark_light: egui::TextureHandle,
     #[allow(dead_code)]
@@ -4166,8 +4170,7 @@ impl BarApp {
         ui.spacing_mut().item_spacing.x = 6.0;
         let hide_on_close =
             self.state.close_behavior(self.tray.is_available()) == CloseBehavior::HideToTray;
-        let close = button_raw(ui, "", p.ghost_tint(), Lead::Cross, true, ButtonSpec::CLOSE);
-        close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
+        let close = round_button(ui, p.ghost_tint(), Lead::Cross, "Close");
         if close
             .on_hover_text(if hide_on_close {
                 "Hide to system tray"
@@ -4184,13 +4187,15 @@ impl BarApp {
         }
 
         let expanded = self.state.expanded;
-        let toggle = button(
+        let toggle = round_button(
             ui,
-            "",
             p.ghost_tint(),
             Lead::Expand { open: expanded },
-            true,
-            ButtonSpec::CLOSE,
+            if expanded {
+                "Hide controls"
+            } else {
+                "Show controls"
+            },
         )
         .on_hover_text(if expanded {
             "Hide controls"
@@ -4263,34 +4268,26 @@ impl BarApp {
             hint
         };
         // Collapsed, the prompt is plain text in the pill. Expanded, it sits on a soft field.
+        // Use an explicit frameless Frame rather than zeroing visuals.selection.stroke, which
+        // egui also uses as the foreground color for selected text.
         let field_fill = if self.state.expanded {
             p.surface
         } else {
             p.panel
         };
         let draft = &mut self.state.prompt_draft;
-        let input = ui
-            .scope(|ui| {
-                let visuals = ui.visuals_mut();
-                visuals.extreme_bg_color = field_fill;
-                visuals.selection.stroke = Stroke::NONE;
-                for widget in [
-                    &mut visuals.widgets.inactive,
-                    &mut visuals.widgets.hovered,
-                    &mut visuals.widgets.active,
-                ] {
-                    widget.bg_stroke = Stroke::NONE;
-                    widget.corner_radius = CornerRadius::same(16);
-                }
-                ui.add_sized(
-                    Vec2::new(ui.available_width(), ButtonSpec::SEND.height),
-                    TextEdit::singleline(draft)
-                        .font(FontId::proportional(14.5))
-                        .hint_text(RichText::new(hint).color(p.faint))
-                        .margin(Margin::symmetric(12, 7)),
-                )
-            })
-            .inner;
+        let input = ui.add_sized(
+            Vec2::new(ui.available_width(), ButtonSpec::CLOSE.height),
+            TextEdit::singleline(draft)
+                .font(FontId::proportional(14.5))
+                .hint_text(RichText::new(hint).color(p.faint))
+                .frame(
+                    Frame::new()
+                        .fill(field_fill)
+                        .corner_radius(CornerRadius::same(16))
+                        .inner_margin(Margin::symmetric(12, 7)),
+                ),
+        );
         let enter_pressed = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if (enter_pressed || send_clicked)
             && let Some(action) = self.state.submit_prompt()
@@ -4423,7 +4420,7 @@ impl BarApp {
     fn collapsed_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
         let p = self.palette;
         ui.horizontal(|ui| {
-            ui.set_min_height(ButtonSpec::SEND.height);
+            ui.set_min_height(ButtonSpec::CLOSE.height);
             ui.spacing_mut().item_spacing.x = 2.0;
             let grip = drag_grip(ui, &p);
             self.start_bar_drag(&grip);
@@ -5038,11 +5035,8 @@ impl BarApp {
                 } else {
                     Tint::solid(p.surface, p.faint)
                 };
-                let send = button_raw(ui, "", send_tint, Lead::Send, can_send, ButtonSpec::CLOSE);
-                send.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, can_send, "Send")
-                });
-                let send = send.on_hover_text("Send");
+                let send = round_button_enabled(ui, send_tint, Lead::Send, can_send, "Send")
+                    .on_hover_text("Send");
                 self.prompt_field(
                     ui,
                     "Ask Skydive… (Enter to connect or send)",
@@ -5142,7 +5136,7 @@ impl BarApp {
                 let tint = if self.state.monitors.is_primary_or_focused() {
                     p.off_tint()
                 } else {
-                    p.accent_tint()
+                    p.segment_on()
                 };
                 if button(ui, &label, tint, Lead::None, !session_running, ButtonSpec::CHIP)
                     .on_hover_text(hint)
@@ -5636,7 +5630,11 @@ impl BarApp {
                 );
                 ui.horizontal(|ui| {
                     ui.set_height(SUBTAB_HEIGHT);
-                    ui.spacing_mut().item_spacing.x = 18.0;
+                    ui.spacing_mut().item_spacing.x = if ui.available_width() < 640.0 {
+                        12.0
+                    } else {
+                        18.0
+                    };
                     let actions_label = format!("Actions ({})", self.state.settings.actions.len());
                     let tabs = [
                         (SettingsTab::General, "General"),
@@ -5875,6 +5873,32 @@ impl BarApp {
         let s = &mut self.state.settings;
 
         // Theme + Reasoning effort
+        let draw_reasoning = |ui: &mut egui::Ui,
+                              effort_value: &mut String,
+                              save_immediate: &mut bool,
+                              aligned: bool| {
+            if aligned {
+                row_label(ui, p, "Reasoning");
+            } else {
+                ui.label(RichText::new("Reasoning").size(12.0).color(p.muted));
+            }
+            segmented(ui, p, |ui| {
+                for &effort in REASONING_EFFORTS {
+                    let tint = if *effort_value == effort {
+                        p.segment_on()
+                    } else {
+                        p.segment_off()
+                    };
+                    if button(ui, effort, tint, Lead::None, true, ButtonSpec::SEGMENT).clicked()
+                        && *effort_value != effort
+                    {
+                        *effort_value = effort.to_owned();
+                        *save_immediate = true;
+                    }
+                }
+            });
+        };
+        let wide_general = ui.available_width() >= 620.0;
         ui.horizontal(|ui| {
             row_label(ui, p, "Theme");
             segmented(ui, p, |ui| {
@@ -5893,24 +5917,16 @@ impl BarApp {
                 }
             });
 
-            ui.add_space(10.0);
-            ui.label(RichText::new("Reasoning").size(12.0).color(p.muted));
-            segmented(ui, p, |ui| {
-                for &effort in REASONING_EFFORTS {
-                    let tint = if s.reasoning_effort == effort {
-                        p.segment_on()
-                    } else {
-                        p.segment_off()
-                    };
-                    if button(ui, effort, tint, Lead::None, true, ButtonSpec::SEGMENT).clicked()
-                        && s.reasoning_effort != effort
-                    {
-                        s.reasoning_effort = effort.to_owned();
-                        *save_immediate = true;
-                    }
-                }
-            });
+            if wide_general {
+                ui.add_space(10.0);
+                draw_reasoning(ui, &mut s.reasoning_effort, save_immediate, false);
+            }
         });
+        if !wide_general {
+            ui.horizontal(|ui| {
+                draw_reasoning(ui, &mut s.reasoning_effort, save_immediate, true);
+            });
+        }
 
         // FPS + Timeout
         ui.horizontal(|ui| {
@@ -6114,7 +6130,7 @@ impl BarApp {
                 row_label(ui, p, "Windows monitors");
                 let primary_active = s.monitors.is_primary_or_focused();
                 let primary_tint = if primary_active {
-                    p.accent_tint()
+                    p.segment_on()
                 } else {
                     p.off_tint()
                 };
@@ -6136,7 +6152,7 @@ impl BarApp {
 
                 let all_active = s.monitors == Monitors::All;
                 let all_tint = if all_active {
-                    p.accent_tint()
+                    p.segment_on()
                 } else {
                     p.off_tint()
                 };
@@ -6156,11 +6172,7 @@ impl BarApp {
                     let sel = Monitors::Select(info.selector_value());
                     let active = monitor_selection_matches(&s.monitors, info);
                     matched_selected |= active;
-                    let tint = if active {
-                        p.accent_tint()
-                    } else {
-                        p.off_tint()
-                    };
+                    let tint = if active { p.segment_on() } else { p.off_tint() };
                     let chip_label = format!("#{} {}", info.index, info.short_device_name());
                     if button(ui, &chip_label, tint, Lead::None, true, ButtonSpec::CHIP)
                         .on_hover_text(info.summary())
@@ -6178,7 +6190,7 @@ impl BarApp {
                     let _ = button(
                         ui,
                         custom,
-                        p.accent_tint(),
+                        p.segment_on(),
                         Lead::None,
                         true,
                         ButtonSpec::CHIP,
@@ -7193,9 +7205,23 @@ impl BarApp {
         }
     }
 
+    fn step_mic_smoother(&mut self, now: Instant) -> bool {
+        let mic_target = if self.state.mic_wave_active() {
+            self.state.mic_level
+        } else {
+            self.mic_smoother.reset();
+            0.0
+        };
+        self.mic_smoother.step(mic_target, now)
+    }
+
     /// Keeps the window exactly the size of its content. Equal size limits make
     /// tiling compositors float the bar.
     fn fit_size(&mut self, ctx: &egui::Context, width: f32, content_height: f32) {
+        self.fit_size_at(ctx, width, content_height, Instant::now());
+    }
+
+    fn fit_size_at(&mut self, ctx: &egui::Context, width: f32, content_height: f32, now: Instant) {
         let size = Vec2::new(width, content_height.ceil());
         if (size - self.requested_size).abs().max_elem() < 0.5 {
             // The compositor sometimes drops a resize, which leaves the expanded controls
@@ -7209,8 +7235,9 @@ impl BarApp {
             if self.resize_retries >= MAX_RESIZE_RETRIES {
                 return;
             }
-            if self.requested_at.elapsed() < RESIZE_RETRY_DELAY {
-                ctx.request_repaint_after(RESIZE_RETRY_DELAY);
+            let elapsed = now.saturating_duration_since(self.requested_at);
+            if elapsed < RESIZE_RETRY_DELAY {
+                ctx.request_repaint_after(RESIZE_RETRY_DELAY.saturating_sub(elapsed));
                 return;
             }
             self.resize_retries += 1;
@@ -7218,7 +7245,7 @@ impl BarApp {
             self.resize_retries = 0;
         }
         self.requested_size = size;
-        self.requested_at = Instant::now();
+        self.requested_at = now;
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
@@ -7471,13 +7498,6 @@ impl ButtonSpec {
         pad: 15.0,
         radius: 16,
     };
-    const SEND: Self = Self {
-        font: 13.5,
-        height: 32.0,
-        min_width: 68.0,
-        pad: 15.0,
-        radius: 16,
-    };
     const CHIP: Self = Self {
         font: 12.0,
         height: 24.0,
@@ -7701,10 +7721,7 @@ fn audio_device_picker(
     let mut changed = false;
     let (selected_text, unavailable) = selection_display(selected.as_deref(), devices);
     ui.horizontal(|ui| {
-        ui.add_sized(
-            Vec2::new(78.0, 20.0),
-            egui::Label::new(RichText::new(label).size(12.0).color(p.muted)),
-        );
+        row_label(ui, p, label);
         let text_color = if unavailable { p.amber } else { p.text };
         let combo = egui::ComboBox::from_id_salt(id_salt)
             .width(width)
@@ -7978,7 +7995,7 @@ fn overlay_eye_button(ui: &mut egui::Ui, p: &Palette, visible: bool) -> egui::Re
 
 fn mic_button(ui: &mut egui::Ui, p: &Palette, state: &BarState, level: f32) -> egui::Response {
     let on = state.mic_on();
-    let listening = on && state.mic_listening();
+    let listening = state.mic_wave_active();
     let active_level = if listening {
         sanitize_level(level)
     } else {
@@ -8078,8 +8095,18 @@ fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egu
 
 /// An icon-only circular button that keeps its spoken name for assistive technology.
 fn round_button(ui: &mut egui::Ui, tint: Tint, lead: Lead, label: &'static str) -> egui::Response {
-    let response = button_raw(ui, "", tint, lead, true, ButtonSpec::CLOSE);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    round_button_enabled(ui, tint, lead, true, label)
+}
+
+fn round_button_enabled(
+    ui: &mut egui::Ui,
+    tint: Tint,
+    lead: Lead,
+    enabled: bool,
+    label: &'static str,
+) -> egui::Response {
+    let response = button_raw(ui, "", tint, lead, enabled, ButtonSpec::CLOSE);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     response
 }
 
@@ -8138,6 +8165,14 @@ fn underline_tab(ui: &mut egui::Ui, p: &Palette, label: &str, active: bool) -> e
                 Pos2::new(rect.right(), rect.bottom()),
             );
             painter.rect_filled(line, CornerRadius::same(1), p.primary);
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect.expand2(Vec2::new(3.0, 0.0)),
+                CornerRadius::same(4),
+                Stroke::new(1.5, ui.visuals().selection.stroke.color),
+                StrokeKind::Inside,
+            );
         }
     }
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, label));
@@ -8329,13 +8364,7 @@ impl eframe::App for BarApp {
         if self.state.double_escape.armed_at(now) {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
-        let mic_target = if self.state.mic_listening() {
-            self.state.mic_level
-        } else {
-            self.mic_smoother.reset();
-            0.0
-        };
-        if self.mic_smoother.step(mic_target, now) {
+        if self.step_mic_smoother(now) {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
         if self.state.diagnostics.copied_recently(now)
@@ -11536,21 +11565,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prompt_input_pastes_unicode_multiline_without_submitting_and_copies_back() -> Result<()> {
-        let opts = Options::parse_from(["freefall", "--bar"]);
-        let ctx = egui::Context::default();
+    fn test_bar_app(
+        ctx: &egui::Context,
+        opts: Options,
+    ) -> (BarApp, mpsc::UnboundedReceiver<BarAction>) {
         let logo = ctx.load_texture(
             "wordmark",
-            load_wordmark(BarTheme::Dark)?,
+            load_wordmark(BarTheme::Dark).expect("load dark wordmark"),
             Default::default(),
         );
-        let (tx, mut actions) = mpsc::unbounded_channel();
-        let mut app = BarApp::new(
+        let mark = ctx.load_texture(
+            "mark",
+            load_png(brand::ICON).expect("load icon"),
+            Default::default(),
+        );
+        let (tx, actions) = mpsc::unbounded_channel();
+        let app = BarApp::new(
             opts,
             logo.clone(),
-            logo.clone(),
             logo,
+            mark,
             tx,
             mpsc::unbounded_channel().1,
             Arc::default(),
@@ -11558,6 +11592,14 @@ mod tests {
             None,
             TrayHandle::disabled(),
         );
+        (app, actions)
+    }
+
+    #[test]
+    fn prompt_input_pastes_unicode_multiline_without_submitting_and_copies_back() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let ctx = egui::Context::default();
+        let (mut app, mut actions) = test_bar_app(&ctx, opts);
         configure_visuals(&ctx, &app.palette);
         app.state.connection = ConnectionState::Connected;
         while actions.try_recv().is_ok() {}
@@ -11767,5 +11809,239 @@ mod tests {
         assert!(exit.quit);
         assert_eq!(exit.action, Some(BarAction::Shutdown));
         Ok(())
+    }
+
+    #[test]
+    fn prompt_selected_text_stays_opaque() {
+        for theme in ["light", "dark"] {
+            let opts = Options::parse_from(["freefall", "--bar", "--bar-theme", theme]);
+            let ctx = egui::Context::default();
+            let (mut app, _rx) = test_bar_app(&ctx, opts);
+            configure_visuals(&ctx, &app.palette);
+            app.state.expanded = true;
+            app.state.prompt_draft = "Highlight the Save button".into();
+
+            let run = |app: &mut BarApp, events: Vec<egui::Event>, focus: bool| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(420.0, 80.0),
+                        )),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let resp = app.prompt_field(ui, "Ask Skydive…", false);
+                        if focus {
+                            resp.request_focus();
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+                out
+            };
+
+            // Pass 1: focus the prompt. Pass 2: select all text.
+            run(&mut app, vec![], true);
+            let selected = run(
+                &mut app,
+                vec![egui::Event::Key {
+                    key: Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                false,
+            );
+            let mut glyph_vertices = 0usize;
+            let mut selection_quads = 0usize;
+            let sel_bg = ctx.global_style().visuals.selection.bg_fill;
+            for clipped in &selected.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    for row in &text.galley.rows {
+                        if row
+                            .row
+                            .visuals
+                            .mesh
+                            .vertices
+                            .iter()
+                            .any(|v| v.color == sel_bg)
+                        {
+                            selection_quads += 1;
+                        }
+                        for glyph in &row.row.glyphs {
+                            let vi = glyph.first_vertex as usize;
+                            let color = row.row.visuals.mesh.vertices[vi].color;
+                            assert!(
+                                color.a() > 0,
+                                "selected prompt text in {theme} theme must not render transparent"
+                            );
+                            glyph_vertices += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                selection_quads > 0,
+                "expected active selection background in {theme} theme"
+            );
+            assert!(
+                glyph_vertices > 0,
+                "expected painted glyph vertices for selected prompt text in {theme} theme"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_general_fits_within_narrow_bar_width() {
+        let opts = Options::parse_from(["freefall", "--bar", "--mode", "sandbox"]);
+        let ctx = egui::Context::default();
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        configure_visuals(&ctx, &app.palette);
+        crate::fonts::install(&ctx);
+        app.state.expanded = true;
+        app.state.pane = Some(BarPane::Settings);
+        app.state.settings.tab = SettingsTab::General;
+
+        // Inner width available to Settings rows inside a 624px Sandbox/Android bar
+        // (panel horizontal margins 28px + settings frame margins 4px).
+        let inner_width = expanded_bar_width(Mode::Sandbox) - 32.0;
+        let mut rows_width = 0.0f32;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(inner_width, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ui, |ui| {
+                        let resp = ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+                            let p = app.palette;
+                            let mut save_immediate = false;
+                            let mut mark_debounced = false;
+                            let mut trigger_refresh_monitors = false;
+                            app.settings_general_tab(
+                                ui,
+                                &p,
+                                &mut save_immediate,
+                                &mut mark_debounced,
+                                &mut trigger_refresh_monitors,
+                            );
+                        });
+                        rows_width = resp.response.rect.width();
+                    });
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            rows_width <= inner_width + 1.0,
+            "narrow Settings rows width {rows_width} overflowed bar inner width {inner_width}"
+        );
+    }
+
+    #[test]
+    fn fit_size_retries_on_compositor_mismatch_up_to_limit() {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let ctx = egui::Context::default();
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        let target = Vec2::new(752.0, 180.0);
+        let stale = Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL);
+        let run_fit = |app: &mut BarApp, actual: Vec2, at: Instant| {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .inner_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, actual));
+            let mut out = ctx.run_ui(input, |_| {
+                app.fit_size_at(&ctx, target.x, target.y, at);
+            });
+            out.textures_delta.clear();
+            let vp = out.viewport_output.get(&egui::ViewportId::ROOT);
+            let sent =
+                vp.is_some_and(|vp| vp.commands.contains(&ViewportCommand::InnerSize(target)));
+            let delay = vp.map(|vp| vp.repaint_delay).unwrap_or(Duration::MAX);
+            (sent, delay)
+        };
+
+        let t0 = Instant::now();
+        // Initial size change sends InnerSize immediately.
+        assert!(run_fit(&mut app, stale, t0).0);
+        assert_eq!(app.resize_retries, 0);
+
+        // Before RESIZE_RETRY_DELAY elapses, no duplicate resize is sent. The first follow-up
+        // frame drains the viewport command's immediate repaint; the next frame's repaint_delay
+        // reflects only the remaining time before the retry deadline.
+        assert!(!run_fit(&mut app, stale, t0 + Duration::from_millis(50)).0);
+        let (sent, delay) = run_fit(&mut app, stale, t0 + Duration::from_millis(80));
+        assert!(!sent);
+        assert_eq!(
+            delay,
+            RESIZE_RETRY_DELAY - Duration::from_millis(80),
+            "expected repaint delay to match remaining 120ms, got {delay:?}"
+        );
+        assert_eq!(app.resize_retries, 0);
+
+        // Retries fire up to MAX_RESIZE_RETRIES times while the compositor disagrees.
+        for attempt in 1..=MAX_RESIZE_RETRIES {
+            let ts = t0 + RESIZE_RETRY_DELAY * u32::from(attempt);
+            assert!(run_fit(&mut app, stale, ts).0);
+            assert_eq!(app.resize_retries, attempt);
+        }
+
+        // Once the cap is reached, stop retrying.
+        assert!(
+            !run_fit(
+                &mut app,
+                stale,
+                t0 + RESIZE_RETRY_DELAY * (u32::from(MAX_RESIZE_RETRIES) + 1)
+            )
+            .0
+        );
+
+        // When the compositor catches up, retry counter resets cleanly.
+        assert!(
+            !run_fit(
+                &mut app,
+                target,
+                t0 + RESIZE_RETRY_DELAY * (u32::from(MAX_RESIZE_RETRIES) + 2)
+            )
+            .0
+        );
+        assert_eq!(app.resize_retries, 0);
+    }
+
+    #[test]
+    fn mic_smoother_stays_idle_during_wake_standby_with_mic_off() {
+        let opts = Options::parse_from(["freefall", "--bar", "--no-mic"]);
+        let ctx = egui::Context::default();
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        let t0 = Instant::now();
+        app.state.wake_word = true;
+        app.state.wake_ready = true;
+        app.state.mic_level = 0.6;
+        // Wake-word standby with mic off for the next session draws no wave and must not animate.
+        assert!(app.state.mic_listening());
+        assert!(!app.state.mic_on());
+        assert!(!app.step_mic_smoother(t0));
+
+        // Turning mic on while wake-word is listening animates the wave.
+        app.state.mic = true;
+        assert!(app.step_mic_smoother(t0 + Duration::from_millis(33)));
+
+        // During a live session, muting resets animation and unmuting resumes it.
+        app.state.connection = ConnectionState::Connected;
+        app.state.live_mic = Some(false);
+        assert!(!app.step_mic_smoother(t0 + Duration::from_millis(66)));
+        app.state.live_mic = Some(true);
+        assert!(app.step_mic_smoother(t0 + Duration::from_millis(99)));
     }
 }
