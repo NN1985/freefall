@@ -889,4 +889,11 @@ mod tests {
         assert_eq!(parsed.auto_update, Some(true));
         Ok(())
     }
+
+    #[test]
+    fn ios_view_rejects_unknown_values() {
+        let err = ConfigFile::parse_str("ios_view = \"floating\"\n", Path::new("config.toml"))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("floating"), "{err:#}");
+    }
 }

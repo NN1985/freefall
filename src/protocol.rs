@@ -1427,19 +1427,39 @@ mod tests {
             height: 1170,
             ink: true,
         };
-        let context = |screen: Screen, args: &[&str]| {
-            let opts = Options::parse_from([&["freefall", "--mode", "ios"], args].concat());
-            screen.session(&opts)["context"]
-                .as_str()
-                .unwrap()
-                .to_owned()
+        let session = |screen: Screen, mode: &str, args: &[&str]| {
+            let opts = Options::parse_from([&["freefall", "--mode", mode], args].concat());
+            screen.session(&opts)
         };
-        let window = context(screen, &[]);
+        let window = session(screen, "ios", &[])["context"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         assert!(window.contains("pen2") && window.contains("live view of the phone"));
-        let text = context(screen, &["--ios-view", "text"]);
-        assert!(text.contains("only drawing tool is text1") && !text.contains("pen2"));
+        let text = session(screen, "ios", &["--ios-view", "text"])["context"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            text.contains("only drawing tool is text1")
+                && !text.contains("pen2")
+                && !text.contains("live view of the phone")
+        );
+        let linux_with_ios_view = session(screen, "linux", &["--ios-view", "text"])["context"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            linux_with_ios_view.contains("pen2")
+                && !linux_with_ios_view.contains("panel beside the phone")
+                && !linux_with_ios_view.contains("live view of the phone")
+        );
         screen.ink = false;
-        assert!(!context(screen, &[]).contains("text1"));
+        for args in [&[][..], &["--ios-view", "text", "--no-overlay"][..]] {
+            let off = session(screen, "ios", args);
+            assert!(off["computer"]["drawing"].is_null());
+            assert!(!off["context"].as_str().unwrap().contains("text1"));
+        }
     }
 
     #[test]
