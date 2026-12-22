@@ -35,6 +35,7 @@ mod renderer;
 mod sandbox;
 pub mod session;
 pub mod single_instance;
+mod task_memory;
 pub mod tray;
 pub mod update;
 pub mod wake;

@@ -1,11 +1,10 @@
 //! Skydive's drawings and replies for a phone that has no overlay of its own.
 use std::{
-    io::Read,
+    io::{IsTerminal, Read},
     process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, channel},
     },
     thread,
     time::Duration,
@@ -15,24 +14,46 @@ use anyhow::{Context as _, Result, bail, ensure};
 use bytes::Bytes;
 use eframe::egui;
 use image::RgbImage;
+use serde_json::Value;
 use tiny_skia::{IntSize, Pixmap};
-use tokio::{io::AsyncWriteExt, sync::watch, time::timeout};
+use tokio::{
+    io::AsyncWriteExt,
+    process::{Child, ChildStdin},
+    sync::watch,
+    task::JoinHandle,
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
-    frame::{FrameEncoding, VideoFrame},
+    frame::{FrameEncoding, RawPixelFormat, VideoFrame},
     ink::{Ink, is_reply},
     protocol::Screen,
     renderer::{Applied, Renderer, Request},
 };
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+const MAX_FRAME_PIXELS: u64 = 64 * 1024 * 1024;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+struct WindowHandle {
+    frames: watch::Sender<Bytes>,
+    cancel: CancellationToken,
+}
+
+impl Drop for WindowHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
 
 /// Paints ink over captured phone frames and shows the result in a window.
 #[derive(Clone)]
 pub struct Mirror {
     ink: Arc<Mutex<Ink>>,
     visible: Arc<AtomicBool>,
-    window: Option<watch::Sender<Bytes>>,
+    window: Option<Arc<WindowHandle>>,
 }
 
 impl Mirror {
@@ -44,6 +65,10 @@ impl Mirror {
         } else {
             None
         };
+        Self::with_window(screen, window)
+    }
+
+    fn with_window(screen: Screen, window: Option<Arc<WindowHandle>>) -> Result<(Self, Renderer)> {
         let mirror = Self {
             ink: Arc::new(Mutex::new(Ink::new(screen.width, screen.height))),
             visible: Arc::new(AtomicBool::new(true)),
@@ -90,12 +115,13 @@ impl Mirror {
     pub fn compose(&self, frame: VideoFrame, encoding: FrameEncoding) -> Result<VideoFrame> {
         let mut rgb = match frame {
             VideoFrame::Raw {
+                format: RawPixelFormat::Rgb24,
                 width,
                 height,
                 data,
-                ..
             } => RgbImage::from_raw(width, height, data.to_vec())
                 .context("Unexpected phone frame layout")?,
+            VideoFrame::Raw { .. } => bail!("Unsupported phone frame pixel format"),
             VideoFrame::Jpeg(data) => image::load_from_memory(&data)?.into_rgb8(),
         };
         if self.visible.load(Ordering::Acquire) {
@@ -105,12 +131,13 @@ impl Mirror {
             }
         }
         let frame = VideoFrame::from_rgb_image(rgb)?;
-        let jpeg = match (&self.window, encoding) {
+        let active_window = self.window.as_ref().filter(|w| !w.frames.is_closed());
+        let jpeg = match (active_window, encoding) {
             (None, FrameEncoding::NativeRaw) => return Ok(frame),
             _ => frame.clone().into_jpeg_bytes()?,
         };
-        if let Some(window) = &self.window {
-            window.send_replace(jpeg.clone());
+        if let Some(window) = active_window {
+            window.frames.send_replace(jpeg.clone());
         }
         Ok(match encoding {
             FrameEncoding::NativeRaw => frame,
@@ -145,13 +172,7 @@ pub fn text_replies() -> Renderer {
         while let Some(request) = requests.recv().await {
             match request {
                 Request::Apply(cmd, reply) => {
-                    let kind = cmd["type"].as_str().unwrap_or_default();
-                    let cleared = kind.ends_with(".clear");
-                    let _ = reply.send(if cleared || is_reply(&cmd) {
-                        Ok(Applied { step: 0, cleared })
-                    } else {
-                        Err(anyhow::anyhow!("Only text1 replies are shown in this mode"))
-                    });
+                    let _ = reply.send(apply_text_reply(&cmd));
                 }
                 Request::Status(_, _, reply) | Request::Reset(reply) => {
                     let _ = reply.send(Ok(()));
@@ -161,6 +182,27 @@ pub fn text_replies() -> Renderer {
         }
     });
     renderer
+}
+
+fn apply_text_reply(cmd: &Value) -> Result<Applied> {
+    let kind = cmd["type"].as_str().unwrap_or_default();
+    let short = kind.rsplit('.').next().unwrap_or_default();
+    if short == "clear" {
+        return Ok(Applied {
+            step: 0,
+            cleared: true,
+        });
+    }
+    ensure!(is_reply(cmd), "Only text1 replies are shown in this mode");
+    let text = cmd["text"].as_str().context("Missing ink text")?;
+    ensure!(
+        !text.trim().is_empty() && !text.contains('\0') && text.len() <= 64 * 1024,
+        "Invalid ink text"
+    );
+    Ok(Applied {
+        step: 0,
+        cleared: false,
+    })
 }
 
 fn reject(request: Request) {
@@ -180,54 +222,178 @@ fn reject(request: Request) {
 }
 
 /// The bar already owns this process's event loop, so the window runs in a child.
-fn open_window() -> Result<watch::Sender<Bytes>> {
-    let mut child = crate::process::command(std::env::current_exe()?)
+fn open_window() -> Result<Arc<WindowHandle>> {
+    let child = crate::process::command(std::env::current_exe()?)
         .arg("--mirror-window")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
         .context("Cannot start the phone mirror")?;
+    let (handle, _task) = drive_window(child, WRITE_TIMEOUT, SHUTDOWN_GRACE)?;
+    Ok(handle)
+}
+
+async fn write_frame(stdin: &mut ChildStdin, frame: &[u8]) -> std::io::Result<()> {
+    stdin.write_all(&(frame.len() as u32).to_be_bytes()).await?;
+    stdin.write_all(frame).await?;
+    stdin.flush().await
+}
+
+async fn reap(mut child: Child, grace: Duration) {
+    if timeout(grace, child.wait()).await.is_err() {
+        let _ = child.kill().await;
+    }
+}
+
+fn report_window_exit(status: std::io::Result<std::process::ExitStatus>) {
+    match status {
+        Ok(status) if status.success() => {
+            println!("[MIRROR] Window closed. Reconnect to open it again.");
+        }
+        Ok(status) => {
+            eprintln!("[MIRROR] Window exited ({status}).");
+        }
+        Err(e) => {
+            eprintln!("[MIRROR] Window wait failed: {e}");
+        }
+    }
+}
+
+fn drive_window(
+    mut child: Child,
+    write_timeout: Duration,
+    shutdown_grace: Duration,
+) -> Result<(Arc<WindowHandle>, JoinHandle<()>)> {
     let mut stdin = child.stdin.take().context("Mirror input unavailable")?;
     let (frames, mut latest) = watch::channel(Bytes::new());
-    tokio::spawn(async move {
-        while latest.changed().await.is_ok() {
-            let frame = latest.borrow_and_update().clone();
-            let sent = async {
-                stdin.write_all(&(frame.len() as u32).to_be_bytes()).await?;
-                stdin.write_all(&frame).await?;
-                stdin.flush().await
+    let cancel = CancellationToken::new();
+    let cancel_task = cancel.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                _ = cancel_task.cancelled() => break,
+                status = child.wait() => {
+                    report_window_exit(status);
+                    return;
+                }
+                changed = latest.changed() => match changed {
+                    Ok(()) => latest.borrow_and_update().clone(),
+                    Err(_) => break,
+                },
             };
-            if sent.await.is_err() {
-                println!("[MIRROR] Window closed. Reconnect to open it again.");
-                return;
+            if !(1..=MAX_FRAME).contains(&frame.len()) {
+                continue;
+            }
+            let write = tokio::select! {
+                biased;
+                _ = cancel_task.cancelled() => break,
+                res = timeout(write_timeout, write_frame(&mut stdin, &frame)) => res,
+            };
+            match write {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    drop(stdin);
+                    match timeout(shutdown_grace, child.wait()).await {
+                        Ok(status) => report_window_exit(status),
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            eprintln!("[MIRROR] Window closed unexpectedly.");
+                        }
+                    }
+                    return;
+                }
+                Err(_) => {
+                    eprintln!("[MIRROR] Window stopped responding; closing it.");
+                    drop(stdin);
+                    let _ = child.kill().await;
+                    return;
+                }
             }
         }
         drop(stdin);
-        let _ = timeout(Duration::from_secs(2), child.wait()).await;
+        reap(child, shutdown_grace).await;
     });
-    Ok(frames)
+    Ok((Arc::new(WindowHandle { frames, cancel }), task))
 }
 
-fn read_frame(input: &mut impl Read) -> Result<egui::ColorImage> {
-    let mut len = [0; 4];
-    input.read_exact(&mut len)?;
+fn read_first_byte(input: &mut impl Read) -> std::io::Result<Option<u8>> {
+    let mut byte = [0u8; 1];
+    loop {
+        match input.read(&mut byte) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(byte[0])),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn read_frame(input: &mut impl Read) -> Result<Option<egui::ColorImage>> {
+    let Some(first) = read_first_byte(input)? else {
+        return Ok(None);
+    };
+    let mut len = [first, 0, 0, 0];
+    input.read_exact(&mut len[1..])?;
     let len = u32::from_be_bytes(len) as usize;
     ensure!((1..=MAX_FRAME).contains(&len), "Invalid mirror frame size");
     let mut data = vec![0; len];
     input.read_exact(&mut data)?;
+    let dims = image::ImageReader::new(std::io::Cursor::new(&data))
+        .with_guessed_format()?
+        .into_dimensions()?;
+    ensure!(
+        dims.0 > 0 && dims.1 > 0 && u64::from(dims.0) * u64::from(dims.1) <= MAX_FRAME_PIXELS,
+        "Invalid mirror frame dimensions"
+    );
     let rgb = image::load_from_memory(&data)?.into_rgb8();
     let size = [rgb.width() as usize, rgb.height() as usize];
-    Ok(egui::ColorImage::from_rgb(size, rgb.as_raw()))
+    Ok(Some(egui::ColorImage::from_rgb(size, rgb.as_raw())))
+}
+
+#[derive(Clone, Default)]
+struct FrameSlot {
+    latest: Arc<Mutex<Option<egui::ColorImage>>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl FrameSlot {
+    fn replace(&self, image: egui::ColorImage) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        *self.latest.lock().unwrap() = Some(image);
+        true
+    }
+
+    fn take(&self) -> Option<egui::ColorImage> {
+        self.latest.lock().unwrap().take()
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.latest.lock().unwrap().take();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
 }
 
 struct MirrorApp {
-    frames: Receiver<egui::ColorImage>,
+    frames: FrameSlot,
     texture: Option<egui::TextureHandle>,
+}
+
+impl Drop for MirrorApp {
+    fn drop(&mut self) {
+        self.frames.close();
+    }
 }
 
 impl eframe::App for MirrorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        if let Some(image) = self.frames.try_iter().last() {
+        if let Some(image) = self.frames.take() {
             let options = egui::TextureOptions::LINEAR;
             match &mut self.texture {
                 Some(texture) => texture.set(image, options),
@@ -241,10 +407,18 @@ impl eframe::App for MirrorApp {
             None => ui.colored_label(egui::Color32::GRAY, "Waiting for the phone…"),
         });
     }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.frames.close();
+    }
 }
 
 /// Show length-prefixed JPEG frames from stdin until it closes.
 pub fn run_window() -> Result<()> {
+    ensure!(
+        !std::io::stdin().is_terminal(),
+        "--mirror-window is an internal helper that reads frames from stdin"
+    );
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Freefall phone")
@@ -254,19 +428,33 @@ pub fn run_window() -> Result<()> {
             .with_active(false),
         ..Default::default()
     };
+    let reader_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
+    let error_slot = reader_error.clone();
     let result = eframe::run_native(
         "freefall-mirror",
         options,
-        Box::new(|cc| {
-            let (send, frames) = channel();
+        Box::new(move |cc| {
+            let frames = FrameSlot::default();
+            let slot = frames.clone();
             let ctx = cc.egui_ctx.clone();
             thread::spawn(move || {
                 let mut input = std::io::stdin().lock();
-                while let Ok(image) = read_frame(&mut input) {
-                    if send.send(image).is_err() {
-                        return;
+                loop {
+                    match read_frame(&mut input) {
+                        Ok(Some(image)) => {
+                            if !slot.replace(image) {
+                                return;
+                            }
+                            ctx.request_repaint();
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            if !slot.is_closed() {
+                                *error_slot.lock().unwrap() = Some(err);
+                            }
+                            break;
+                        }
                     }
-                    ctx.request_repaint();
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 ctx.request_repaint();
@@ -279,6 +467,9 @@ pub fn run_window() -> Result<()> {
     );
     if let Err(e) = result {
         bail!("Phone mirror failed: {e}");
+    }
+    if let Some(err) = reader_error.lock().unwrap().take() {
+        return Err(err);
     }
     Ok(())
 }
@@ -319,32 +510,147 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn text_mode_accepts_replies_and_rejects_strokes() -> Result<()> {
+    async fn text_mode_accepts_replies_and_rejects_strokes_and_empty_text() -> Result<()> {
         let renderer = text_replies();
         let text = json!({"type":"computer.ink","tool":"text1","text":"Hi","points":[[10,10]]});
         assert!(!renderer.apply(&text).await?.cleared);
-        assert!(
-            renderer
-                .apply(&json!({"type":"annotations.clear"}))
-                .await?
-                .cleared
-        );
-        let pen = json!({"type":"computer.ink","tool":"pen","points":[[10,10],[20,20]]});
-        assert!(renderer.apply(&pen).await.is_err());
+        let no_points = json!({"type":"computer.ink","tool":"text1","text":"No coords"});
+        assert!(!renderer.apply(&no_points).await?.cleared);
+        for clear in [
+            json!({"type":"annotations.clear"}),
+            json!({"type":"drawing.clear"}),
+            json!({"type":"clear"}),
+        ] {
+            assert!(renderer.apply(&clear).await?.cleared);
+        }
+        for rejected in [
+            json!({"type":"computer.ink","tool":"pen","points":[[10,10],[20,20]]}),
+            json!({"type":"computer.ink","tool":"eraser","points":[[10,10]]}),
+            json!({"type":"annotations.box","x":0,"y":0,"width":20,"height":20}),
+            json!({"type":"computer.ink","tool":"text1","points":[[10,10]]}),
+            json!({"type":"computer.ink","tool":"text1","text":"   ","points":[[10,10]]}),
+            json!({"type":"computer.ink","tool":"text1","text":"bad\0text","points":[[10,10]]}),
+        ] {
+            assert!(renderer.apply(&rejected).await.is_err(), "{rejected}");
+        }
         Ok(())
     }
 
     #[test]
-    fn window_frames_are_length_checked() -> Result<()> {
+    fn window_frames_distinguish_clean_eof_from_malformed_input() -> Result<()> {
         let jpeg = blank()?.into_jpeg_bytes()?;
         let mut packet = (jpeg.len() as u32).to_be_bytes().to_vec();
         packet.extend_from_slice(&jpeg);
+        let mut stream = packet.as_slice();
         assert_eq!(
-            read_frame(&mut packet.as_slice())?.resolution(),
+            read_frame(&mut stream)?.expect("first frame").resolution(),
             [540, 1170]
         );
-        assert!(read_frame(&mut &packet[..40]).is_err());
+        assert!(read_frame(&mut stream)?.is_none(), "clean EOF returns None");
+        // Truncated 1-3 byte length header is an error, not clean EOF.
+        assert!(read_frame(&mut &packet[..2]).is_err());
+        // Zero length and oversized length are rejected.
+        assert!(read_frame(&mut [0u8; 4].as_slice()).is_err());
         assert!(read_frame(&mut [0xff; 8].as_slice()).is_err());
+        // Truncated JPEG payload and garbage bytes are rejected.
+        assert!(read_frame(&mut &packet[..40]).is_err());
+        let mut garbage = 4u32.to_be_bytes().to_vec();
+        garbage.extend_from_slice(b"nope");
+        assert!(read_frame(&mut garbage.as_slice()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn frame_slot_replaces_unrendered_frames_without_queuing() {
+        let slot = FrameSlot::default();
+        let first = egui::ColorImage::filled([2, 2], egui::Color32::RED);
+        let second = egui::ColorImage::filled([2, 2], egui::Color32::BLUE);
+        assert!(slot.replace(first));
+        assert!(slot.replace(second));
+        let taken = slot.take().expect("latest frame");
+        assert_eq!(taken.pixels()[0], egui::Color32::BLUE);
+        assert!(slot.take().is_none());
+        slot.close();
+        assert!(!slot.replace(egui::ColorImage::filled([2, 2], egui::Color32::GREEN)));
+        assert!(slot.take().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn window_child_reaps_on_drop_early_exit_and_stuck_pipe() -> Result<()> {
+        // 1. Normal shutdown: dropping Mirror closes stdin and reaps the child cleanly.
+        let child = crate::process::command("sh")
+            .args(["-c", "cat >/dev/null"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let (handle, task) = drive_window(
+            child,
+            Duration::from_millis(300),
+            Duration::from_millis(500),
+        )?;
+        let (mirror, _) = Mirror::with_window(SCREEN, Some(handle))?;
+        let frame = mirror.compose(blank()?, FrameEncoding::NativeRaw)?;
+        assert!(frame.is_raw());
+        drop(mirror);
+        timeout(Duration::from_secs(2), task).await??;
+
+        // 2. User closes window early: task detects exit, reaps child, and compose keeps working.
+        let child = crate::process::command("sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let (handle, task) = drive_window(
+            child,
+            Duration::from_millis(300),
+            Duration::from_millis(500),
+        )?;
+        let (mirror, _) = Mirror::with_window(SCREEN, Some(handle.clone()))?;
+        timeout(Duration::from_secs(2), task).await??;
+        assert!(handle.frames.is_closed());
+        assert!(mirror.compose(blank()?, FrameEncoding::NativeRaw)?.is_raw());
+        drop(mirror);
+
+        // 3. Stuck child that never reads stdin and ignores SIGTERM: dropping Mirror cancels
+        // the blocked write and kills/reaps it promptly.
+        let child = crate::process::command("sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 1; done"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let (handle, task) =
+            drive_window(child, Duration::from_secs(30), Duration::from_millis(100))?;
+        let (mirror, _) = Mirror::with_window(SCREEN, Some(handle.clone()))?;
+        // Push a large payload to fill the OS pipe buffer while the child never reads.
+        handle
+            .frames
+            .send_replace(Bytes::from(vec![0xaa; 1024 * 1024]));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(handle);
+        drop(mirror);
+        timeout(Duration::from_secs(2), task).await??;
+
+        // 4. Stuck child during an active session: write timeout kills/reaps it without blocking compose.
+        let child = crate::process::command("sh")
+            .args(["-c", "while :; do sleep 1; done"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let (handle, task) = drive_window(
+            child,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )?;
+        let (mirror, _) = Mirror::with_window(SCREEN, Some(handle.clone()))?;
+        handle
+            .frames
+            .send_replace(Bytes::from(vec![0xbb; 1024 * 1024]));
+        timeout(Duration::from_secs(2), task).await??;
+        assert!(handle.frames.is_closed());
+        assert!(mirror.compose(blank()?, FrameEncoding::NativeRaw)?.is_raw());
+        drop(handle);
+        drop(mirror);
         Ok(())
     }
 }

@@ -783,6 +783,7 @@ pub struct SettingsEditor {
     pub auto_connect: bool,
     pub overlay: bool,
     pub typewriter: Option<bool>,
+    pub task_memory: bool,
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
     pub ios_view: IosView,
@@ -847,6 +848,7 @@ impl SettingsEditor {
             auto_connect: cfg.auto_connect.unwrap_or(false),
             overlay: cfg.overlay.unwrap_or(true),
             typewriter: cfg.typewriter,
+            task_memory: cfg.task_memory.unwrap_or(false),
             hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
             portal_input: cfg.portal_input.unwrap_or_default(),
             ios_view: cfg.ios_view.unwrap_or_default(),
@@ -957,6 +959,7 @@ impl SettingsEditor {
             system_audio: merge_setting(base.system_audio, self.system_audio, false),
             overlay: merge_setting(base.overlay, self.overlay, true),
             typewriter: self.typewriter,
+            task_memory: merge_setting(base.task_memory, self.task_memory, false),
             monitors: merge_setting(
                 base.monitors.clone(),
                 self.monitors.clone(),
@@ -1623,6 +1626,11 @@ impl BarState {
     /// Whether live overlay ink is currently visible (`true` when no live overlay is active).
     pub fn overlay_visible(&self) -> bool {
         self.live_overlay.unwrap_or(true)
+    }
+
+    /// Whether the Test overlay control can draw in the current mode and connection state.
+    pub fn can_test_overlay(&self) -> bool {
+        self.overlay && (self.base_opts.mode != Mode::Ios || self.live_overlay.is_some())
     }
 
     /// Toggle local overlay ink visibility without erasing drawings when a desktop overlay is live.
@@ -5189,18 +5197,25 @@ impl BarApp {
                     self.dispatch(BarAction::ClearOverlay);
                 }
 
+                let can_test = self.state.can_test_overlay();
                 let test = action_button(
                     ui,
                     &p,
                     "Test overlay",
                     p.ghost_tint(),
-                    self.state.overlay,
+                    can_test,
                     ButtonSpec::CHIP,
                 );
-                if test
-                    .on_hover_text("Draw a local sample click-through ink box & label")
-                    .clicked()
-                {
+                let test_hint = if self.state.base_opts.mode == Mode::Ios {
+                    if can_test {
+                        "Draw a sample box and label on the active phone mirror window"
+                    } else {
+                        "Connect with Phone replies set to window to test drawings"
+                    }
+                } else {
+                    "Draw a local sample click-through ink box & label"
+                };
+                if test.on_hover_text(test_hint).clicked() {
                     self.dispatch(BarAction::TestOverlay {
                         overlay: self.state.overlay,
                     });
@@ -5341,6 +5356,7 @@ impl BarApp {
         let mut clear_on_disconnect_changed = false;
         let mut inject_clicked = false;
         let mut promote_clicked = false;
+        let mut save_task_memory = None;
 
         Frame::new()
             .fill(p.log_bg)
@@ -5351,16 +5367,41 @@ impl BarApp {
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Session context")
+                        RichText::new("Temporary notes")
                             .size(12.0)
                             .strong()
                             .color(p.text),
                     );
-                    ui.label(
-                        RichText::new("Transient — not saved to config.toml")
-                            .size(11.0)
-                            .color(p.muted),
-                    );
+                    if !self.state.base_opts.mode.is_mobile() {
+                        let cli_override = self.state.base_opts.task_memory_cli_override();
+                        let editable = !self.state.is_active() && cli_override.is_none();
+                        let mut enabled = self.state.base_opts.task_memory_enabled();
+                        let disabled_hint = match cli_override {
+                            Some(flag) => format!(
+                                "Overridden for this run by {flag}. Edit the saved default in Settings → General."
+                            ),
+                            None => "Disconnect before changing task memory.".to_owned(),
+                        };
+                        let memory = toggle_chip(
+                            ui,
+                            &p,
+                            &mut enabled,
+                            "Task memory (beta)",
+                            editable,
+                            false,
+                        )
+                        .on_hover_text(
+                            "Save tasks locally and send them to Skydive on reconnect. \
+                             Saved to config.toml; requests can be read on this computer. \
+                             Turning this off keeps the archive. The notes below are separate.",
+                        )
+                        .on_disabled_hover_text(disabled_hint);
+                        if memory.clicked() && editable {
+                            let previous = self.state.settings.task_memory;
+                            self.state.settings.task_memory = enabled;
+                            save_task_memory = Some(previous);
+                        }
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (state_text, state_color) = if self.state.session_context_dirty() {
                             ("Unapplied edits", p.amber)
@@ -5421,7 +5462,7 @@ impl BarApp {
                         false,
                     )
                     .on_hover_text(
-                        "Automatically clear these transient notes when the active session disconnects",
+                        "Clear these notes on disconnect. Saved task memory is unaffected.",
                     );
                     if clear_toggle.clicked() {
                         clear_on_disconnect_changed = true;
@@ -5474,8 +5515,18 @@ impl BarApp {
                         }
                     });
                 });
+                if let SaveStatus::Error(err) = &self.state.settings.status {
+                    ui.label(RichText::new(err).size(11.5).color(p.red_text));
+                }
             });
 
+        if let Some(previous) = save_task_memory {
+            if let Some(cfg) = self.state.settings.save_now() {
+                self.apply_saved_config(ctx, &cfg);
+            } else {
+                self.state.settings.task_memory = previous;
+            }
+        }
         if clear_on_disconnect_changed {
             self.dispatch(BarAction::SetClearContextOnDisconnect(
                 self.state.clear_context_on_disconnect,
@@ -5847,6 +5898,7 @@ impl BarApp {
     ) {
         let typewriter_supported = self.state.typewriter_supported();
         let is_windows_mode = self.state.base_opts.mode == Mode::Windows;
+        let show_task_memory = !self.state.base_opts.mode.is_mobile();
         let windows_monitors = self.state.windows_monitors.clone();
         ui.horizontal_wrapped(|ui| {
             row_label(ui, p, "Bar");
@@ -6015,6 +6067,23 @@ impl BarApp {
             )
             .on_hover_text("Automatically check GitHub Releases for newer Freefall versions")
             .clicked()
+            {
+                *save_immediate = true;
+            }
+            if show_task_memory
+                && toggle_chip(
+                    ui,
+                    p,
+                    &mut s.task_memory,
+                    "Task memory (beta)",
+                    true,
+                    false,
+                )
+                .on_hover_text(
+                    "Save Skydive tasks locally and send them on reconnect. \
+                     Saved requests can be read on this computer. Turning this off keeps the archive.",
+                )
+                .clicked()
             {
                 *save_immediate = true;
             }
@@ -12178,5 +12247,106 @@ mod tests {
                 "collapsed prompt in {name} state ({width}px) only left {prompt_text_width}px for hint ({hint_width}px)"
             );
         }
+    }
+
+    #[test]
+    fn task_memory_setting_saves_to_config_and_respects_cli_override() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut opts = Options::parse_from(["freefall", "--bar", "--mode", "linux"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let path = opts.save_config_path()?;
+        let mut state = BarState::new(opts);
+        assert!(!state.base_opts.task_memory_enabled());
+
+        state.settings.task_memory = true;
+        let saved = state.settings.save_now().expect("save task_memory");
+        let action = state.apply_saved_config(&saved);
+        assert!(matches!(action, BarAction::ApplyConfig(_)));
+        assert!(state.base_opts.task_memory_enabled());
+        assert!(state.session_options(None).task_memory_enabled());
+        let reloaded = ConfigFile::load_from_path(&path)?;
+        assert_eq!(reloaded.task_memory, Some(true));
+
+        let mut overridden =
+            Options::parse_from(["freefall", "--bar", "--mode", "linux", "--no-task-memory"]);
+        overridden.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(overridden);
+        assert!(state.settings.task_memory);
+        assert!(!state.base_opts.task_memory_enabled());
+        assert!(!state.session_options(None).task_memory_enabled());
+        state.settings.fps = 12.0;
+        let saved = state.settings.save_now().expect("save other setting");
+        let _ = state.apply_saved_config(&saved);
+        assert!(!state.session_options(None).task_memory_enabled());
+        assert_eq!(ConfigFile::load_from_path(&path)?.task_memory, Some(true));
+
+        let mut ios = Options::parse_from(["freefall", "--bar", "--mode", "ios"]);
+        ios.load_session_config_in(Some(dir.path()))?;
+        let ios_state = BarState::new(ios);
+        assert!(!ios_state.base_opts.task_memory_enabled());
+        assert!(!ios_state.session_options(None).task_memory_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn ios_bar_views_persist_settings_and_gate_overlay_controls() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("freefall").join("config.toml");
+
+        let mut opts = Options::parse_from(["freefall", "--bar", "--mode", "ios", "--no-mic"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+        assert!(state.overlay);
+        assert_eq!(state.settings.ios_view, IosView::Window);
+        assert!(!state.can_test_overlay());
+
+        // Switching Phone replies to text saves config.toml and updates session options.
+        state.settings.ios_view = IosView::Text;
+        let saved = state.settings.save_now().expect("save ios_view = text");
+        assert_eq!(saved.ios_view, Some(IosView::Text));
+        state.apply_saved_config(&saved);
+        assert!(state.session_options(None).ios_text_only());
+        assert_eq!(
+            ConfigFile::load_from_path(&config_path)?.ios_view,
+            Some(IosView::Text)
+        );
+
+        // Text-only sessions keep LiveOverlay absent and forward replies to status and logs.
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_bar_event(BarEvent::LiveOverlay(None));
+        assert!(!state.can_test_overlay());
+        assert_eq!(state.toggle_overlay_visibility(), None);
+        state.apply_event(SessionEvent::Reply("Battery is at 82%.".into()));
+        assert_eq!(state.status_line, "Battery is at 82%.");
+        assert!(state.logs.iter().any(|e| e.text == "Battery is at 82%."));
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+
+        // Switching back to window persists and enables Hide ink + Test overlay when connected.
+        state.settings.ios_view = IosView::Window;
+        let saved = state.settings.save_now().expect("save ios_view = window");
+        assert_eq!(saved.ios_view, Some(IosView::Window));
+        state.apply_saved_config(&saved);
+        assert!(!state.session_options(None).ios_text_only());
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_bar_event(BarEvent::LiveOverlay(Some(true)));
+        assert!(state.can_test_overlay());
+        assert_eq!(
+            state.toggle_overlay_visibility(),
+            Some(BarAction::SetOverlayVisible(false))
+        );
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+
+        // Saving bar defaults in iOS mode persists the Overlay toggle (unlike Android).
+        state.overlay = false;
+        let saved = state.save_bar_defaults().expect("save ios bar defaults");
+        assert_eq!(saved.overlay, Some(false));
+
+        // Explicit --ios-view CLI flag keeps precedence over config.toml and is surfaced.
+        let mut cli =
+            Options::parse_from(["freefall", "--bar", "--mode", "ios", "--ios-view", "text"]);
+        cli.load_session_config_in(Some(dir.path()))?;
+        assert_eq!(cli.ios_view(), IosView::Text);
+        assert!(cli.cli_config_override_flags().contains(&"--ios-view"));
+        Ok(())
     }
 }

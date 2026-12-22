@@ -177,7 +177,7 @@ The native Kotlin/Compose Android app ([`android/`](android/)) runs directly on 
 <summary><strong>Platform-specific notes (Niri, GNOME, KDE Plasma, Android, Sandbox)</strong></summary>
 
 - **Niri:** Requires `WAYLAND_DISPLAY`, a live `NIRI_SOCKET` served by the same process, and the `niri` CLI on `PATH` (check with `freefall --doctor`). Capture, ink, and pointer input target the output focused at startup, including rotated and flipped outputs. If the focused output is absent or disabled, Freefall selects the first enabled output by name. Multiple outputs require virtual pointer protocol v2. After each configured `@ff` action Freefall rechecks the focused output — for example, map `monitor next` to `["niri", "msg", "action", "focus-monitor-next"]` to switch capture, pointer, and ink together. Virtual `Super` chords do not trigger Niri bindings; use `Ctrl` for app shortcuts, `hotkey spotlight` for the launcher, and `@ff` actions for workspace changes.
-- **GNOME Wayland overlay:** GNOME Mutter does not implement `wlr-layer-shell`. Run `freefall --install-gnome-extension` to install or update the click-through ink overlay. If GNOME Shell has not discovered it yet, log out and back in, then run `gnome-extensions enable freefall-overlay@freefall.local`. Without the extension, Freefall still runs cleanly with capture, voice, and input.
+- **GNOME Wayland overlay:** GNOME Mutter does not implement `wlr-layer-shell`. Run `freefall --install-gnome-extension` to install or update the click-through ink overlay; the extension also keeps the floating Wayland control bar (`freefall-bar`) above other windows and pinned across workspaces. If GNOME Shell has not discovered it yet, log out and back in, then run `gnome-extensions enable freefall-overlay@freefall.local`. Without the extension, Freefall still runs cleanly with capture, voice, and input.
 - **KDE Plasma & GNOME portals:** Portal sessions save a single-use `restore_token` under `$XDG_STATE_HOME/freefall/` (mode `0600`) so subsequent connections skip repeating the share dialog. Input prefers `libei` (EIS) and falls back to RemoteDesktop D-Bus when EIS cannot provide the granted devices. Freefall strictly respects granted permissions (a view-only session still shows ink, and denied input never falls back to `ydotool`, `wtype`, or shortcuts). Override with `--portal-input dbus` or `--portal-input eis` (or `portal_input` in `config.toml` / **Settings → General → Portal input**).
 - **Linux modifiers:** Skydive's `cmd` maps to `Super` on Linux, while `Ctrl` remains the application shortcut modifier.
 - **Android (on-device app):** Published to the self-hosted F-Droid repo at `https://colonelpanic8.github.io/freefall/fdroid/repo` and attached to GitHub Releases as `freefall.apk`. Build and verify locally with `just android-check` or install via `just android-install`. Sign in with ChatGPT device-code login, authorize Shizuku (or local Portal), and grant "Display over other apps" for the click-through ink overlay and draggable HUD pill.
@@ -448,6 +448,23 @@ Each action maps an exact name and short description to a fixed `argv` array (ex
 > [!CAUTION]
 > Configured `@ff` actions execute automatically as your user and their stdout is sent to Skydive in outbound video. Only allowlist commands you trust to run repeatedly, and keep secrets out of descriptions and output.
 
+### Remember tasks across connections (experimental)
+
+Set `task_memory = true` in `config.toml` (or `session.json`), enable **Task memory (beta)** in `--bar` (**Settings → General** or **Context** while disconnected), or override per run with `--task-memory` / `--no-task-memory`. Toggling it in the bar saves to `config.toml`, keeping configuration separate from the local task archive. Available for Linux, Windows and sandbox sessions (ignored in Android and iOS modes). Each user and account has a separate archive. Native and Chromium sessions share it. Sandbox sessions use their own archive.
+
+When enabled, Freefall saves task records locally and sends the snapshot and requested history pages back to Skydive on reconnect. Freefall tries to resume unfinished work. [Live testing](docs/protocol.md#task-history-on-reconnect) confirmed text recall for a completed task. Voice recall and resuming unfinished tasks remain unverified.
+
+> [!WARNING]
+> Requests and task titles can be stored in plain text. Keep the archive private. It lives under `$XDG_STATE_HOME/freefall/task-memory` (default `~/.local/state/freefall/task-memory`) or `%LOCALAPPDATA%\freefall\task-memory` on Windows. On load, Freefall filters expired items and deletes archives at least 30 days old.
+
+Turning off task memory stops future saves and uploads but keeps the local archive. **Clear on disconnect** clears only the temporary session notes. To delete a local archive, close the session and run the matching command while still signed in. Add `--account NAME` for a named account. This can refresh your login but does not start a Skydive session or delete server data.
+
+```sh
+freefall --mode linux --reset-task-memory
+freefall.exe --mode windows --reset-task-memory
+freefall --mode sandbox --reset-task-memory
+```
+
 ### Advanced · parent-directed sessions (`--planner`)
 
 Open **Planner** beside **Context** in the expanded bar and turn on **Direct Skydive** before connecting, or use `--planner` for one run. Type a goal in the bar, `--interactive` terminal, `--ui` page or `--prompt`. A parent Codex model decides what to do next and checks the result. Skydive waits for a directive, chooses individual actions and reports back. Each parent turn uses **additional Codex quota**.
@@ -469,7 +486,7 @@ For a temporary change, type `/planner interval 30` and `/planner reports off` d
 <details>
 <summary><strong>Planner configuration and data sharing</strong></summary>
 
-Save the parent's standing instructions in **Settings → Planner → Persistent meta prompt** or in `config.toml`. Freefall includes them in every parent turn. Task memory lasts for one goal.
+Save the parent's standing instructions in **Settings → Planner → Persistent meta prompt** or in `config.toml`. Freefall includes them in every parent turn. The planner keeps its working memory for one goal.
 
 ```toml
 [planner]

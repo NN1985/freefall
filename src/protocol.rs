@@ -1131,6 +1131,20 @@ impl Trace {
     }
 }
 
+fn memory_directory() -> Result<std::path::PathBuf> {
+    Ok(crate::config::default_state_dir()
+        .context("No user state directory")?
+        .join("task-memory"))
+}
+
+pub async fn reset_task_memory(opts: &Options) -> Result<bool> {
+    let creds = auth::resolve_for(&opts.accounts).await?;
+    crate::task_memory::reset(
+        &memory_directory()?,
+        &creds.task_memory_key(opts.mode == Mode::Sandbox)?,
+    )
+}
+
 pub async fn signal(
     opts: &Options,
     screen: Screen,
@@ -1138,7 +1152,7 @@ pub async fn signal(
     trace: &Trace,
     sdp: &str,
 ) -> Result<(StatusCode, String)> {
-    signal_with_planner(opts, screen, capture, trace, sdp, None).await
+    signal_with_planner(opts, screen, capture, trace, sdp, None, None).await
 }
 
 // Bind reviews to the account that successfully opened this connection.
@@ -1151,10 +1165,26 @@ pub(crate) async fn signal_with_planner(
     trace: &Trace,
     sdp: &str,
     planner: Option<PlannerClient>,
+    memory: Option<crate::task_memory::Link>,
 ) -> Result<(StatusCode, String)> {
     let creds = auth::resolve_for(&opts.accounts).await?;
     let http = creds.client()?;
-    let session = screen.prepare_session(opts, capture).await?;
+    let mut session = screen.prepare_session(opts, capture).await?;
+    if opts.task_memory_enabled() {
+        let link = memory.context("Task memory requires a session transport")?;
+        let dir = memory_directory()?;
+        session = link
+            .prepare(
+                dir,
+                creds.task_memory_key(opts.mode == Mode::Sandbox)?,
+                session,
+            )
+            .await?;
+        println!(
+            "[Memory] Starting at revision {} (resume={})",
+            session["state_snapshot"]["revision"], session["history"]["resume"]
+        );
+    }
     trace.record("start", &json!({"mode":opts.mode, "transport":opts.transport(), "prompt":opts.prompt(), "ink":screen.ink}));
     let reply = http
         .post("https://chatgpt.com/realtime/sd")
@@ -1427,19 +1457,39 @@ mod tests {
             height: 1170,
             ink: true,
         };
-        let context = |screen: Screen, args: &[&str]| {
-            let opts = Options::parse_from([&["freefall", "--mode", "ios"], args].concat());
-            screen.session(&opts)["context"]
-                .as_str()
-                .unwrap()
-                .to_owned()
+        let session = |screen: Screen, mode: &str, args: &[&str]| {
+            let opts = Options::parse_from([&["freefall", "--mode", mode], args].concat());
+            screen.session(&opts)
         };
-        let window = context(screen, &[]);
+        let window = session(screen, "ios", &[])["context"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         assert!(window.contains("pen2") && window.contains("live view of the phone"));
-        let text = context(screen, &["--ios-view", "text"]);
-        assert!(text.contains("only drawing tool is text1") && !text.contains("pen2"));
+        let text = session(screen, "ios", &["--ios-view", "text"])["context"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            text.contains("only drawing tool is text1")
+                && !text.contains("pen2")
+                && !text.contains("live view of the phone")
+        );
+        let linux_with_ios_view = session(screen, "linux", &["--ios-view", "text"])["context"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            linux_with_ios_view.contains("pen2")
+                && !linux_with_ios_view.contains("panel beside the phone")
+                && !linux_with_ios_view.contains("live view of the phone")
+        );
         screen.ink = false;
-        assert!(!context(screen, &[]).contains("text1"));
+        for args in [&[][..], &["--ios-view", "text", "--no-overlay"][..]] {
+            let off = session(screen, "ios", args);
+            assert!(off["computer"]["drawing"].is_null());
+            assert!(!off["context"].as_str().unwrap().contains("text1"));
+        }
     }
 
     #[test]

@@ -443,6 +443,22 @@ pub struct Options {
     /// Show replies immediately, overriding the typewriter setting.
     #[arg(long, conflicts_with = "typewriter")]
     no_typewriter: bool,
+    /// Experimental: save Skydive task records locally and offer them on reconnect.
+    #[arg(long, conflicts_with = "no_task_memory")]
+    task_memory: bool,
+    /// Disable local task memory, overriding config.toml.
+    #[arg(long, conflicts_with = "task_memory")]
+    no_task_memory: bool,
+    /// Delete only this account's local task archive for the chosen mode, then exit.
+    #[arg(long, conflicts_with_all = [
+        "task_memory", "no_task_memory", "bar", "ui", "probe", "login", "demo", "interactive",
+        "update", "check_update", "print_context", "install_gnome_extension", "wake_word", "prompt"
+    ])]
+    #[cfg_attr(
+        any(target_os = "linux", windows),
+        arg(conflicts_with = "list_displays")
+    )]
+    pub reset_task_memory: bool,
     /// Append private session events to a JSONL file.
     #[arg(long, value_name = "FILE")]
     pub trace: Option<PathBuf>,
@@ -700,6 +716,24 @@ impl Options {
         !self.no_typewriter && (self.typewriter || self.loaded_config.typewriter.unwrap_or(false))
     }
 
+    pub fn task_memory_enabled(&self) -> bool {
+        if self.mode.is_mobile() || self.no_task_memory {
+            false
+        } else {
+            self.task_memory || self.loaded_config.task_memory.unwrap_or(false)
+        }
+    }
+
+    pub fn task_memory_cli_override(&self) -> Option<&'static str> {
+        if self.task_memory {
+            Some("--task-memory")
+        } else if self.no_task_memory {
+            Some("--no-task-memory")
+        } else {
+            None
+        }
+    }
+
     pub fn wake_word_enabled(&self) -> bool {
         if self.no_wake_word {
             false
@@ -836,6 +870,8 @@ impl Options {
             (self.monitors.is_some(), "--monitors"),
             (self.typewriter, "--typewriter"),
             (self.no_typewriter, "--no-typewriter"),
+            (self.task_memory, "--task-memory"),
+            (self.no_task_memory, "--no-task-memory"),
             (self.auto_connect, "--auto-connect"),
             (self.play_audio, "--play-audio"),
             (self.speaker_device.is_some(), "--speaker-device"),
@@ -919,6 +955,7 @@ impl Options {
 
     fn load_session_config_from(&mut self, config_dir: Option<&Path>) -> Result<()> {
         if self.login
+            || self.reset_task_memory
             || self.probe
             || self.install_gnome_extension
             || self.check_update
@@ -947,6 +984,13 @@ impl Options {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.mode.is_mobile() || !(self.task_memory || self.reset_task_memory),
+            "Task memory is available for desktop and sandbox sessions only"
+        );
+        if self.reset_task_memory {
+            return Ok(());
+        }
         self.planner_config().validate()?;
         ensure!(
             !self.planner || self.planner_enabled(),
@@ -1280,6 +1324,121 @@ pub fn ydotool_socket() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_memory_is_opt_in_and_reset_needs_no_session() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        assert!(!opts.task_memory_enabled() && !opts.reset_task_memory);
+        assert!(
+            Options::try_parse_from(["freefall", "--task-memory", "--no-task-memory"]).is_err()
+        );
+        let reset = "--reset-task-memory";
+        for flag in [
+            "--bar",
+            "--task-memory",
+            "--no-task-memory",
+            "--login",
+            "--install-gnome-extension",
+        ] {
+            assert!(Options::try_parse_from(["freefall", reset, flag]).is_err());
+        }
+        let mut opts = Options::parse_from([
+            "freefall",
+            reset,
+            "--account",
+            "Work",
+            "--mode",
+            "linux",
+            "--session-config",
+            "missing.toml",
+        ]);
+        opts.load_session_config()?;
+        opts.validate()?;
+        assert_eq!(opts.account.as_deref(), Some("Work"));
+        assert_eq!(opts.mode, Mode::Linux);
+        for mobile in [Mode::Android, Mode::Ios] {
+            opts.mode = mobile;
+            assert!(opts.validate().is_err());
+            let mut explicit = Options::parse_from(["freefall", "--task-memory"]);
+            explicit.mode = mobile;
+            assert!(!explicit.task_memory_enabled());
+            assert!(explicit.validate().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn task_memory_config_supports_cli_overrides_and_mobile_fallback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "task_memory = true\n")?;
+
+        let mut from_cfg = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--config",
+            path.to_str().unwrap(),
+        ]);
+        from_cfg.load_session_config()?;
+        from_cfg.validate()?;
+        assert!(from_cfg.task_memory_enabled());
+        assert_eq!(from_cfg.task_memory_cli_override(), None);
+
+        let mut disabled = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--config",
+            path.to_str().unwrap(),
+            "--no-task-memory",
+        ]);
+        disabled.load_session_config()?;
+        disabled.validate()?;
+        assert!(!disabled.task_memory_enabled());
+        assert_eq!(
+            disabled.task_memory_cli_override(),
+            Some("--no-task-memory")
+        );
+        assert!(
+            disabled
+                .cli_config_override_flags()
+                .contains(&"--no-task-memory")
+        );
+
+        for mode in ["android", "ios"] {
+            let mut mobile = Options::parse_from([
+                "freefall",
+                "--mode",
+                mode,
+                "--config",
+                path.to_str().unwrap(),
+            ]);
+            mobile.load_session_config()?;
+            mobile.validate()?;
+            assert!(!mobile.task_memory_enabled());
+        }
+
+        std::fs::write(&path, "task_memory = false\n")?;
+        let mut enabled = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--config",
+            path.to_str().unwrap(),
+            "--task-memory",
+        ]);
+        enabled.load_session_config()?;
+        enabled.validate()?;
+        assert!(enabled.task_memory_enabled());
+        assert_eq!(enabled.task_memory_cli_override(), Some("--task-memory"));
+        assert!(
+            enabled
+                .cli_config_override_flags()
+                .contains(&"--task-memory")
+        );
+        Ok(())
+    }
 
     #[test]
     fn session_file_supplies_context_and_hyprland_binding_override() -> Result<()> {
@@ -1989,6 +2148,7 @@ argv = ["uname", "-sm"]
             "--wake-model-dir",
             "/tmp/cli-kws",
             "--no-wake-chimes",
+            "--no-task-memory",
             #[cfg(any(target_os = "linux", windows))]
             "--system-audio",
         ];
@@ -2004,6 +2164,7 @@ argv = ["uname", "-sm"]
             overlay: Some(true),
             monitors: Some(Monitors::Focused),
             typewriter: Some(true),
+            task_memory: Some(true),
             hyprland_bindings: Some(true),
             portal_input: Some(PortalInputMode::Dbus),
             auto_connect: Some(false),
@@ -2053,6 +2214,7 @@ argv = ["uname", "-sm"]
         assert!(!opts.overlay());
         assert_eq!(opts.monitors(), Monitors::All);
         assert!(!opts.typewriter_enabled());
+        assert!(!opts.task_memory_enabled());
         assert!(!opts.share_hyprland_bindings());
         assert_eq!(opts.portal_input(), PortalInputMode::Eis);
         assert!(opts.auto_connect());
@@ -2081,6 +2243,7 @@ argv = ["uname", "-sm"]
         plain.apply_config(&updated);
         assert_eq!(plain.monitors(), Monitors::Focused);
         assert!(plain.typewriter_enabled());
+        assert!(plain.task_memory_enabled());
         assert_eq!(plain.bar_theme(), BarTheme::Dark);
         assert!(plain.close_to_tray());
         assert!(!plain.mic());
@@ -2326,6 +2489,58 @@ argv = ["uname", "-sm"]
             (name == "chrome").then(|| sys_chrome.clone())
         });
         assert_eq!(deduped, vec![sys_chrome, user_chrome, sys_edge]);
+        Ok(())
+    }
+
+    #[test]
+    fn ios_view_flag_overrides_config_and_only_affects_ios_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "ios_view = \"text\"\n")?;
+
+        let mut from_cfg = Options::parse_from([
+            "freefall",
+            "--mode",
+            "ios",
+            "--config",
+            path.to_str().unwrap(),
+        ]);
+        from_cfg.load_session_config()?;
+        assert_eq!(from_cfg.ios_view(), IosView::Text);
+        assert!(from_cfg.ios_text_only());
+        assert!(!from_cfg.cli_config_override_flags().contains(&"--ios-view"));
+
+        let mut overridden = Options::parse_from([
+            "freefall",
+            "--mode",
+            "ios",
+            "--config",
+            path.to_str().unwrap(),
+            "--ios-view",
+            "window",
+        ]);
+        overridden.load_session_config()?;
+        assert_eq!(overridden.ios_view(), IosView::Window);
+        assert!(!overridden.ios_text_only());
+        assert!(
+            overridden
+                .cli_config_override_flags()
+                .contains(&"--ios-view")
+        );
+
+        for mode in ["sandbox", "linux", "windows", "android"] {
+            let mut other = Options::parse_from([
+                "freefall",
+                "--mode",
+                mode,
+                "--config",
+                path.to_str().unwrap(),
+                "--ios-view",
+                "text",
+            ]);
+            other.load_session_config()?;
+            assert!(!other.ios_text_only(), "mode {mode} must ignore ios_view");
+        }
         Ok(())
     }
 }

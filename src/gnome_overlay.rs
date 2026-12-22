@@ -419,9 +419,16 @@ mod tests {
 
         let js = fs::read_to_string(installed.join("extension.js"))?;
         assert!(js.contains("import Cairo from 'cairo'"));
+        assert!(js.contains("import Meta from 'gi://Meta'"));
         assert!(js.contains("reactive: false"));
         assert!(js.contains("org.freefall.Overlay"));
         assert!(js.contains("cr.$dispose()"));
+        assert!(js.contains("freefall-bar"));
+        assert!(js.contains("Meta.WindowClientType.WAYLAND"));
+        assert!(js.contains("Meta.WindowType.NORMAL"));
+        assert!(js.contains("is_override_redirect()"));
+        assert!(js.contains("win.unmake_above()"));
+        assert!(js.contains("win.unstick()"));
         Ok(())
     }
 

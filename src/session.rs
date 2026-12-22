@@ -40,6 +40,9 @@ pub enum ConnectionState {
 }
 
 pub const DEFAULT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+const CAPTURE_RETRY_BASE: Duration = Duration::from_millis(150);
+const CAPTURE_RETRY_MAX: Duration = Duration::from_secs(1);
+const CAPTURE_OUTAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfirmRequest {
@@ -469,6 +472,7 @@ pub struct Session<'a> {
     disconnected: AtomicBool,
     observer: Option<mpsc::UnboundedSender<SessionEvent>>,
     planner: Option<Box<Planner>>,
+    pub(crate) memory: Option<crate::task_memory::Link>,
 }
 
 pub fn pair<'a>(
@@ -502,6 +506,9 @@ pub fn pair<'a>(
         disconnected: AtomicBool::new(false),
         observer: None,
         planner: Planner::new(opts).map(Box::new),
+        memory: opts
+            .task_memory_enabled()
+            .then(crate::task_memory::Link::default),
     };
     (
         session,
@@ -676,9 +683,13 @@ impl Session<'_> {
             Transport::Rust => FrameEncoding::NativeRaw,
             Transport::Chrome => FrameEncoding::Jpeg,
         };
-        let mut failures = 0;
+        let mut ever_delivered = false;
+        let mut failures: u32 = 0;
+        let mut outage_since: Option<tokio::time::Instant> = None;
+        let mut retry_delay = CAPTURE_RETRY_BASE;
+        let mut notified_stall = false;
         loop {
-            let start = Instant::now();
+            let start = tokio::time::Instant::now();
             let target = capture.wait_target().await?;
             let epoch = target.epoch();
             let revision = banner.revision();
@@ -690,20 +701,46 @@ impl Session<'_> {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => {
                     failures = 0;
+                    outage_since = None;
+                    retry_delay = CAPTURE_RETRY_BASE;
                     continue;
                 }
                 Err(e) => {
                     *self.freshness.delivered.lock().unwrap() = None;
                     failures += 1;
+                    let elapsed = outage_since.get_or_insert(start).elapsed();
                     eprintln!("[CAPTURE] {e:#}");
-                    if failures >= 3 {
-                        return Err(e.context("Screen capture failed three times, disconnecting"));
+                    if !ever_delivered {
+                        if failures >= 3 {
+                            return Err(
+                                e.context("Screen capture failed three times, disconnecting")
+                            );
+                        }
+                    } else if failures >= 3 && elapsed >= CAPTURE_OUTAGE_TIMEOUT {
+                        return Err(e.context(format!(
+                            "Screen capture failed {failures} times over {}s, disconnecting",
+                            elapsed.as_secs()
+                        )));
+                    } else if !notified_stall {
+                        notified_stall = true;
+                        self.notify(SessionEvent::Log(format!(
+                            "Screen capture stalled ({e}), retrying..."
+                        )));
                     }
-                    sleep(Duration::from_millis(150)).await;
+                    let delay = retry_delay;
+                    if ever_delivered {
+                        retry_delay = (retry_delay * 2).min(CAPTURE_RETRY_MAX);
+                    }
+                    tokio::select! {
+                        changed = capture.display_changed() => changed?,
+                        _ = sleep(delay) => {}
+                    }
                     continue;
                 }
             };
             failures = 0;
+            outage_since = None;
+            retry_delay = CAPTURE_RETRY_BASE;
             if capture.banner_revision() != revision {
                 continue;
             }
@@ -724,9 +761,16 @@ impl Session<'_> {
                 },
             ));
             // Dropping an obsolete or failed packet also frees the producer.
-            let _ = timeout(Duration::from_secs(4), delivered)
+            let delivered = timeout(Duration::from_secs(4), delivered)
                 .await
                 .context("Frame delivery stalled")?;
+            if delivered.is_ok() && self.freshness.fresh_epoch().is_some() {
+                ever_delivered = true;
+                if notified_stall {
+                    notified_stall = false;
+                    self.notify(SessionEvent::Log("Screen capture recovered".into()));
+                }
+            }
             tokio::select! {
                 changed = capture.display_changed() => changed?,
                 changed = banner.changed() => changed?,
@@ -735,13 +779,59 @@ impl Session<'_> {
         }
     }
 
+    // Bypass the ordinary event trace for history, which can contain old prompts.
+    async fn send_memory_replies(&self, replies: Vec<Value>) -> Result<bool> {
+        let mut sent_page = false;
+        for packet in replies {
+            sent_page |=
+                packet["kind"] == "dc_binary" || packet["event"]["type"] == "memory.history.page";
+            let revision = (packet["event"]["type"] == "memory.updated")
+                .then(|| packet["event"]["revision"].as_u64())
+                .flatten();
+            self.send(packet).await?;
+            if let Some(revision) = revision {
+                let status = format!("[Memory] Committed revision {revision}");
+                println!("{status}");
+                self.notify(SessionEvent::Log(status));
+            }
+        }
+        Ok(sent_page)
+    }
+
     async fn receive(
         &self,
         mut input: mpsc::Receiver<StampedPacket>,
         commands: mpsc::Sender<Command>,
     ) -> Result<()> {
         let mut batch_seq: u64 = 0;
-        while let Some(StampedPacket { packet, ingress }) = input.recv().await {
+        // Wait briefly for the first update on a new archive, or for the
+        // history request before sending a reconnect prompt. Keep reading
+        // the ordered channel while either one is pending.
+        let mut draft: Option<String> = None;
+        let mut sent_history_page = false;
+        let mut deadline = None;
+        loop {
+            let next = if let (Some(at), Some(link)) = (deadline, &self.memory) {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(at) => {
+                        deadline = None;
+                        if self.send_memory_replies(link.flush_initial_page().await?).await? {
+                            sent_history_page = true;
+                        }
+                        if let Some(text) = draft.take() {
+                            self.event(protocol::text_event(&text)).await?;
+                        }
+                        continue;
+                    }
+                    next = input.recv() => next,
+                }
+            } else {
+                input.recv().await
+            };
+            let Some(StampedPacket { packet, ingress }) = next else {
+                break;
+            };
             match packet["kind"].as_str().unwrap_or_default() {
                 "voice_activity" => self.touch(),
                 "ice_state" => {
@@ -836,8 +926,44 @@ impl Session<'_> {
                 "dc_recv" => {
                     let raw = packet["raw"].as_str().context("Missing channel payload")?;
                     let event: Value = serde_json::from_str(raw)?;
-                    self.trace.record("in", &event);
                     let kind = event["type"].as_str().context("Missing event type")?;
+                    if kind.starts_with("memory.")
+                        && let Some(link) = &self.memory
+                    {
+                        let requested = kind == "memory.history.request";
+                        let replies = link.receive(event).await?;
+                        if requested && replies.is_empty() {
+                            deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                        }
+                        if self.send_memory_replies(replies).await? {
+                            sent_history_page = true;
+                            deadline = None;
+                            if let Some(text) = draft.take() {
+                                self.event(protocol::text_event(&text)).await?;
+                            }
+                        }
+                        continue;
+                    }
+                    let raw = if kind == "session.created"
+                        && let Some(link) = &self.memory
+                    {
+                        link.receive(event.clone()).await?;
+                        if let Some(text) = link.take_draft() {
+                            if sent_history_page {
+                                self.event(protocol::text_event(&text)).await?;
+                            } else {
+                                draft = Some(text);
+                                deadline =
+                                    Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+                            }
+                        }
+                        // A session echo may include the snapshot from our offer.
+                        self.trace.record("in", &json!({"type":kind}));
+                        "[task memory enabled]"
+                    } else {
+                        self.trace.record("in", &event);
+                        raw
+                    };
                     if kind == "telemetry.frame" {
                         continue;
                     }
@@ -1653,6 +1779,226 @@ mod tests {
         peer.incoming
             .send(json!({"kind":"dc_recv","raw":event.to_string()}))
             .await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_memory_sends_the_prompt_once_if_history_arrives_late() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mem_dir = dir.path().join("task-memory");
+        let opts = Options::parse_from(["freefall", "--task-memory", "--prompt", "new question"]);
+        let backend = Backend::open(&opts).await?;
+        let trace = Trace::default();
+        let key = "test".to_owned();
+        {
+            let first = crate::task_memory::Link::default();
+            first
+                .prepare(mem_dir.clone(), key.clone(), json!({}))
+                .await?;
+            first
+                .receive(json!({
+                    "type": "memory.update", "update": {"base_revision":0, "update_id":"a"}
+                }))
+                .await?;
+        }
+
+        let (session, incoming, mut peer) = pair(&opts, &trace, &backend.capture);
+        let memory = session.memory.as_ref().unwrap();
+        memory
+            .prepare(mem_dir, key, backend.screen.session(&opts))
+            .await?;
+        let (tx, _rx) = mpsc::channel(2);
+        let service = async {
+            receive(&peer, json!({"type":"session.created"})).await?;
+            let Some(Packet::Json(prompt)) = peer.outgoing.recv().await else {
+                bail!("missing prompt")
+            };
+            assert_eq!(prompt["event"]["text"], "new question");
+            receive(
+                &peer,
+                json!({
+                    "type": "memory.history.request", "page_index": 0, "origin_revision": 1,
+                }),
+            )
+            .await?;
+            peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(session.receive(incoming, tx), service)
+        })
+        .await??;
+        let Packet::Json(page) = peer.outgoing.try_recv()? else {
+            bail!("missing late page")
+        };
+        assert_eq!(page["event"]["type"], "memory.history.page");
+        assert!(peer.outgoing.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_memory_session_roundtrip_over_both_transports() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mem_dir = dir.path().join("task-memory");
+        let path = dir.path().join("trace.jsonl");
+        let trace = Trace::open(Some(&path))?;
+        for (index, transport) in ["rust", "chrome"].into_iter().enumerate() {
+            let opts = Options::parse_from([
+                "freefall",
+                "--task-memory",
+                "--transport",
+                transport,
+                "--prompt",
+                "new question",
+            ]);
+            let backend = Backend::open(&opts).await?;
+            let (session, incoming, mut peer) = pair(&opts, &trace, &backend.capture);
+            let offer = session
+                .memory
+                .as_ref()
+                .unwrap()
+                .prepare(
+                    mem_dir.clone(),
+                    "test".into(),
+                    backend.screen.session(&opts),
+                )
+                .await?;
+            assert_eq!(offer["state_snapshot"]["revision"], index);
+            if index == 0 {
+                assert!(offer["input"][0]["submission_id"].is_string());
+            } else {
+                assert!(offer.get("input").is_none());
+            }
+            let (tx, mut rx) = mpsc::channel(2);
+            receive(
+                &peer,
+                json!({
+                    "type": "session.created",
+                    "session": {"state_revision":index, "state_snapshot":{"tasks":[{"title":"private"}]}}
+                }),
+            )
+            .await?;
+            if index == 0 {
+                receive(
+                    &peer,
+                    json!({
+                        "type": "memory.update",
+                        "update": {
+                            "base_revision": 0, "update_id": "a",
+                            "upsert_items": [{"id":"sealed","created":1,"ciphertext":"private"}]
+                        }
+                    }),
+                )
+                .await?;
+            } else {
+                receive(
+                    &peer,
+                    json!({
+                        "type": "memory.history.request",
+                        "page_index": 0, "origin_revision": 1, "stream": "gzip-binary-v1"
+                    }),
+                )
+                .await?;
+            }
+            peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+            session.receive(incoming, tx).await?;
+            let Packet::Json(reply) = peer.outgoing.try_recv()? else {
+                panic!("expected memory response")
+            };
+            if index == 0 {
+                assert_eq!(reply["event"]["type"], "memory.updated");
+            } else {
+                assert_eq!(reply["kind"], "dc_binary");
+                let Packet::Json(message) = peer.outgoing.try_recv()? else {
+                    panic!("expected deferred question")
+                };
+                assert_eq!(message["event"]["type"], "input.text.append");
+                assert_eq!(message["event"]["text"], "new question");
+                assert!(peer.outgoing.try_recv().is_err());
+            }
+            assert!(rx.try_recv().is_err());
+        }
+        let recorded = std::fs::read_to_string(path)?;
+        assert!(recorded.contains("session.created"));
+        assert!(!recorded.contains("private"));
+        assert!(!recorded.contains("memory.update"));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_memory_sends_prompt_immediately_if_history_preceded_session_created() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mem_dir = dir.path().join("task-memory");
+        let opts = Options::parse_from(["freefall", "--task-memory", "--prompt", "early page"]);
+        let backend = Backend::open(&opts).await?;
+        let trace = Trace::default();
+        let key = "early".to_owned();
+        {
+            let first = crate::task_memory::Link::default();
+            first
+                .prepare(mem_dir.clone(), key.clone(), json!({}))
+                .await?;
+            first
+                .receive(json!({
+                    "type": "memory.update", "update": {"base_revision": 0, "update_id": "a"}
+                }))
+                .await?;
+        }
+
+        let (session, incoming, mut peer) = pair(&opts, &trace, &backend.capture);
+        session
+            .memory
+            .as_ref()
+            .unwrap()
+            .prepare(mem_dir, key, backend.screen.session(&opts))
+            .await?;
+        let (tx, _rx) = mpsc::channel(2);
+        receive(
+            &peer,
+            json!({
+                "type": "memory.history.request", "page_index": 0, "origin_revision": 1,
+            }),
+        )
+        .await?;
+        receive(&peer, json!({"type": "session.created"})).await?;
+        peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+        session.receive(incoming, tx).await?;
+        let Packet::Json(page) = peer.outgoing.try_recv()? else {
+            bail!("missing page")
+        };
+        assert_eq!(page["event"]["type"], "memory.history.page");
+        let Packet::Json(prompt) = peer.outgoing.try_recv()? else {
+            bail!("missing prompt")
+        };
+        assert_eq!(prompt["event"]["type"], "input.text.append");
+        assert_eq!(prompt["event"]["text"], "early page");
+        assert!(peer.outgoing.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_memory_disabled_leaves_memory_events_traced_and_inert() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("trace.jsonl");
+        let trace = Trace::open(Some(&path))?;
+        let opts = Options::parse_from(["freefall"]);
+        let backend = Backend::open(&opts).await?;
+        let (session, incoming, mut peer) = pair(&opts, &trace, &backend.capture);
+        assert!(session.memory.is_none());
+        let (tx, mut rx) = mpsc::channel(2);
+        receive(&peer, json!({"type": "session.created"})).await?;
+        receive(
+            &peer,
+            json!({"type": "memory.update", "update": {"base_revision": 0, "update_id": "a"}}),
+        )
+        .await?;
+        peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+        session.receive(incoming, tx).await?;
+        assert!(peer.outgoing.try_recv().is_err());
+        assert!(rx.try_recv().is_err());
+        let recorded = std::fs::read_to_string(path)?;
+        assert!(recorded.contains("memory.update"));
         Ok(())
     }
 
@@ -3922,6 +4268,306 @@ mod tests {
                 .all(|msg| !msg.contains("ICE") && !msg.contains("TCP") && !msg.contains("--ui")),
             "healthy session must not emit ICE diagnostics: {logs:?}"
         );
+        Ok(())
+    }
+
+    async fn deliver_raw_frame(
+        requests: &mut mpsc::Receiver<crate::renderer::Request>,
+        peer: &mut Peer,
+        image: &image::RgbImage,
+    ) -> Result<()> {
+        let Some(crate::renderer::Request::RawFrame(reply)) = requests.recv().await else {
+            bail!("expected raw frame request");
+        };
+        reply.send(Ok(image.clone())).unwrap();
+        let Some(Packet::Frame(_, delivery)) = peer.outgoing.recv().await else {
+            bail!("expected video frame");
+        };
+        delivery
+            .transmit(async { Ok::<_, anyhow::Error>(()) })
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mid_session_capture_stall_retries_with_backoff_blocks_input_and_recovers() -> Result<()>
+    {
+        use crate::renderer::Request;
+        let opts = Options::parse_from(["freefall", "--fps", "10"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let plain = image::RgbImage::from_pixel(1280, 720, image::Rgb([20, 24, 32]));
+        let (renderer, mut requests) = Renderer::channel();
+        let (input_renderer, mut input_requests) = Renderer::channel();
+        let applied_clicks = Arc::new(AtomicUsize::new(0));
+        let clicks = applied_clicks.clone();
+        let input_task = tokio::spawn(async move {
+            while let Some(req) = input_requests.recv().await {
+                match req {
+                    Request::Apply(_, reply) => {
+                        clicks.fetch_add(1, Ordering::Relaxed);
+                        let _ = reply.send(Ok(crate::renderer::Applied {
+                            step: 2,
+                            cleared: false,
+                        }));
+                    }
+                    Request::Status(_, _, reply) | Request::Reset(reply) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        backend.renderer = Some(input_renderer);
+        backend.capture = Capture::new(Source::Sandbox(renderer));
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let session = session.with_observer(obs_tx);
+
+        let driver = async {
+            receive(&peer, json!({"type": "session.created"})).await?;
+            deliver_raw_frame(&mut requests, &mut peer, &plain).await?;
+
+            let mut fail_times = Vec::new();
+            for attempt in 1..=4 {
+                let Some(Request::RawFrame(reply)) = requests.recv().await else {
+                    bail!("expected retry request {attempt}");
+                };
+                fail_times.push(tokio::time::Instant::now());
+                reply
+                    .send(Err(anyhow::anyhow!("transient stall {attempt}")))
+                    .unwrap();
+                if attempt == 2 {
+                    tokio::task::yield_now().await;
+                    receive(
+                        &peer,
+                        json!({"type": "computer.commands", "updates": [
+                            {"op": "ready", "command_id": "during-stall", "command": {"type": "computer.click", "x": 310, "y": 360}}
+                        ]}),
+                    )
+                    .await?;
+                    let results = next_command_results(&mut peer).await?;
+                    assert_eq!(results[0]["command_id"], "during-stall");
+                    assert_eq!(results[0]["status"], "failed");
+                    assert_eq!(applied_clicks.load(Ordering::Relaxed), 0);
+                }
+            }
+            assert!(
+                fail_times[3].duration_since(fail_times[2])
+                    > fail_times[1].duration_since(fail_times[0]),
+                "expected exponential backoff: {fail_times:?}"
+            );
+
+            deliver_raw_frame(&mut requests, &mut peer, &plain).await?;
+            receive(
+                &peer,
+                json!({"type": "computer.commands", "updates": [
+                    {"op": "ready", "command_id": "after-recovery", "command": {"type": "computer.click", "x": 310, "y": 360}}
+                ]}),
+            )
+            .await?;
+            let results = next_command_results(&mut peer).await?;
+            assert_eq!(results[0]["command_id"], "after-recovery");
+            assert_eq!(results[0]["status"], "succeeded");
+            peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        tokio::try_join!(session.run(&mut backend, events), driver)?;
+        input_task.abort();
+        assert_eq!(backend.step, 2);
+        assert_eq!(applied_clicks.load(Ordering::Relaxed), 1);
+        let logs: Vec<String> = std::iter::from_fn(|| obs_rx.try_recv().ok())
+            .filter_map(|ev| match ev {
+                SessionEvent::Log(msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert!(logs.iter().any(|m| m.contains("Screen capture stalled")));
+        assert!(logs.iter().any(|m| m == "Screen capture recovered"));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sustained_mid_session_capture_outage_disconnects_after_grace_window() -> Result<()> {
+        use crate::renderer::Request;
+        let opts = Options::parse_from(["freefall", "--fps", "10"]);
+        let trace = Trace::default();
+        let plain = image::RgbImage::from_pixel(1280, 720, image::Rgb([20, 24, 32]));
+        let (renderer, mut requests) = Renderer::channel();
+        let capture = Capture::new(Source::Sandbox(renderer));
+        let (session, _, mut peer) = pair(&opts, &trace, &capture);
+        let frames = session.frames();
+        tokio::pin!(frames);
+
+        tokio::select! {
+            res = &mut frames => bail!("unexpected early exit: {res:?}"),
+            res = deliver_raw_frame(&mut requests, &mut peer, &plain) => res?,
+        }
+
+        let outage_start = tokio::time::Instant::now();
+        let mut failures = 0usize;
+        let err = loop {
+            tokio::select! {
+                res = &mut frames => break res.unwrap_err(),
+                req = requests.recv() => {
+                    let Some(Request::RawFrame(reply)) = req else {
+                        bail!("renderer closed");
+                    };
+                    failures += 1;
+                    reply.send(Err(anyhow::anyhow!("compositor gone"))).unwrap();
+                }
+                pkt = peer.outgoing.recv() => {
+                    if pkt.is_some() {
+                        bail!("must never send stale or placeholder frame during outage");
+                    }
+                }
+            }
+        };
+        let elapsed = outage_start.elapsed();
+        assert!(failures > 3, "expected retries past 3, got {failures}");
+        assert!(
+            elapsed >= Duration::from_secs(10) && elapsed < Duration::from_secs(15),
+            "{elapsed:?}"
+        );
+        assert!(err.to_string().contains("Screen capture failed"), "{err:#}");
+        assert_eq!(err.root_cause().to_string(), "compositor gone");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fake_slow_grim_survives_slow_all_monitor_capture_and_transient_errors() -> Result<()> {
+        use crate::input_fixture::isolated_on;
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        isolated_on(
+            "session::tests::fake_slow_grim_survives_slow_all_monitor_capture_and_transient_errors",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            async {
+                fs::write(
+                    "monitors",
+                    json!([
+                        {"focused":true,"name":"DP-1","width":1920,"height":1080,"scale":1.0,"x":0,"y":0},
+                        {"focused":false,"name":"DP-2","width":1920,"height":1080,"scale":1.0,"x":1920,"y":0}
+                    ])
+                    .to_string(),
+                )?;
+                image::RgbImage::from_pixel(2560, 720, image::Rgb([40, 120, 220]))
+                    .save("all.jpg")?;
+                fs::write(
+                    "grim",
+                    "#!/bin/sh\nn=0\ntest -f grim-count && read -r n < grim-count\nn=$((n + 1))\necho \"$n\" > grim-count\ncase \"$n\" in\n    1) exec \"$CAT\" all.jpg ;;\n    2) \"$SLEEP\" 1.7 && exec \"$CAT\" all.jpg ;;\n    3|4|5) exit 1 ;;\n    *) exec \"$CAT\" all.jpg ;;\nesac\n",
+                )?;
+                fs::set_permissions("grim", fs::Permissions::from_mode(0o700))?;
+
+                let opts = Options::parse_from([
+                    "freefall",
+                    "--mode",
+                    "linux",
+                    "--no-overlay",
+                    "--no-hyprland-bindings",
+                    "--fps",
+                    "10",
+                    "--monitors",
+                    "all",
+                ]);
+                let trace = Trace::default();
+                let mut backend = Backend::open(&opts).await?;
+                let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+                let driver = async {
+                    receive(&peer, json!({"type": "session.created"})).await?;
+                    for _ in 0..3 {
+                        let Some(Packet::Frame(_, delivery)) = peer.outgoing.recv().await else {
+                            bail!("expected video frame");
+                        };
+                        delivery
+                            .transmit(async { Ok::<_, anyhow::Error>(()) })
+                            .await?;
+                    }
+                    peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+                    Ok::<(), anyhow::Error>(())
+                };
+                timeout(Duration::from_secs(10), async {
+                    tokio::try_join!(session.run(&mut backend, events), driver)
+                })
+                .await??;
+                assert!(fs::read_to_string("grim-count")?.trim().parse::<u32>()? >= 6);
+                Ok(())
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn ios_text_view_reports_command_results_and_forwards_replies() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--mode", "ios", "--ios-view", "text"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (observer_tx, mut observer_rx) = mpsc::unbounded_channel();
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let session = session.with_observer(observer_tx);
+        session.freshness.record_delivery(0);
+
+        let (tx, rx) = mpsc::channel(4);
+        receive(&peer, json!({"type": "session.created"})).await?;
+        receive(
+            &peer,
+            json!({
+                "type": "computer.commands",
+                "updates": [
+                    {"op": "ready", "command_id": "reply", "command": {"type": "computer.ink", "tool": "text1", "text": "Settings is open", "points": [[10, 10]]}},
+                    {"op": "ready", "command_id": "reply", "command": {"type": "computer.ink", "tool": "text1", "text": "duplicate", "points": [[10, 10]]}},
+                    {"op": "ready", "command_id": "pen", "command": {"type": "computer.ink", "tool": "pen", "points": [[10, 10], [50, 50]]}},
+                    {"op": "ready", "command_id": "empty", "command": {"type": "computer.ink", "tool": "text1", "text": "  ", "points": [[10, 10]]}},
+                    {"op": "ready", "command_id": "clear", "command": {"type": "annotations.clear"}}
+                ]
+            }),
+        )
+        .await?;
+        peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+
+        session.receive(events, tx).await?;
+        session.commands(&mut backend, rx, false).await?;
+
+        let Packet::Json(packet) = peer.outgoing.try_recv()? else {
+            panic!("expected computer.command.results");
+        };
+        let results = packet["event"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+        let summary: Vec<_> = results
+            .iter()
+            .map(|r| {
+                (
+                    r["command_id"].as_str().unwrap(),
+                    r["status"].as_str().unwrap(),
+                    r["code"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("reply", "succeeded", None),
+                ("pen", "failed", Some("execution_failed")),
+                ("empty", "failed", Some("execution_failed")),
+                ("clear", "succeeded", None),
+            ]
+        );
+        let mut prev_ts = 0u64;
+        for r in results {
+            let ts = r["timestamp"]
+                .as_u64()
+                .expect("monotonic microsecond timestamp");
+            assert!(ts >= prev_ts);
+            prev_ts = ts;
+        }
+
+        let mut replies = Vec::new();
+        while let Ok(ev) = observer_rx.try_recv() {
+            if let SessionEvent::Reply(text) = ev {
+                replies.push(text);
+            }
+        }
+        assert_eq!(replies, vec!["Settings is open"]);
         Ok(())
     }
 }

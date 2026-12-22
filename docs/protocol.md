@@ -47,7 +47,7 @@ The 16 KiB budget applies only to the shortcut list and is set by Freefall. In o
 | --- | --- |
 | Video | Send-only H.264 at 90 kHz, packetization mode 1. The native worker encodes with OpenH264. Chrome uses a canvas stream. |
 | Audio | Send/receive Opus negotiated as `opus/48000/2`. The Rust source sends 20 ms frames from mono PCM, an input WAV or silence. With both desktop inputs enabled (Linux or Windows) it also offers a send-only `system-audio` track. |
-| Commands | A pre-negotiated ordered SCTP channel with ID 0 and an empty label, matching `transport.dcid`. Messages are UTF-8 JSON. |
+| Commands | A pre-negotiated ordered SCTP channel with ID 0 and an empty label, matching `transport.dcid`. Messages use UTF-8 JSON except for binary history pages when task memory is enabled. |
 
 In a live test the server answered `sendrecv` for the primary audio section and `inactive` for the second. In that case Freefall selects a single source per frame. It buffers 100 ms of microphone audio to preserve speech onset and holds microphone priority for 400 ms after the last positive detection. Detection runs locally on the microphone only.
 
@@ -56,6 +56,20 @@ A remote audio track and `sendrecv` SDP do not establish that speech was sent. T
 The service can send `session.created` immediately after its side of the SCTP association is up, in the same burst as the end of the handshake. webrtc-rs 0.17 could deliver that message before the worker had opened its pre-negotiated channel, which required a private SCTP patch. webrtc-rs 0.21 opens negotiated channels when the association comes up and holds data received with the handshake until then. A regression test in `src/bin/freefall-rtc/main.rs` exchanges datagrams in memory between two sans-IO peers. In both SCTP roles, the simulated service sends `session.created` when its channel opens and the worker's channel must receive it.
 
 Answers can list passive ICE-TCP candidates (RFC 6544) alongside UDP. The native worker binds UDP sockets and TCP listeners on every interface and dials passive TCP candidates from the non-trickle answer. It can therefore connect when only the service's TCP candidates are reachable, as Chromium does. A loopback test strips the worker's own candidates from the offer and answers with TCP candidates only.
+
+## Task history on reconnect
+
+With `task_memory = true` in `config.toml` or `--task-memory` (overridable with `--no-task-memory`), the Rust controller adds `history` and `state_snapshot` to the offer. The snapshot contains the committed revision, task and file records and the next task ID. Skydive requests the items separately. Freefall never turns a saved item into a local command.
+
+In a Windows sandbox test with the native peer, the first process asked Skydive to remember a made-up label. A second process supplied the snapshot, answered a history request and got the label back without repeating it in the question. Two earlier attempts with the old history ID and `resume: true` got no reply. The successful run changed both the ID and the resume flag. It did not isolate which field mattered or whether the snapshot alone would have been enough.
+
+Once all tasks finish, Freefall uses a new history ID and keeps the last revision. It tries the previous ID with `resume: true` only for active or queued work. That path and voice recall have no live verification yet. On reconnect, a new initial prompt goes out once via `input.text.append` after the first history page or 1.5 seconds after `session.created`, whichever comes first. A fresh archive uses the usual offer input.
+
+- **Updates.** The controller checks `base_revision`, applies the task, file and item changes to a copy, then atomically replaces the archive before sending `memory.updated`. For the last 128 updates it can acknowledge an identical retry without applying it twice. Reusing an ID with different contents ends the session. A chunked update must arrive in order.
+- **Pages.** A `memory.history.request` selects up to 200 items, newest first with ties ordered by ID. Page 0 pins the view for subsequent pages (and refreshes it if a new page 0 requests the current revision). On an empty archive, Freefall waits up to three seconds for the first update before answering. For `gzip-binary-v1`, each binary frame starts with the origin revision and page index (two big-endian u64s), then the chunk index and count (two big-endian u32s), then up to 32 KiB of the compressed JSON array. The JSON fallback uses base64 chunks.
+- **Limits.** The archive holds up to 10,000 items and 32 MiB. Updates and snapshots are capped at 7 MiB and the session JSON at 8 MiB. The client cannot serve arbitrary past revisions. It answers attachment requests with `memory.attachment.unavailable` and never opens a file named by a remote ID.
+
+The framing and write ordering follow [Ripcord's protocol notes](https://github.com/INotSleep/ripcord/blob/043cb701d5f51f2783c6d9d141ed0ddc6dbfe532/docs/PROTOCOL.md#5-client-side-memory) ([license](ripcord-LICENSE.txt)). See also [Skydive Android's update handling](https://github.com/Whom001x/Skydive-Android/blob/b185fe747b208b71162f83394586e7ce83457cb3/app/src/main/java/app/skydive/companion/SessionMemory.kt) ([license](skydive-android-LICENSE.txt)) and [the Python client's session fields](https://github.com/kevinjosethomas/skydive/blob/acd4b1be48eaf07b4cf936ea621e6864f4946ad3/docs/API.md#desktop-session-fields).
 
 ## Input and visual replies
 

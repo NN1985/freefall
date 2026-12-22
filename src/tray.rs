@@ -478,21 +478,28 @@ mod linux_impl {
             self.online.load(Ordering::Acquire)
         }
 
+        pub(super) fn run_shutdown_future<F>(runtime: &Handle, fut: F)
+        where
+            F: std::future::Future<Output = ()> + Send + 'static,
+        {
+            if Handle::try_current().is_ok() {
+                runtime.spawn(fut);
+            } else {
+                // The timeout needs the runtime's timer, so create it inside the runtime.
+                runtime.block_on(async move {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), fut).await;
+                });
+            }
+        }
+
         pub(super) fn shutdown(&mut self) {
             self.shutdown_requested.store(true, Ordering::Release);
             self.online.store(false, Ordering::Release);
             let handle = self.handle.lock().unwrap().take();
             if let Some(handle) = handle {
-                if Handle::try_current().is_ok() {
-                    self.runtime.spawn(async move {
-                        handle.shutdown().await;
-                    });
-                } else {
-                    let _ = self.runtime.block_on(tokio::time::timeout(
-                        Duration::from_millis(500),
-                        handle.shutdown(),
-                    ));
-                }
+                Self::run_shutdown_future(&self.runtime, async move {
+                    handle.shutdown().await;
+                });
             }
         }
     }
@@ -966,5 +973,26 @@ mod tests {
         assert!(!tray.is_available());
         tray.update(TrayState::default());
         tray.shutdown();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_shutdown_timeout_runs_inside_runtime_from_external_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .expect("build runtime");
+        let handle = rt.handle().clone();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_clone = Arc::clone(&ran);
+        std::thread::spawn(move || {
+            linux_impl::LinuxTray::run_shutdown_future(&handle, async move {
+                ran_clone.store(true, std::sync::atomic::Ordering::Release);
+            });
+        })
+        .join()
+        .expect("shutdown from non-tokio thread must not panic");
+        assert!(ran.load(std::sync::atomic::Ordering::Acquire));
     }
 }
