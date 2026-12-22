@@ -3942,11 +3942,8 @@ fn should_emit_bar_input(
 struct BarApp {
     state: BarState,
     palette: Palette,
-    #[allow(dead_code)]
     wordmark_light: egui::TextureHandle,
-    #[allow(dead_code)]
     wordmark_dark: egui::TextureHandle,
-    #[allow(dead_code)]
     mark: egui::TextureHandle,
     actions: mpsc::UnboundedSender<BarAction>,
     events: mpsc::UnboundedReceiver<BarEvent>,
@@ -4027,7 +4024,6 @@ impl BarApp {
         }
     }
 
-    #[allow(dead_code)]
     fn active_wordmark(&self) -> &egui::TextureHandle {
         if self.palette.dark {
             &self.wordmark_dark
@@ -4422,8 +4418,17 @@ impl BarApp {
         ui.horizontal(|ui| {
             ui.set_min_height(ButtonSpec::CLOSE.height);
             ui.spacing_mut().item_spacing.x = 2.0;
-            let grip = drag_grip(ui, &p);
-            self.start_bar_drag(&grip);
+            ui.add_space(4.0);
+            let mark = ui
+                .add(
+                    egui::Image::new(&self.mark)
+                        .fit_to_exact_size(Vec2::splat(22.0))
+                        .alt_text("Freefall")
+                        .sense(Sense::drag()),
+                )
+                .on_hover_cursor(egui::CursorIcon::Grab)
+                .on_hover_text("Drag to move");
+            self.start_bar_drag(&mark);
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let tint = if self.state.session_context_dirty() {
                     p.warning_tint()
@@ -4981,8 +4986,16 @@ impl BarApp {
         let p = self.palette;
         let header = ui.horizontal(|ui| {
             ui.set_min_height(ButtonSpec::ACTION.height);
-            let grip = drag_grip(ui, &p);
-            self.start_bar_drag(&grip);
+            let wordmark = ui
+                .add(
+                    egui::Image::new(self.active_wordmark())
+                        .max_height(25.0)
+                        .alt_text("Freefall")
+                        .sense(Sense::drag()),
+                )
+                .on_hover_cursor(egui::CursorIcon::Grab)
+                .on_hover_text("Drag to move");
+            self.start_bar_drag(&wordmark);
             let mode_resp = ui.label(RichText::new(self.mode_badge()).size(12.0).color(p.muted));
             let mut drag_left = mode_resp.rect.right();
             if self.state.has_session_context() || self.state.session_context_dirty() {
@@ -7205,6 +7218,34 @@ impl BarApp {
         }
     }
 
+    fn target_bar_width(&self) -> f32 {
+        if self.state.expanded {
+            expanded_bar_width(self.state.base_opts.mode)
+        } else if self.prompt_open
+            || self.state.pending_confirm.is_some()
+            || self
+                .state
+                .planner_status
+                .as_ref()
+                .is_some_and(|s| s.awaiting_reply)
+            || self.state.sign_in.is_visible()
+        {
+            BAR_WIDTH_COLLAPSED
+        } else {
+            let mut compact = BAR_WIDTH_COMPACT;
+            if self.state.live_overlay.is_some() {
+                compact += ButtonSpec::CLOSE.min_width + 6.0;
+            }
+            if self.state.connection == ConnectionState::Disconnected
+                && !self.state.sign_in.is_in_progress()
+                && self.state.needs_sign_in()
+            {
+                compact += ButtonSpec::ACTION.min_width - ButtonSpec::CLOSE.min_width;
+            }
+            compact
+        }
+    }
+
     fn step_mic_smoother(&mut self, now: Instant) -> bool {
         let mic_target = if self.state.mic_wave_active() {
             self.state.mic_level
@@ -7847,28 +7888,6 @@ fn toggle_chip(
     }
 }
 
-/// Six-dot handle that replaces the brand mark as the place to drag the bar from.
-fn drag_grip(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(22.0, 32.0), Sense::drag());
-    if ui.is_rect_visible(rect) {
-        let color = if response.hovered() || response.dragged() {
-            p.muted
-        } else {
-            p.faint
-        };
-        let painter = ui.painter();
-        for col in [-3.0, 3.0] {
-            for row in [-5.0, 0.0, 5.0] {
-                painter.circle_filled(rect.center() + Vec2::new(col, row), 1.3, color);
-            }
-        }
-    }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, "Drag to move"));
-    response
-        .on_hover_cursor(egui::CursorIcon::Grab)
-        .on_hover_text("Drag to move")
-}
-
 fn action_button(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -8409,25 +8428,7 @@ impl eframe::App for BarApp {
             })
             .inner;
 
-        let width = if expanded {
-            expanded_bar_width(self.state.base_opts.mode)
-        } else if self.prompt_open
-            || self.state.pending_confirm.is_some()
-            || self
-                .state
-                .planner_status
-                .as_ref()
-                .is_some_and(|s| s.awaiting_reply)
-            || self.state.sign_in.is_visible()
-        {
-            BAR_WIDTH_COLLAPSED
-        } else {
-            let mut compact = BAR_WIDTH_COMPACT;
-            if self.state.live_overlay.is_some() {
-                compact += ButtonSpec::CLOSE.min_width + 6.0;
-            }
-            compact
-        };
+        let width = self.target_bar_width();
         self.fit_size(&ctx, width, content_height + chrome_height);
         self.sync_tray();
     }
@@ -12043,5 +12044,91 @@ mod tests {
         assert!(!app.step_mic_smoother(t0 + Duration::from_millis(66)));
         app.state.live_mic = Some(true);
         assert!(app.step_mic_smoother(t0 + Duration::from_millis(99)));
+    }
+
+    #[test]
+    fn collapsed_prompt_fits_hint_in_all_states() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let hint = "Ask Skydive…";
+        let hint_width = ctx.fonts_mut(|f| {
+            f.layout_no_wrap(hint.to_owned(), FontId::proportional(14.5), Color32::WHITE)
+                .size()
+                .x
+        });
+
+        type Setup = fn(&mut BarApp);
+        let cases: [(&str, Setup); 3] = [
+            ("idle", |app| {
+                app.state.auth_status = AuthStatus::SignedIn(AccountSummary {
+                    source: AuthSource::FreefallAuth(PathBuf::from("/tmp/auth.json")),
+                    email: Some("ivan@example.com".into()),
+                    plan: Some("pro".into()),
+                    account_id: Some("acct_1".into()),
+                    can_sign_out: true,
+                    needs_refresh: false,
+                    expired: false,
+                });
+            }),
+            ("live_with_eye", |app| {
+                app.state.auth_status = AuthStatus::SignedIn(AccountSummary {
+                    source: AuthSource::FreefallAuth(PathBuf::from("/tmp/auth.json")),
+                    email: Some("ivan@example.com".into()),
+                    plan: Some("pro".into()),
+                    account_id: Some("acct_1".into()),
+                    can_sign_out: true,
+                    needs_refresh: false,
+                    expired: false,
+                });
+                app.state.connection = ConnectionState::Connected;
+                app.state.live_mic = Some(true);
+                app.state.live_overlay = Some(true);
+            }),
+            ("signed_out", |app| {
+                app.state.auth_status = AuthStatus::SignedOut { reason: None };
+            }),
+        ];
+
+        let now = Instant::now();
+        for (name, setup) in cases {
+            let opts = Options::parse_from(["freefall", "--bar", "--bar-theme", "dark"]);
+            let (mut app, _rx) = test_bar_app(&ctx, opts);
+            configure_visuals(&ctx, &app.palette);
+            setup(&mut app);
+            let width = app.target_bar_width();
+            let mut prompt_text_width = 0.0f32;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(width, 64.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let frame = Frame::new()
+                        .fill(app.palette.panel)
+                        .stroke(Stroke::new(1.0, app.palette.border))
+                        .corner_radius(CornerRadius::same(PILL_RADIUS))
+                        .inner_margin(Margin::symmetric(8, 8));
+                    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                        app.collapsed_ui(ui, &ctx, now);
+                    });
+                },
+            );
+            for clipped in &out.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape
+                    && text.galley.job.text == hint
+                {
+                    let inner = clipped.clip_rect.width();
+                    prompt_text_width = prompt_text_width.max(inner);
+                }
+            }
+            out.textures_delta.clear();
+            assert!(
+                prompt_text_width >= hint_width,
+                "collapsed prompt in {name} state ({width}px) only left {prompt_text_width}px for hint ({hint_width}px)"
+            );
+        }
     }
 }

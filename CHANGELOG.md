@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Restyled the floating desktop control bar with a neutral monochrome light/dark capsule design while keeping the Freefall mark and wordmark in brand colors, icon-only session and send buttons, animated microphone level bars, switch toggles, underlined Settings tabs with segmented controls, and automatic compositor resize retries.
+
 ## [0.14.0]
 
 ### Added
