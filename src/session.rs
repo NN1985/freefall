@@ -4190,4 +4190,78 @@ mod tests {
             },
         )
     }
+
+    #[tokio::test]
+    async fn ios_text_view_reports_command_results_and_forwards_replies() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--mode", "ios", "--ios-view", "text"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (observer_tx, mut observer_rx) = mpsc::unbounded_channel();
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let session = session.with_observer(observer_tx);
+        session.freshness.record_delivery(0);
+
+        let (tx, rx) = mpsc::channel(4);
+        receive(&peer, json!({"type": "session.created"})).await?;
+        receive(
+            &peer,
+            json!({
+                "type": "computer.commands",
+                "updates": [
+                    {"op": "ready", "command_id": "reply", "command": {"type": "computer.ink", "tool": "text1", "text": "Settings is open", "points": [[10, 10]]}},
+                    {"op": "ready", "command_id": "reply", "command": {"type": "computer.ink", "tool": "text1", "text": "duplicate", "points": [[10, 10]]}},
+                    {"op": "ready", "command_id": "pen", "command": {"type": "computer.ink", "tool": "pen", "points": [[10, 10], [50, 50]]}},
+                    {"op": "ready", "command_id": "empty", "command": {"type": "computer.ink", "tool": "text1", "text": "  ", "points": [[10, 10]]}},
+                    {"op": "ready", "command_id": "clear", "command": {"type": "annotations.clear"}}
+                ]
+            }),
+        )
+        .await?;
+        peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+
+        session.receive(events, tx).await?;
+        session.commands(&mut backend, rx, false).await?;
+
+        let Packet::Json(packet) = peer.outgoing.try_recv()? else {
+            panic!("expected computer.command.results");
+        };
+        let results = packet["event"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+        let summary: Vec<_> = results
+            .iter()
+            .map(|r| {
+                (
+                    r["command_id"].as_str().unwrap(),
+                    r["status"].as_str().unwrap(),
+                    r["code"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("reply", "succeeded", None),
+                ("pen", "failed", Some("execution_failed")),
+                ("empty", "failed", Some("execution_failed")),
+                ("clear", "succeeded", None),
+            ]
+        );
+        let mut prev_ts = 0u64;
+        for r in results {
+            let ts = r["timestamp"]
+                .as_u64()
+                .expect("monotonic microsecond timestamp");
+            assert!(ts >= prev_ts);
+            prev_ts = ts;
+        }
+
+        let mut replies = Vec::new();
+        while let Ok(ev) = observer_rx.try_recv() {
+            if let SessionEvent::Reply(text) = ev {
+                replies.push(text);
+            }
+        }
+        assert_eq!(replies, vec!["Settings is open"]);
+        Ok(())
+    }
 }

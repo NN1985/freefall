@@ -38,7 +38,7 @@ use crate::{
     },
     demo,
     ink::Tone,
-    options::{BarTheme, Mode, Monitors, Options, PortalInputMode, Transport, WakeConfig},
+    options::{BarTheme, IosView, Mode, Monitors, Options, PortalInputMode, Transport, WakeConfig},
     protocol::{ProbeReport, ProbeSeverity, Screen, Trace},
     renderer::Renderer,
     session::{ConfirmRequest, ConnectionState, ControlCommand, PlannerStatus, SessionEvent},
@@ -780,6 +780,7 @@ pub struct SettingsEditor {
     pub typewriter: Option<bool>,
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
+    pub ios_view: IosView,
     pub monitors: Monitors,
     pub context: String,
     pub mic: bool,
@@ -843,6 +844,7 @@ impl SettingsEditor {
             typewriter: cfg.typewriter,
             hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
             portal_input: cfg.portal_input.unwrap_or_default(),
+            ios_view: cfg.ios_view.unwrap_or_default(),
             monitors: cfg.monitors.clone().unwrap_or_default(),
             context: cfg.context.clone().unwrap_or_default(),
             mic: cfg.mic.unwrap_or(crate::config::DEFAULT_MIC),
@@ -982,6 +984,7 @@ impl SettingsEditor {
             rtc_http_proxy: base.rtc_http_proxy.clone(),
             ios_wda_url: base.ios_wda_url.clone(),
             ios_mjpeg_url: base.ios_mjpeg_url.clone(),
+            ios_view: merge_setting(base.ios_view, self.ios_view, IosView::default()),
             actions: self.actions.clone(),
         };
         cfg.validate()?;
@@ -1402,7 +1405,7 @@ impl BarState {
         let mic = opts.mic();
         let system_audio = opts.system_audio();
         let wake_word = opts.wake_word_enabled();
-        let overlay = opts.overlay() && !opts.mode.is_mobile();
+        let overlay = opts.overlay() && opts.mode != Mode::Android;
         let hyprland_bindings = opts.share_hyprland_bindings();
         let monitors = opts.monitors();
         let prompt_draft = opts.prompt().to_owned();
@@ -1464,7 +1467,7 @@ impl BarState {
         if self.is_active() {
             return None;
         }
-        let preserve_overlay = self.base_opts.mode.is_mobile();
+        let preserve_overlay = self.base_opts.mode == Mode::Android;
         let preserve_audio = self.base_opts.transport() == Transport::Chrome;
         let s = &mut self.settings;
         let previous = (s.mic, s.wake_enabled, s.overlay, s.monitors.clone());
@@ -1492,7 +1495,7 @@ impl BarState {
         let prev_text_only = self.base_opts.planner_text_only();
         let prev_mic = self.base_opts.mic();
         let prev_system_audio = self.base_opts.system_audio();
-        let prev_overlay = self.base_opts.overlay() && !self.base_opts.mode.is_mobile();
+        let prev_overlay = self.base_opts.overlay() && self.base_opts.mode != Mode::Android;
         let prev_hyprland_bindings = self.base_opts.share_hyprland_bindings();
         let prev_monitors = self.base_opts.monitors();
         let mut prev_wake = self.base_opts.wake_config();
@@ -1503,7 +1506,7 @@ impl BarState {
 
         let new_mic = self.base_opts.mic();
         let new_system_audio = self.base_opts.system_audio();
-        let new_overlay = self.base_opts.overlay() && !self.base_opts.mode.is_mobile();
+        let new_overlay = self.base_opts.overlay() && self.base_opts.mode != Mode::Android;
         let new_hyprland_bindings = self.base_opts.share_hyprland_bindings();
         let new_monitors = self.base_opts.monitors();
         let new_wake = self.base_opts.wake_config();
@@ -1610,6 +1613,11 @@ impl BarState {
     /// Whether live overlay ink is currently visible (`true` when no live overlay is active).
     pub fn overlay_visible(&self) -> bool {
         self.live_overlay.unwrap_or(true)
+    }
+
+    /// Whether the Test overlay control can draw in the current mode and connection state.
+    pub fn can_test_overlay(&self) -> bool {
+        self.overlay && (self.base_opts.mode != Mode::Ios || self.live_overlay.is_some())
     }
 
     /// Toggle local overlay ink visibility without erasing drawings when a desktop overlay is live.
@@ -2766,7 +2774,7 @@ impl DriverPrefs {
     fn from_options(opts: &Options) -> Self {
         Self {
             system_audio: opts.system_audio(),
-            overlay: opts.overlay() && !opts.mode.is_mobile(),
+            overlay: opts.overlay() && opts.mode != Mode::Android,
             hyprland_bindings: opts.share_hyprland_bindings(),
             monitors: opts.monitors(),
             session_context: opts.session_context().map(ToOwned::to_owned),
@@ -2880,7 +2888,8 @@ fn start_session(
             }
         };
         let has_desktop_overlay = backend.renderer.is_some()
-            && !matches!(session_opts.mode, Mode::Sandbox | Mode::Android | Mode::Ios);
+            && !matches!(session_opts.mode, Mode::Sandbox | Mode::Android)
+            && !session_opts.ios_text_only();
         emit(
             &events_clone,
             &repaint_clone,
@@ -3392,7 +3401,7 @@ fn spawn_driver(
                         BarAction::ApplyConfig(cfg) => {
                             let prev_text_only = base_opts.planner_text_only();
                             let prev_overlay =
-                                base_opts.overlay() && !base_opts.mode.is_mobile();
+                                base_opts.overlay() && base_opts.mode != Mode::Android;
                             let prev_system_audio = base_opts.system_audio();
                             let prev_hyprland_bindings = base_opts.share_hyprland_bindings();
                             let prev_monitors = base_opts.monitors();
@@ -3441,7 +3450,7 @@ fn spawn_driver(
                             }
 
                             let new_overlay =
-                                base_opts.overlay() && !base_opts.mode.is_mobile();
+                                base_opts.overlay() && base_opts.mode != Mode::Android;
                             let new_system_audio = base_opts.system_audio();
                             let new_hyprland_bindings = base_opts.share_hyprland_bindings();
                             let new_monitors = base_opts.monitors();
@@ -5061,7 +5070,7 @@ impl BarApp {
                 self.dispatch(action);
             }
 
-            let overlay_supported = !self.state.base_opts.mode.is_mobile();
+            let overlay_supported = self.state.base_opts.mode != Mode::Android;
             let actions = self.state.base_opts.has_local_actions() && self.state.overlay;
             let overlay_btn = toggle_chip(
                 ui,
@@ -5071,7 +5080,9 @@ impl BarApp {
                 !session_running && overlay_supported,
                 false,
             )
-            .on_hover_text(if actions {
+            .on_hover_text(if self.state.base_opts.mode == Mode::Ios {
+                "Show Skydive's drawings and replies on this computer"
+            } else if actions {
                 "Click-through desktop ink overlay and configured @ff actions"
             } else {
                 "Click-through desktop ink overlay"
@@ -5132,18 +5143,25 @@ impl BarApp {
                     self.dispatch(BarAction::ClearOverlay);
                 }
 
+                let can_test = self.state.can_test_overlay();
                 let test = action_button(
                     ui,
                     &p,
                     "Test overlay",
                     p.accent_tint(),
-                    self.state.overlay,
+                    can_test,
                     ButtonSpec::CHIP,
                 );
-                if test
-                    .on_hover_text("Draw a local sample click-through ink box & label")
-                    .clicked()
-                {
+                let test_hint = if self.state.base_opts.mode == Mode::Ios {
+                    if can_test {
+                        "Draw a sample box and label on the active phone mirror window"
+                    } else {
+                        "Connect with Phone replies set to window to test drawings"
+                    }
+                } else {
+                    "Draw a local sample click-through ink box & label"
+                };
+                if test.on_hover_text(test_hint).clicked() {
                     self.dispatch(BarAction::TestOverlay {
                         overlay: self.state.overlay,
                     });
@@ -5979,6 +5997,38 @@ impl BarApp {
                     ("Show reply text one character at a time.", p.muted)
                 };
                 ui.label(RichText::new(hint).size(11.5).color(color));
+            });
+        }
+
+        if self.state.base_opts.mode == Mode::Ios {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Phone replies").size(12.0).color(p.muted));
+                for (view, label, hint) in [
+                    (
+                        IosView::Window,
+                        "window",
+                        "Draw over a live view of the phone",
+                    ),
+                    (
+                        IosView::Text,
+                        "text",
+                        "Show written replies in this bar, without drawings",
+                    ),
+                ] {
+                    let tint = if s.ios_view == view {
+                        p.accent_tint()
+                    } else {
+                        p.off_tint()
+                    };
+                    if button(ui, label, tint, Lead::None, true, ButtonSpec::CHIP)
+                        .on_hover_text(hint)
+                        .clicked()
+                        && s.ios_view != view
+                    {
+                        s.ios_view = view;
+                        *save_immediate = true;
+                    }
+                }
             });
         }
 
@@ -11530,6 +11580,68 @@ mod tests {
             .expect("ready-to-exit should request shutdown");
         assert!(exit.quit);
         assert_eq!(exit.action, Some(BarAction::Shutdown));
+        Ok(())
+    }
+
+    #[test]
+    fn ios_bar_views_persist_settings_and_gate_overlay_controls() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("freefall").join("config.toml");
+
+        let mut opts = Options::parse_from(["freefall", "--bar", "--mode", "ios", "--no-mic"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+        assert!(state.overlay);
+        assert_eq!(state.settings.ios_view, IosView::Window);
+        assert!(!state.can_test_overlay());
+
+        // Switching Phone replies to text saves config.toml and updates session options.
+        state.settings.ios_view = IosView::Text;
+        let saved = state.settings.save_now().expect("save ios_view = text");
+        assert_eq!(saved.ios_view, Some(IosView::Text));
+        state.apply_saved_config(&saved);
+        assert!(state.session_options(None).ios_text_only());
+        assert_eq!(
+            ConfigFile::load_from_path(&config_path)?.ios_view,
+            Some(IosView::Text)
+        );
+
+        // Text-only sessions keep LiveOverlay absent and forward replies to status and logs.
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_bar_event(BarEvent::LiveOverlay(None));
+        assert!(!state.can_test_overlay());
+        assert_eq!(state.toggle_overlay_visibility(), None);
+        state.apply_event(SessionEvent::Reply("Battery is at 82%.".into()));
+        assert_eq!(state.status_line, "Battery is at 82%.");
+        assert!(state.logs.iter().any(|e| e.text == "Battery is at 82%."));
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+
+        // Switching back to window persists and enables Hide ink + Test overlay when connected.
+        state.settings.ios_view = IosView::Window;
+        let saved = state.settings.save_now().expect("save ios_view = window");
+        assert_eq!(saved.ios_view, Some(IosView::Window));
+        state.apply_saved_config(&saved);
+        assert!(!state.session_options(None).ios_text_only());
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_bar_event(BarEvent::LiveOverlay(Some(true)));
+        assert!(state.can_test_overlay());
+        assert_eq!(
+            state.toggle_overlay_visibility(),
+            Some(BarAction::SetOverlayVisible(false))
+        );
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+
+        // Saving bar defaults in iOS mode persists the Overlay toggle (unlike Android).
+        state.overlay = false;
+        let saved = state.save_bar_defaults().expect("save ios bar defaults");
+        assert_eq!(saved.overlay, Some(false));
+
+        // Explicit --ios-view CLI flag keeps precedence over config.toml and is surfaced.
+        let mut cli =
+            Options::parse_from(["freefall", "--bar", "--mode", "ios", "--ios-view", "text"]);
+        cli.load_session_config_in(Some(dir.path()))?;
+        assert_eq!(cli.ios_view(), IosView::Text);
+        assert!(cli.cli_config_override_flags().contains(&"--ios-view"));
         Ok(())
     }
 }
