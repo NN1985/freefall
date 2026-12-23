@@ -228,8 +228,9 @@ function closeSession(s, reason, tone = '') {
   el('unmuteBtn').style.display = 'none';
   el('audioStats').textContent = 'idle';
   updateControls();
-  status(reason === 'Disconnected' ? '' : reason, tone);
-  drawPlaceholder(reason);
+  if (s.startupError) status(s.startupError, 'error');
+  else status(reason === 'Disconnected' ? '' : reason, tone);
+  drawPlaceholder(s.startupError || reason);
 }
 
 function send(s, event) {
@@ -277,7 +278,11 @@ function receive(s, data) {
   } else if (event.type === 'computer.safety.finished') {
     status(event.outcome, event.outcome === 'blocked' ? 'error' : '');
   } else if (event.type === 'error') {
-    status(event.error?.message || 'Service error', 'error');
+    const detail = [event.error?.message, event.error?.code]
+      .find(value => typeof value === 'string' && value.trim());
+    const message = detail?.trim().slice(0, 500) || 'Service error';
+    if (!s.ready) s.startupError ??= message;
+    status(message, 'error');
   } else if (event.type === 'session.closed') {
     closeSession(s, 'Session closed', 'warn');
   }

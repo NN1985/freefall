@@ -211,14 +211,35 @@ fn format_endpoint_error(creds: &Credentials, status: StatusCode, body: &str) ->
     if redacted.is_empty() {
         return format!("HTTP {status}");
     }
+    format!("HTTP {status}: {}", error_snippet(redacted))
+}
+
+fn error_snippet(text: String) -> String {
     const MAX_LEN: usize = 200;
-    let snippet = if redacted.chars().count() > MAX_LEN {
-        let truncated: String = redacted.chars().take(MAX_LEN).collect();
-        format!("{truncated}...")
+    if let Some((end, _)) = text.char_indices().nth(MAX_LEN) {
+        format!("{}...", &text[..end])
     } else {
-        redacted
+        text
+    }
+}
+
+pub(crate) fn startup_error(error: &Value) -> String {
+    let field = |key: &str| {
+        error[key]
+            .as_str()
+            .map(crate::backend::capture::sanitize_banner_text)
+            .filter(|text| !text.is_empty())
+            .map(error_snippet)
     };
-    format!("HTTP {status}: {snippet}")
+    let mut summary = match field("message") {
+        Some(message) => format!("Skydive: {message}"),
+        None => "Skydive rejected the session".to_owned(),
+    };
+    let details: Vec<_> = ["code", "param"].into_iter().filter_map(field).collect();
+    if !details.is_empty() {
+        summary.push_str(&format!(" ({})", details.join(", ")));
+    }
+    summary
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1569,6 +1590,19 @@ mod tests {
         assert_eq!(
             display_mode_for(Compositor::None, Some("tty"), false),
             "headless (XDG_SESSION_TYPE=tty)"
+        );
+    }
+
+    #[test]
+    fn startup_error_bounds_untrusted_fields_and_ignores_non_strings() {
+        let error = json!({
+            "message": format!("Retry\n{}!", "é".repeat(194)),
+            "code": "bad\u{1b}\u{202e}code",
+            "param": {"unexpected": "private"},
+        });
+        assert_eq!(
+            startup_error(&error),
+            format!("Skydive: Retry {}... (bad code)", "é".repeat(194))
         );
     }
 

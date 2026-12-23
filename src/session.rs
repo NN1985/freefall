@@ -985,11 +985,8 @@ impl Session<'_> {
                         marker_text(&raw.chars().take(500).collect::<String>())
                     );
                     let command = match kind {
-                        "error"
-                            if !*self.ready.borrow()
-                                && event["error"]["code"] == "rate_limit_exceeded" =>
-                        {
-                            bail!("Skydive usage limit reached.");
+                        "error" if !*self.ready.borrow() => {
+                            bail!("{}", protocol::startup_error(&event["error"]));
                         }
                         "session.created" => {
                             self.ready.send_replace(true);
@@ -4166,26 +4163,72 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn startup_reports_skydive_usage_limit_before_timeout() -> Result<()> {
+    async fn startup_reports_skydive_rejections_before_timeout() -> Result<()> {
         let opts = Options::parse_from(["freefall"]);
         let trace = Trace::default();
         let mut backend = Backend::open(&opts).await?;
-        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
-        receive(
-            &peer,
-            json!({
-                "type": "error",
-                "error": {
+        for (error, expected) in [
+            (
+                json!({
                     "type": "rate_limit_error",
                     "code": "rate_limit_exceeded",
                     "message": "You have reached your usage limit."
-                }
-            }),
+                }),
+                "Skydive: You have reached your usage limit. (rate_limit_exceeded)",
+            ),
+            (
+                json!({
+                    "code": "invalid_session",
+                    "message": "Unsupported field in session.computer.",
+                    "param": "session.computer.speed"
+                }),
+                "Skydive: Unsupported field in session.computer. (invalid_session, session.computer.speed)",
+            ),
+            (
+                json!({"message":"Try again later."}),
+                "Skydive: Try again later.",
+            ),
+            (
+                json!({"code":"rate_limit_exceeded", "message":"  \n"}),
+                "Skydive rejected the session (rate_limit_exceeded)",
+            ),
+            (Value::Null, "Skydive rejected the session"),
+        ] {
+            let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+            receive(&peer, json!({"type":"error", "error":error})).await?;
+            let err = timeout(Duration::from_secs(1), session.run(&mut backend, events))
+                .await?
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            assert!(!*peer.ready.borrow());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn error_after_session_created_keeps_receiving_events() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let backend = Backend::open(&opts).await?;
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        receive(&peer, json!({"type":"session.created"})).await?;
+        receive(
+            &peer,
+            json!({"type":"error","error":{"code":"rate_limit_exceeded"}}),
         )
         .await?;
+        receive(
+            &peer,
+            json!({"type":"computer.label.updated","text":"Still connected"}),
+        )
+        .await?;
+        peer.incoming.send(json!({"kind":"dc_closed"})).await?;
 
-        let err = session.run(&mut backend, events).await.unwrap_err();
-        assert_eq!(err.to_string(), "Skydive usage limit reached.");
+        let (commands, mut queue) = mpsc::channel(1);
+        session.receive(events, commands).await?;
+        assert!(
+            matches!(queue.try_recv()?, Command::Status { text, .. } if text == "Still connected")
+        );
         Ok(())
     }
 

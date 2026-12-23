@@ -66,7 +66,7 @@ async function disconnect(s, waitForClose = true) {
   check(s.tracks.every(t => t.readyState === 'ended'), 'Media still active');
   if (waitForClose) await until(() => s.ws.readyState === WebSocket.CLOSED, 'socket close');
 }
-async function checkStop(reconnected = false) {
+async function checkLocalSession({reconnected = false, reject = false} = {}) {
   const peer = new RTCPeerConnection();
   const channel = peer.createDataChannel('', {negotiated:true, id:0, ordered:true});
   const originalFetch = window.fetch;
@@ -83,6 +83,16 @@ async function checkStop(reconnected = false) {
     const s = current;
     await until(() => channel.readyState === 'open' && s.dc?.readyState === 'open', 'local channel');
     check(button.textContent === 'Cancel', 'Session started before session.created');
+    if (reject) {
+      const message = 'You have reached your usage limit.';
+      const closed = new Promise(resolve => s.ws.addEventListener('close', resolve, {once:true}));
+      channel.send(JSON.stringify({type:'error', error:{code:'rate_limit_exceeded', message}}));
+      await until(() => !current, 'startup rejection');
+      check((await closed).code === 1011, 'Session did not close with an error');
+      check(el('notice').className === 'error' && el('notice').textContent === message,
+        'Lost startup error on disconnect');
+      return;
+    }
     channel.send(JSON.stringify({type:'session.created'}));
     await until(() => s.ready && !el('sendBtn').disabled, 'local session');
     const messages = [];
@@ -223,8 +233,9 @@ async function offline() {
     await disconnect(s, i === RAPID_COUNT - 1);
   }
   check(offers === canceled, 'Rapid disconnect left an offer running');
-  await checkStop();
-  if (PLANNER) await checkStop(true);
+  await checkLocalSession({reject:true});
+  await checkLocalSession();
+  if (PLANNER) await checkLocalSession({reconnected:true});
 }
 async function live() {
   el('micEnabled').checked = false;
@@ -632,7 +643,7 @@ fn check_trace(trace: &Path, live: bool, voice: bool, planner: bool) -> Result<(
     } else if live {
         2
     } else {
-        7 + RAPID_CONNECTIONS + usize::from(planner)
+        8 + RAPID_CONNECTIONS + usize::from(planner)
     };
     let ends = events.iter().filter(|e| e["dir"] == "end").count();
     if ends != expected {
@@ -642,12 +653,22 @@ fn check_trace(trace: &Path, live: bool, voice: bool, planner: bool) -> Result<(
             .collect();
         bail!("Missing disconnect event in {dirs:?}");
     }
+    let errors: Vec<_> = events
+        .iter()
+        .filter(|e| e["event"]["type"] == "error")
+        .collect();
     ensure!(
-        !events
-            .iter()
-            .any(|e| e["event"]["type"] == "error" || e["dir"] == "failure"),
-        "Protocol or execution error"
+        !events.iter().any(|e| e["dir"] == "failure"),
+        "Execution error"
     );
+    if live {
+        ensure!(errors.is_empty(), "Unexpected protocol error");
+    } else {
+        ensure!(
+            errors.len() == 1 && errors[0]["event"]["error"]["code"] == "rate_limit_exceeded",
+            "Expected only the simulated usage limit rejection"
+        );
+    }
     for entry in &events {
         let message = entry["event"]["message"].as_str().unwrap_or_default();
         if message.starts_with("[JS ERR]")
