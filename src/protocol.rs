@@ -314,6 +314,7 @@ pub struct AccountUsageSummary {
     pub plan_type: Option<String>,
     pub used_percent: Option<u64>,
     pub limit_reached: Option<bool>,
+    pub allowed: Option<bool>,
     pub credits_balance: Option<String>,
     pub skydive_available: Option<bool>,
 }
@@ -332,6 +333,9 @@ impl AccountUsageSummary {
             }
         } else if self.limit_reached == Some(true) {
             parts.push("limit reached".into());
+        }
+        if self.allowed == Some(false) && self.limit_reached != Some(true) {
+            parts.push("allowed=false".into());
         }
         if let Some(balance) = &self.credits_balance {
             parts.push(format!("balance {balance}"));
@@ -663,16 +667,20 @@ fn parse_wham_usage(
     account.plan_type = plan_type;
     account.used_percent = used_percent;
     account.limit_reached = limit_reached;
+    account.allowed = limits["allowed"].as_bool();
     account.credits_balance = credits_balance;
 
-    let summary = format!(
+    let mut summary = format!(
         "plan={} used={}% limit_reached={} balance={}",
         data["plan_type"],
         limits["primary_window"]["used_percent"],
         limits["limit_reached"],
         data["credits"]["balance"]
     );
-    let severity = if limit_reached == Some(true) {
+    if let Some(allowed) = account.allowed {
+        summary.push_str(&format!(" allowed={allowed}"));
+    }
+    let severity = if limit_reached == Some(true) || account.allowed == Some(false) {
         ProbeSeverity::Warn
     } else {
         ProbeSeverity::Ok
@@ -1196,6 +1204,8 @@ pub async fn reset_task_memory(opts: &Options) -> Result<bool> {
     )
 }
 
+/// Returns the HTTP status with the answer SDP on success or a displayable
+/// rejection message on failure.
 pub async fn signal(
     opts: &Options,
     screen: Screen,
@@ -1204,6 +1214,65 @@ pub async fn signal(
     sdp: &str,
 ) -> Result<(StatusCode, String)> {
     signal_with_planner(opts, screen, capture, trace, sdp, None, None).await
+}
+
+async fn offer_detail(creds: &Credentials, mut reply: reqwest::Response) -> Option<String> {
+    // Never forward the raw body to the bar, Chrome or the trace.
+    const MAX_ERROR_BYTES: usize = 16 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = reply.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > MAX_ERROR_BYTES {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let data: Value = serde_json::from_slice(&bytes).ok()?;
+    let field = |path: &str| {
+        let raw = data.pointer(path)?.as_str()?;
+        let mut text = creds.redact(raw);
+        if let Some(id) = creds.account_id().filter(|id| !id.is_empty()) {
+            text = text.replace(id, "<redacted>");
+        }
+        let clean = crate::backend::capture::sanitize_banner_text(&text);
+        (!clean.is_empty()).then(|| error_snippet(clean))
+    };
+    let message = [
+        "/detail",
+        "/detail/message",
+        "/error/message",
+        "/message",
+        "/error",
+    ]
+    .into_iter()
+    .find_map(field);
+    let code = ["/detail/code", "/error/code", "/code"]
+        .into_iter()
+        .find_map(field);
+    match (message, code) {
+        (Some(message), Some(code)) if message != code => Some(format!("{message} ({code})")),
+        (message, code) => message.or(code),
+    }
+}
+
+async fn offer_failure(creds: &Credentials, reply: reqwest::Response) -> String {
+    let status = reply.status();
+    let prefix = format!("Skydive offer failed (HTTP {status})");
+    if reply
+        .headers()
+        .get("cf-mitigated")
+        .is_some_and(|v| v == "challenge")
+    {
+        return format!("{prefix}: Cloudflare requested a browser challenge.");
+    }
+    if let Some(detail) = offer_detail(creds, reply).await {
+        return format!("{prefix}: {detail}");
+    }
+    if status == StatusCode::FORBIDDEN {
+        return format!(
+            "{prefix}. Usage figures do not confirm Skydive access. Check the selected account with freefall --probe."
+        );
+    }
+    prefix
 }
 
 // Bind reviews to the account that successfully opened this connection.
@@ -1250,7 +1319,7 @@ pub(crate) async fn signal_with_planner(
         })?;
     let status = reply.status();
     if !status.is_success() {
-        return Ok((status, String::new()));
+        return Ok((status, offer_failure(&creds, reply).await));
     }
     let body: Value = reply
         .json()
@@ -1703,6 +1772,110 @@ mod tests {
         );
     }
 
+    fn failed_offer(status: StatusCode, body: impl Into<String>) -> reqwest::Response {
+        axum::http::Response::builder()
+            .status(status)
+            .body(body.into())
+            .unwrap()
+            .into()
+    }
+
+    #[tokio::test]
+    async fn offer_rejection_only_shows_bounded_sanitized_fields() {
+        let creds = Credentials::new(
+            "secret-token",
+            Some("acct_123".into()),
+            auth::AuthSource::Env,
+        );
+        for (body, expected) in [
+            (
+                json!({"detail": "No access for acct_123", "request": "private"}),
+                "No access for <redacted>".to_owned(),
+            ),
+            (
+                json!({"detail": {"message": "Not enabled", "code": "not_enabled"}}),
+                "Not enabled (not_enabled)".into(),
+            ),
+            (
+                json!({"detail": " \n", "error": {"message": "Invalid\nBearer secret-token", "code": "bad\u{1b}\u{202e}code"}}),
+                "Invalid Bearer <redacted> (bad code)".into(),
+            ),
+            (
+                json!({"error": {"code": "access_denied", "debug": "private"}}),
+                "access_denied".into(),
+            ),
+            (
+                json!({"message": format!("{}secret-token", "é".repeat(198))}),
+                format!("{}<r...", "é".repeat(198)),
+            ),
+        ] {
+            let reply = failed_offer(StatusCode::FORBIDDEN, body.to_string());
+            assert_eq!(
+                offer_failure(&creds, reply).await,
+                format!("Skydive offer failed (HTTP 403 Forbidden): {expected}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn opaque_offer_rejections_preserve_status_without_echoing_the_body_or_guessing_a_plan() {
+        let creds = Credentials::new("token", None, auth::AuthSource::Env);
+        for body in [
+            "".to_owned(),
+            "<html>private</html>".into(),
+            r#"{"error":{"message":"private"}"#.into(),
+            json!({"detail": [{"input":"private"}], "message": false}).to_string(),
+            json!({"detail": "private", "padding": "x".repeat(16 * 1024)}).to_string(),
+        ] {
+            let reply = failed_offer(StatusCode::FORBIDDEN, body);
+            assert_eq!(
+                offer_failure(&creds, reply).await,
+                "Skydive offer failed (HTTP 403 Forbidden). Usage figures do not confirm Skydive access. Check the selected account with freefall --probe."
+            );
+        }
+        let mut challenge = failed_offer(StatusCode::FORBIDDEN, "<html>private</html>");
+        challenge
+            .headers_mut()
+            .insert("cf-mitigated", "challenge".parse().unwrap());
+        assert_eq!(
+            offer_failure(&creds, challenge).await,
+            "Skydive offer failed (HTTP 403 Forbidden): Cloudflare requested a browser challenge."
+        );
+        let reply = failed_offer(StatusCode::BAD_GATEWAY, "private");
+        assert_eq!(
+            offer_failure(&creds, reply).await,
+            "Skydive offer failed (HTTP 502 Bad Gateway)"
+        );
+    }
+
+    #[test]
+    fn probe_warns_on_explicit_denial_even_with_usage_left() {
+        let creds = Credentials::new("token", None, auth::AuthSource::Env);
+        let mut account = AccountUsageSummary::default();
+        let mut usage = json!({"plan_type": "free", "rate_limit": {
+            "primary_window": {"used_percent": 6}, "limit_reached": false, "allowed": false
+        }});
+        let check = parse_wham_usage(&creds, &usage, &mut account);
+        assert_eq!(check.severity, ProbeSeverity::Warn);
+        assert!(check.value.contains("allowed=false"));
+        assert_eq!(
+            account.format_concise_usage().unwrap(),
+            "plan free · 6% used · allowed=false"
+        );
+        assert_eq!(account.skydive_available, None);
+        for value in [json!(null), json!(true)] {
+            usage["rate_limit"]["allowed"] = value;
+            assert_eq!(
+                parse_wham_usage(&creds, &usage, &mut account).severity,
+                ProbeSeverity::Ok
+            );
+            assert_eq!(
+                account.format_concise_usage().unwrap(),
+                "plan free · 6% used"
+            );
+        }
+    }
+
     #[test]
     fn endpoint_error_formatting_redacts_token_and_truncates_safely() {
         let creds = Credentials::new("secret-jwt-token-xyz", None, auth::AuthSource::Env);
@@ -1987,6 +2160,7 @@ mod tests {
                 plan_type: Some("plus".into()),
                 used_percent: Some(12),
                 limit_reached: Some(false),
+                allowed: None,
                 credits_balance: Some("0".into()),
                 skydive_available: Some(true),
             },

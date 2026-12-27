@@ -542,7 +542,10 @@ async function connect(s) {
     method:'POST', signal:s.abort.signal, headers:{'Content-Type':'application/json'},
     body:JSON.stringify({id:s.id, sdp:pc.localDescription.sdp})
   });
-  if (!response.ok) throw new Error('Offer failed (HTTP ' + response.status + ')');
+  if (!response.ok) {
+    const failure = await response.json().catch(() => null);
+    throw new Error(failure?.error || 'Offer failed (HTTP ' + response.status + ')');
+  }
   const answer = await response.json();
   if (s !== current) return;
   await pc.setRemoteDescription({type:'answer', sdp:answer.transport.sdp});
