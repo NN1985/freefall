@@ -873,6 +873,12 @@ impl Options {
             .unwrap_or_default()
     }
 
+    pub fn bar_corner_radius(&self) -> u8 {
+        self.loaded_config
+            .bar_corner_radius
+            .unwrap_or(crate::config::MAX_BAR_CORNER_RADIUS)
+    }
+
     pub fn close_to_tray(&self) -> bool {
         self.loaded_config.close_to_tray.unwrap_or(false)
     }
@@ -2195,6 +2201,7 @@ mod tests {
         from_json.load_session_config_in(Some(dir.path()))?;
         assert_eq!(from_json.context(), Some("from json"));
         assert_eq!(from_json.bar_theme(), BarTheme::Dark);
+        assert_eq!(from_json.bar_corner_radius(), 25);
         assert_eq!(
             from_json.loaded_config_path.as_deref(),
             Some(json_path.as_path())
@@ -2205,6 +2212,7 @@ mod tests {
             &toml_path,
             r#"
 bar_theme = "dark"
+bar_corner_radius = 0
 mic = true
 mic_device = "alsa_input.usb-Yeti"
 system_audio = true
@@ -2240,6 +2248,7 @@ argv = ["uname", "-sm"]
             Some(toml_path.as_path())
         );
         assert_eq!(from_toml.bar_theme(), BarTheme::Dark);
+        assert_eq!(from_toml.bar_corner_radius(), 0);
         assert!(from_toml.mic());
         assert_eq!(
             from_toml.mic_device().as_deref(),
@@ -2377,6 +2386,7 @@ argv = ["uname", "-sm"]
         let mut opts = Options::parse_from(args);
         let mut updated = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
+            bar_corner_radius: Some(8),
             close_to_tray: Some(true),
             windows_show_hotkey: Some("Ctrl+Alt+F".into()),
             windows_stop_hotkey: Some("Ctrl+Alt+S".into()),
@@ -2477,6 +2487,7 @@ argv = ["uname", "-sm"]
         assert!(plain.typewriter_enabled());
         assert!(plain.task_memory_enabled());
         assert_eq!(plain.bar_theme(), BarTheme::Dark);
+        assert_eq!(plain.bar_corner_radius(), 8);
         assert!(plain.close_to_tray());
         assert!(!plain.mic());
         assert_eq!(plain.mic_device().as_deref(), Some("config-mic"));

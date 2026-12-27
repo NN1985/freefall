@@ -26,6 +26,8 @@ pub const SUGGESTED_INPUT_GRACE_MS: u64 = 1500;
 pub const DEFAULT_FPS: f64 = 10.0;
 pub const DEFAULT_MIC: bool = true;
 pub const DEFAULT_AUTO_UPDATE: bool = true;
+/// Half the collapsed bar height, also the default for fully rounded ends.
+pub const MAX_BAR_CORNER_RADIUS: u8 = 25;
 pub const PLANNER_INTERVAL: std::ops::RangeInclusive<u64> = 5..=3600;
 
 /// How quickly the Windows backend performs pointer, click and typing commands.
@@ -240,6 +242,8 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bar_theme: Option<BarTheme>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_corner_radius: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub close_to_tray: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows_show_hotkey: Option<String>,
@@ -333,6 +337,12 @@ impl ConfigFile {
 
     pub fn validate(&self) -> Result<()> {
         self.actions.validate()?;
+        if let Some(radius) = self.bar_corner_radius {
+            ensure!(
+                radius <= MAX_BAR_CORNER_RADIUS,
+                "Use bar_corner_radius between 0 and {MAX_BAR_CORNER_RADIUS}"
+            );
+        }
         if let Some(effort) = &self.reasoning_effort {
             ensure!(
                 REASONING_EFFORTS.contains(&effort.as_str()),
@@ -678,6 +688,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut cfg = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
+            bar_corner_radius: Some(12),
             close_to_tray: Some(true),
             windows_show_hotkey: Some("Ctrl+Alt+F".into()),
             windows_stop_hotkey: Some("Ctrl+Alt+S".into()),
@@ -765,6 +776,20 @@ mod tests {
         cfg.save_to_path(&json_path)?;
         let loaded_json = ConfigFile::load_from_path(&json_path)?;
         assert_eq!(loaded_json, cfg);
+        Ok(())
+    }
+
+    #[test]
+    fn bar_corner_radius_requires_whole_logical_pixels_within_the_bar() -> Result<()> {
+        let path = Path::new("config.toml");
+        for radius in [0, 12, 25] {
+            let cfg = ConfigFile::parse_str(&format!("bar_corner_radius = {radius}"), path)?;
+            assert_eq!(cfg.bar_corner_radius, Some(radius));
+        }
+        for invalid in ["-1", "26", "9999999999", "1.5", "nan", "inf"] {
+            let input = format!("bar_corner_radius = {invalid}");
+            assert!(ConfigFile::parse_str(&input, path).is_err(), "{input}");
+        }
         Ok(())
     }
 

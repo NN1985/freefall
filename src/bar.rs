@@ -74,9 +74,6 @@ const BAR_WIDTH_COMPACT: f32 = 360.0;
 // One 32 px row plus 9 px of padding and outline above and below. Opening at the size the content needs
 // avoids a first resize, which Wayland can discard before the window's first configure.
 const BAR_HEIGHT_INITIAL: f32 = 50.0;
-// Half the collapsed height, so the pill has fully rounded ends. The expanded panel keeps the
-// same corners.
-const BAR_RADIUS: u8 = 25;
 const SUBTAB_HEIGHT: f32 = 28.0;
 const RESIZE_RETRY_DELAY: Duration = Duration::from_millis(200);
 const MAX_RESIZE_RETRIES: u8 = 20;
@@ -1062,6 +1059,7 @@ impl SettingsEditor {
         };
         let cfg = ConfigFile {
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
+            bar_corner_radius: base.bar_corner_radius,
             windows_show_hotkey: self.windows_show_hotkey.clone(),
             windows_stop_hotkey: self.windows_stop_hotkey.clone(),
             close_to_tray: merge_setting(base.close_to_tray, self.close_to_tray, false),
@@ -5132,6 +5130,18 @@ impl BarApp {
             #[cfg(windows)]
             windows_region: windows_corners::BarRegion::default(),
         }
+    }
+
+    fn panel_frame(&self) -> Frame {
+        Frame::new()
+            .fill(self.palette.panel)
+            .stroke(Stroke::new(1.0, self.palette.border))
+            .corner_radius(CornerRadius::same(self.state.base_opts.bar_corner_radius()))
+            .inner_margin(if self.state.expanded {
+                Margin::symmetric(14, 12)
+            } else {
+                Margin::symmetric(8, 8)
+            })
     }
 
     fn active_wordmark(&self) -> &egui::TextureHandle {
@@ -10247,6 +10257,9 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
 
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.state.base_opts.bar_corner_radius() == 0 {
+            return self.palette.border.to_normalized_gamma_f32();
+        }
         // Blend the antialiased edge inside the region against the panel stroke.
         #[cfg(windows)]
         if self.windows_region.is_applied() {
@@ -10309,7 +10322,6 @@ impl eframe::App for BarApp {
         #[cfg(windows)]
         self.windows_drag.sync_window_handle(_frame);
         let ctx = ui.ctx().clone();
-        let p = self.palette;
         self.drain_events(&ctx);
 
         #[cfg(target_os = "linux")]
@@ -10378,16 +10390,9 @@ impl eframe::App for BarApp {
         let expanded = self.state.expanded;
         self.keep_prompt_focus = false;
         #[cfg(windows)]
-        self.windows_region.sync(_frame, &ctx, BAR_RADIUS);
-        let panel_frame = Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(BAR_RADIUS))
-            .inner_margin(if expanded {
-                Margin::symmetric(14, 12)
-            } else {
-                Margin::symmetric(8, 8)
-            });
+        self.windows_region
+            .sync(_frame, &ctx, self.state.base_opts.bar_corner_radius());
+        let panel_frame = self.panel_frame();
         let chrome_height = panel_frame.total_margin().sum().y;
 
         let content_height = egui::CentralPanel::default()
@@ -10616,8 +10621,11 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
             }
             #[cfg(windows)]
             if let Some(window) = cc.winit_window() {
-                app.windows_region
-                    .sync_initial(window, cc.egui_ctx.pixels_per_point(), BAR_RADIUS);
+                app.windows_region.sync_initial(
+                    window,
+                    cc.egui_ctx.pixels_per_point(),
+                    app.state.base_opts.bar_corner_radius(),
+                );
             }
             Ok(Box::new(app))
         }),
@@ -11298,6 +11306,7 @@ mod tests {
             config_path.to_str().unwrap(),
         ]);
         opts.apply_config(&ConfigFile {
+            bar_corner_radius: Some(0),
             mic: Some(false),
             ..Default::default()
         });
@@ -11357,6 +11366,7 @@ mod tests {
         ]);
         reloaded_opts.load_session_config()?;
         assert_eq!(reloaded_opts.bar_theme(), BarTheme::Dark);
+        assert_eq!(reloaded_opts.bar_corner_radius(), 0);
         assert_eq!(reloaded_opts.portal_input(), PortalInputMode::Dbus);
         assert_eq!(reloaded_opts.reasoning_effort(), "medium");
         assert!((reloaded_opts.fps() - 15.0).abs() < 1e-6);
@@ -13977,15 +13987,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let frame = Frame::new()
-                    .fill(app.palette.panel)
-                    .stroke(Stroke::new(1.0, app.palette.border))
-                    .corner_radius(CornerRadius::same(BAR_RADIUS))
-                    .inner_margin(if expanded {
-                        Margin::symmetric(14, 12)
-                    } else {
-                        Margin::symmetric(8, 8)
-                    });
+                let frame = app.panel_frame();
                 egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                     if expanded {
                         app.expanded_ui(ui, ctx, now);
@@ -13997,6 +13999,44 @@ mod tests {
         );
         output.textures_delta.clear();
         output
+    }
+
+    #[test]
+    fn bar_corner_radius_changes_only_the_shell_in_both_themes_and_layouts() {
+        for theme in [BarTheme::Light, BarTheme::Dark] {
+            for expanded in [false, true] {
+                let ctx = egui::Context::default();
+                let mut opts = Options::parse_from(["freefall", "--bar"]);
+                opts.loaded_config.bar_theme = Some(theme);
+                let (mut app, _actions) = test_bar_app(&ctx, opts);
+                configure_visuals(&ctx, &app.palette);
+                app.state.expanded = expanded;
+                let palette = Palette::for_theme(theme);
+                for (radius, expected) in [(None, 25), (Some(0), 0), (Some(12), 12)] {
+                    let mut cfg = app.state.base_opts.loaded_config.clone();
+                    cfg.bar_corner_radius = radius;
+                    app.apply_saved_config(&ctx, &cfg);
+                    let output = run_bar_frame(&ctx, &mut app, Instant::now(), 0.0, vec![]);
+                    let mut rects = output.shapes.iter().filter_map(|s| match &s.shape {
+                        egui::Shape::Rect(rect) => Some(rect),
+                        _ => None,
+                    });
+                    let shell = rects
+                        .find(|r| r.rect.min == Pos2::ZERO && r.fill == palette.panel)
+                        .expect("bar background");
+                    assert_eq!(shell.corner_radius, CornerRadius::same(expected));
+                    assert_eq!(shell.stroke, Stroke::new(1.0, palette.border));
+                    assert_eq!(shell.stroke_kind, StrokeKind::Inside);
+                    let prompt = ctx.read_response(prompt_id()).expect("prompt").rect;
+                    let field = rects
+                        .find(|r| r.rect.contains(prompt.center()))
+                        .expect("prompt field");
+                    assert_eq!(field.corner_radius, CornerRadius::same(16));
+                    let clear = eframe::App::clear_color(&app, &ctx.global_style().visuals);
+                    assert_eq!(clear[3], if expected == 0 { 1.0 } else { 0.0 });
+                }
+            }
+        }
     }
 
     #[test]
