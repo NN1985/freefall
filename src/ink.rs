@@ -811,7 +811,7 @@ pub struct Ink {
     width: i32,
     height: i32,
     typewriter: bool,
-    text_areas: Vec<TextArea>,
+    text_areas: Vec<(View, TextArea)>,
     base_raster: Option<Pixmap>,
     // Only compacted cards need separate coverage to distinguish reply erasures from pen erasures.
     base_replies: Option<Pixmap>,
@@ -936,34 +936,39 @@ impl Ink {
         const EDGE: f32 = 0.01;
         self.text_areas = views
             .iter()
-            .map(|view| {
+            .filter_map(|&view| {
                 let left = (view.x - EDGE).ceil().max(0.0) as i32;
                 let top = (view.y - EDGE).ceil().max(0.0) as i32;
-                let right = (view.x + view.width + EDGE).floor() as i32;
-                let bottom = (view.y + view.height + EDGE).floor() as i32;
-                (
-                    left,
-                    top,
-                    right.min(self.width) - left,
-                    bottom.min(self.height) - top,
-                )
+                let right = ((view.x + view.width + EDGE).floor() as i32).min(self.width);
+                let bottom = ((view.y + view.height + EDGE).floor() as i32).min(self.height);
+                (right > left && bottom > top)
+                    .then(|| (view, (left, top, right - left, bottom - top)))
             })
-            .filter(|&(_, _, width, height)| width > 0 && height > 0)
             .collect();
     }
 
-    /// The area containing `point`, or the nearest one when it falls in a layout gap.
+    /// Choose the output before rounding its bounds inwards for text layout.
     fn text_area(&self, (x, y): Point) -> TextArea {
-        let distance = |&(left, top, width, height): &TextArea| {
-            let dx = x - x.clamp(f64::from(left), f64::from(left + width));
-            let dy = y - y.clamp(f64::from(top), f64::from(top + height));
-            dx * dx + dy * dy
-        };
-        self.text_areas
-            .iter()
-            .copied()
-            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
-            .unwrap_or((0, 0, self.width, self.height))
+        let mut best = (0, 0, self.width, self.height);
+        let mut nearest = f64::INFINITY;
+        for &(view, area) in &self.text_areas {
+            let (left, top) = (f64::from(view.x), f64::from(view.y));
+            let (right, bottom) = (
+                f64::from(view.x + view.width),
+                f64::from(view.y + view.height),
+            );
+            if (left..right).contains(&x) && (top..bottom).contains(&y) {
+                return area;
+            }
+            let dx = x - x.clamp(left, right);
+            let dy = y - y.clamp(top, bottom);
+            let distance = dx * dx + dy * dy;
+            if distance < nearest {
+                nearest = distance;
+                best = area;
+            }
+        }
+        best
     }
 
     pub fn set_status(&mut self, text: String, tone: Tone) {
@@ -2466,6 +2471,49 @@ mod tests {
                 "{at}: {card:?} is outside {monitor:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn replies_use_half_open_view_edges_before_rounding() -> Result<()> {
+        let mut ink = Ink::new(640, 480);
+        let top = View {
+            x: 0.,
+            y: 0.,
+            width: 640.,
+            height: 240.,
+            status: false,
+        };
+        let bottom = View { y: 240., ..top };
+        ink.set_text_areas(&[top, bottom]);
+        let reply =
+            |y| json!({"type":"computer.ink","tool":"text1","points":[[40,y]],"text":"Hello"});
+        ink.apply(&reply(240.))?;
+        let mut crop = Pixmap::new(640, 240).context("crop")?;
+        ink.paint_view(&mut crop, 640, 240, Some(top))?;
+        assert!(empty(&crop));
+        ink.paint_view(&mut crop, 640, 240, Some(bottom))?;
+        assert!(!empty(&crop));
+
+        ink.reset();
+        ink.set_text_areas(&[
+            View {
+                height: 240.75,
+                ..top
+            },
+            View {
+                y: 240.75,
+                height: 239.25,
+                ..bottom
+            },
+        ]);
+        ink.apply(&reply(240.6))?;
+        ink.apply(&reply(240.8))?;
+        let [InkItem::Card(a), InkItem::Card(b)] = ink.items.as_slice() else {
+            panic!("replies on different outputs must not stack");
+        };
+        assert!(a.bounds().bottom() <= 240.);
+        assert!(b.bounds().top() >= 241.);
         Ok(())
     }
 

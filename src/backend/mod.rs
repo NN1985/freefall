@@ -178,15 +178,7 @@ async fn open_wayland_overlay(monitor: &Monitor, typewriter: bool) -> Option<Ren
     }
     #[cfg(target_os = "linux")]
     if !monitor.outputs.is_empty() {
-        let views = monitor.views();
-        // KDE cannot share a single output here, so replies must fit the one they are on.
-        let text_areas = if monitor.compositor == Compositor::KdeWayland {
-            views.iter().map(|(_, view)| *view).collect()
-        } else {
-            vec![]
-        };
-        return match Renderer::wayland_outputs(monitor.screen, views, text_areas, typewriter).await
-        {
+        return match Renderer::wayland_outputs(monitor.screen, monitor.views(), typewriter).await {
             Ok(renderer) => {
                 println!(
                     "[OVERLAY] Wayland layers ready on {} outputs",
