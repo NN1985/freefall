@@ -2215,7 +2215,7 @@ async fn capture_generic_wayland(
     }
 }
 
-fn rgba_to_rgb(image: &RgbaImage) -> RgbImage {
+pub(super) fn rgba_to_rgb(image: &RgbaImage) -> RgbImage {
     let (width, height) = image.dimensions();
     let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
     for &[r, g, b, _] in image.as_raw().as_chunks::<4>().0 {
@@ -2247,7 +2247,7 @@ pub(super) fn resize_rgba_to_rgb(image: &RgbaImage, screen: Screen) -> Result<Rg
     })
 }
 
-fn finish_rgb_frame(
+pub(super) fn finish_rgb_frame(
     mut rgb: RgbImage,
     banner: Option<&ActionBanner>,
     encoding: FrameEncoding,

@@ -248,7 +248,7 @@ impl Backend {
                 #[cfg(target_os = "linux")]
                 let (monitor, portal_input) =
                     if compositor.uses_portal() && !opts.print_context && !opts.demo {
-                        let opened = portal::open(opts.portal_input()).await?;
+                        let opened = portal::open(opts.portal_input(), opts.fps()).await?;
                         let mut monitor = Monitor::from_portal(compositor, &opened);
                         if compositor == Compositor::KdeWayland {
                             split_kde_workspace(&mut monitor).await;
