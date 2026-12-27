@@ -10,7 +10,7 @@ use tokio::time::sleep;
 
 use crate::{
     backend::Backend,
-    ink::Tone,
+    ink::{Tone, View},
     options::{Mode, Options},
     protocol::Screen,
     renderer::Renderer,
@@ -44,10 +44,20 @@ fn pt(x: i32, y: i32, screen: Screen) -> Value {
 
 /// Sample click-through ink overlay used by the native bar's "Test Overlay" action.
 pub fn sample_overlay_commands(screen: Screen) -> Vec<Value> {
-    let cx = screen.width as i32 / 2;
-    let cy = screen.height as i32 / 2;
-    let hw = ((screen.width as i32) / 5).clamp(160, 260);
-    let hh = ((screen.height as i32) / 8).clamp(64, 100);
+    sample_in_view(View {
+        x: 0.,
+        y: 0.,
+        width: screen.width as f32,
+        height: screen.height as f32,
+        status: false,
+    })
+}
+
+fn sample_in_view(view: View) -> Vec<Value> {
+    let cx = view.x + view.width / 2.;
+    let cy = view.y + view.height / 2.;
+    let hw = (view.width / 5.).clamp(160., 260.).min(view.width * 0.4);
+    let hh = (view.height / 8.).clamp(64., 100.).min(view.height * 0.4);
     vec![
         json!({
             "type": "computer.ink",
@@ -55,11 +65,11 @@ pub fn sample_overlay_commands(screen: Screen) -> Vec<Value> {
             "color": "cyan",
             "size": 5,
             "points": [
-                pt(cx - hw, cy - hh, screen),
-                pt(cx + hw, cy - hh, screen),
-                pt(cx + hw, cy + hh, screen),
-                pt(cx - hw, cy + hh, screen),
-                pt(cx - hw, cy - hh, screen),
+                [cx - hw, cy - hh],
+                [cx + hw, cy - hh],
+                [cx + hw, cy + hh],
+                [cx - hw, cy + hh],
+                [cx - hw, cy - hh],
             ],
         }),
         json!({
@@ -67,7 +77,7 @@ pub fn sample_overlay_commands(screen: Screen) -> Vec<Value> {
             "tool": "text1",
             "color": "cyan",
             "size": 26,
-            "points": [pt(cx - hw + 24, cy - 18, screen)],
+            "points": [[cx - hw + 24_f32.min(hw), cy - 18_f32.min(hh)]],
             "text": "freefall Overlay OK — click right through!",
         }),
     ]
@@ -109,6 +119,18 @@ pub(crate) async fn draw_sample_overlay(renderer: &Renderer, screen: Screen) -> 
         renderer
             .apply(&Value::Array(samples.as_ref().clone()))
             .await?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if !renderer.wayland_views.is_empty() {
+        for cmd in renderer
+            .wayland_views
+            .iter()
+            .copied()
+            .flat_map(sample_in_view)
+        {
+            renderer.apply(&cmd).await?;
+        }
         return Ok(());
     }
     for cmd in sample_overlay_commands(screen) {
@@ -452,6 +474,54 @@ mod tests {
                     ink.apply(&cmd)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_overlay_draws_on_each_output_even_when_the_center_is_in_a_gap() -> Result<()> {
+        use crate::renderer::Request;
+        let screen = Screen {
+            width: 1280,
+            height: 720,
+            ink: true,
+        };
+        let (mut renderer, mut requests) = Renderer::channel();
+        let left = View {
+            x: 0.,
+            y: 0.,
+            width: 480.,
+            height: 360.,
+            status: true,
+        };
+        let right = View {
+            x: 800.,
+            y: 360.,
+            status: false,
+            ..left
+        };
+        renderer.wayland_views = [left, right].into();
+        let mut ink = Ink::new(screen.width, screen.height);
+        ink.set_text_areas(&renderer.wayland_views);
+        let draw = async move { draw_sample_overlay(&renderer, screen).await };
+        let apply = async {
+            while let Some(Request::Apply(cmd, reply)) = requests.recv().await {
+                reply
+                    .send(ink.apply(&cmd).map(|_| Default::default()))
+                    .unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(draw, apply);
+        result?;
+        let pixels = ink_pixels(&ink, 1280, 720)?;
+        let (top, bottom) = pixels.split_at(1280 * 360);
+        assert!(non_zero_count(top) > 1000 && non_zero_count(bottom) > 1000);
+        for row in top.as_chunks::<1280>().0 {
+            assert_eq!(non_zero_count(&row[480..]), 0);
+        }
+        for row in bottom.as_chunks::<1280>().0 {
+            assert_eq!(non_zero_count(&row[..800]), 0);
         }
         Ok(())
     }

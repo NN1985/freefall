@@ -112,6 +112,54 @@ async fn open_linux_overlay(
     Ok(open_wayland_overlay(monitor, typewriter).await)
 }
 
+#[cfg(target_os = "linux")]
+async fn wayland_outputs() -> Option<Vec<crate::overlay::LogicalOutput>> {
+    match tokio::task::spawn_blocking(crate::overlay::logical_outputs).await {
+        Ok(Ok(outputs)) => Some(outputs),
+        Ok(Err(e)) => {
+            eprintln!("[OVERLAY] Could not list Wayland outputs: {e:#}");
+            None
+        }
+        Err(e) => {
+            eprintln!("[OVERLAY] Could not list Wayland outputs: {e}");
+            None
+        }
+    }
+}
+
+/// KDE's RemoteDesktop portal shares the whole workspace. Split it so each output
+/// gets its own overlay instead of one overlay stretching every output onto one.
+#[cfg(target_os = "linux")]
+async fn split_kde_workspace(monitor: &mut Monitor) {
+    let Some(outputs) = wayland_outputs().await else {
+        return;
+    };
+    monitor.split_workspace(&outputs);
+    if monitor.outputs.len() >= 2 {
+        println!(
+            "[PORTAL] Workspace stream spans {} outputs; one overlay per output",
+            monitor.outputs.len()
+        );
+    }
+}
+
+/// Offline previews on KDE have no capture to size the canvas, so lay it out
+/// across the real outputs, as a live session would be.
+#[cfg(target_os = "linux")]
+async fn kde_preview_monitor() -> Monitor {
+    let fallback = || Monitor::default_for(Compositor::KdeWayland);
+    let Some(outputs) = wayland_outputs().await else {
+        return fallback();
+    };
+    match Monitor::workspace_preview(&outputs) {
+        Ok(monitor) => monitor,
+        Err(e) => {
+            eprintln!("[OVERLAY] Using a 16:9 preview canvas: {e:#}");
+            fallback()
+        }
+    }
+}
+
 async fn open_wayland_overlay(monitor: &Monitor, typewriter: bool) -> Option<Renderer> {
     if !monitor.compositor.is_wayland() {
         return None;
@@ -194,15 +242,20 @@ impl Backend {
                     )
                 {
                     eprintln!(
-                        "[LINUX] --monitors {monitors} requires X11, Hyprland, or Umbriel; sharing one monitor"
+                        "[LINUX] --monitors {monitors} requires X11, Hyprland, or Umbriel; using the default capture"
                     );
                 }
                 #[cfg(target_os = "linux")]
                 let (monitor, portal_input) =
                     if compositor.uses_portal() && !opts.print_context && !opts.demo {
                         let opened = portal::open(opts.portal_input()).await?;
-                        let monitor = Monitor::from_portal(compositor, &opened);
+                        let mut monitor = Monitor::from_portal(compositor, &opened);
+                        if compositor == Compositor::KdeWayland {
+                            split_kde_workspace(&mut monitor).await;
+                        }
                         (monitor, opened.input)
+                    } else if compositor == Compositor::KdeWayland && opts.demo {
+                        (kde_preview_monitor().await, None)
                     } else {
                         (Monitor::detect_with(compositor, &monitors).await?, None)
                     };

@@ -4614,7 +4614,7 @@ fn spawn_driver(
                                 }
                                 continue;
                             }
-                            if preview.is_none() {
+                            if preview.as_ref().is_none_or(|p| p.renderer.is_closed()) {
                                 let mut preview_opts = base_opts.clone();
                                 preview_opts.set_overlay(overlay);
                                 preview_opts.set_monitors(prefs.monitors.clone());

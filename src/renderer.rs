@@ -20,6 +20,8 @@ use crate::{
     protocol::Screen,
     sandbox::Sandbox,
 };
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 
 #[derive(Debug, Default)]
 pub struct Applied {
@@ -64,7 +66,9 @@ pub(crate) enum Request {
 pub struct Renderer {
     send: mpsc::Sender<Request>,
     #[cfg(target_os = "linux")]
-    pub(crate) x11_samples: Option<std::sync::Arc<Vec<Value>>>,
+    pub(crate) x11_samples: Option<Arc<Vec<Value>>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) wayland_views: Arc<[View]>,
 }
 
 impl Renderer {
@@ -79,6 +83,8 @@ impl Renderer {
                 send,
                 #[cfg(target_os = "linux")]
                 x11_samples: None,
+                #[cfg(target_os = "linux")]
+                wayland_views: Arc::default(),
             },
             requests,
         )
@@ -135,9 +141,7 @@ impl Renderer {
         let offset = (bounds.x, bounds.y);
         let size = bounds.size();
         let screen = desktop.layout.screen;
-        renderer.x11_samples = Some(std::sync::Arc::new(crate::demo::display_samples(
-            &desktop.layout,
-        )));
+        renderer.x11_samples = Some(Arc::new(crate::demo::display_samples(&desktop.layout)));
         let runtime = Handle::current();
         let preferences = opts.replies.clone().or_else(|| {
             opts.bar
@@ -172,10 +176,10 @@ impl Renderer {
         target: Option<OutputTarget>,
         typewriter: bool,
     ) -> Result<Self> {
-        Self::wayland_view(screen, target, None, typewriter).await
+        Self::wayland_view(screen, target, None, Arc::default(), typewriter).await
     }
 
-    /// One layer surface per output, each showing its part of the shared video.
+    /// Every surface gets the same layout so reply placement agrees across crops.
     #[cfg(target_os = "linux")]
     pub async fn wayland_outputs(
         screen: Screen,
@@ -183,6 +187,7 @@ impl Renderer {
         typewriter: bool,
     ) -> Result<Self> {
         anyhow::ensure!(!outputs.is_empty(), "No Wayland outputs to share");
+        let views: Arc<[View]> = outputs.iter().map(|(_, view)| *view).collect();
         let mut children = Vec::with_capacity(outputs.len());
         for (name, view) in outputs {
             children.push(
@@ -190,13 +195,16 @@ impl Renderer {
                     screen,
                     Some(OutputTarget::Name(name.clone())),
                     Some(view),
+                    views.clone(),
                     typewriter,
                 )
                 .await
                 .with_context(|| format!("Overlay on {name}"))?,
             );
         }
-        Ok(Self::fan_out(children))
+        let mut renderer = Self::fan_out(children);
+        renderer.wayland_views = views;
+        Ok(renderer)
     }
 
     #[cfg(target_os = "linux")]
@@ -264,6 +272,7 @@ impl Renderer {
         screen: Screen,
         target: Option<OutputTarget>,
         view: Option<View>,
+        views: Arc<[View]>,
         typewriter: bool,
     ) -> Result<Self> {
         let (renderer, requests) = Self::channel();
@@ -274,7 +283,8 @@ impl Renderer {
             .spawn(move || {
                 match crate::overlay::Overlay::open(screen, target.as_ref(), view, true, typewriter)
                 {
-                    Ok(overlay) => {
+                    Ok(mut overlay) => {
+                        overlay.set_text_areas(&views);
                         if started.send(Ok(())).is_ok()
                             && let Err(e) = runtime.block_on(overlay.run(screen, requests))
                         {
