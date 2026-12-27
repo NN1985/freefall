@@ -456,17 +456,18 @@ mod linux {
         let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
         let mut state = State::default();
         WaylandOutputs::discover(&globals, &mut queue, &mut state)?;
-        Ok(state
+        state
             .outputs
             .outputs
-            .iter()
-            .filter_map(|output| {
-                let name = output.name.clone()?;
+            .into_iter()
+            .map(|output| {
+                let name = output.name.filter(|name| !name.is_empty())?;
                 let (x, y) = output.logical_pos?;
                 let (width, height) = output.logical_size?;
                 Some((name, (x, y, width, height)))
             })
-            .collect())
+            .collect::<Option<_>>()
+            .context("Incomplete Wayland output geometry")
     }
 
     fn next_animation_deadline(previous: Option<Instant>, now: Instant, end: Instant) -> Instant {

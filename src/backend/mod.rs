@@ -151,7 +151,7 @@ async fn kde_preview_monitor() -> Monitor {
     let Some(outputs) = wayland_outputs().await else {
         return fallback();
     };
-    match Monitor::workspace_preview(Compositor::KdeWayland, &outputs) {
+    match Monitor::workspace_preview(&outputs) {
         Ok(monitor) => monitor,
         Err(e) => {
             eprintln!("[OVERLAY] Using a 16:9 preview canvas: {e:#}");
@@ -250,7 +250,7 @@ impl Backend {
                     )
                 {
                     eprintln!(
-                        "[LINUX] --monitors {monitors} requires X11, Hyprland, or Umbriel; sharing one monitor"
+                        "[LINUX] --monitors {monitors} requires X11, Hyprland, or Umbriel; using the default capture"
                     );
                 }
                 #[cfg(target_os = "linux")]

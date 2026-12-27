@@ -36,12 +36,13 @@ use hyprland::HyprlandTiles;
 pub type Dimensions = Arc<RwLock<(u32, u32)>>;
 type Rect = (i32, i32, u32, u32);
 
-/// The smallest rectangle around every output.
-#[cfg(any(target_os = "linux", test))]
-fn bounding_rect(outputs: &[(String, Rect)]) -> Option<Rect> {
-    let (left, top, right, bottom) = outputs
-        .iter()
-        .map(|(_, rect)| rect_edges(*rect))
+/// Signed desktop bounds, widening before adding an output's size to its origin.
+fn bounding_rect(rects: impl Iterator<Item = Rect>) -> Option<Rect> {
+    let (left, top, right, bottom) = rects
+        .map(|(x, y, w, h)| {
+            let (x, y) = (i64::from(x), i64::from(y));
+            (x, y, x + i64::from(w), y + i64::from(h))
+        })
         .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))?;
     Some((
         i32::try_from(left).ok()?,
@@ -49,13 +50,6 @@ fn bounding_rect(outputs: &[(String, Rect)]) -> Option<Rect> {
         u32::try_from(right - left).ok()?,
         u32::try_from(bottom - top).ok()?,
     ))
-}
-
-/// Left, top, right and bottom edges, widened so the sums cannot overflow.
-#[cfg(any(target_os = "linux", test))]
-fn rect_edges((x, y, w, h): Rect) -> (i64, i64, i64, i64) {
-    let (x, y) = (i64::from(x), i64::from(y));
-    (x, y, x + i64::from(w), y + i64::from(h))
 }
 
 const WAYLAND_CAPTURE_AUTO: u8 = 0;
@@ -1163,20 +1157,9 @@ impl Monitor {
 
     /// Map the bounding box of several outputs to one video frame.
     fn layout(compositor: Compositor, shown: &[(&str, Rect)], focused: &str) -> Result<Self> {
-        let edges = |(x, y, w, h): Rect| {
-            let (x, y) = (i64::from(x), i64::from(y));
-            (x, y, x + i64::from(w), y + i64::from(h))
-        };
-        let (left, top, right, bottom) = shown.iter().map(|(_, rect)| edges(*rect)).fold(
-            (i64::MAX, i64::MAX, i64::MIN, i64::MIN),
-            |(l, t, r, b), (x0, y0, x1, y1)| (l.min(x0), t.min(y0), r.max(x1), b.max(y1)),
-        );
-        let w = u32::try_from(right - left).context("Invalid monitor layout")?;
-        let h = u32::try_from(bottom - top).context("Invalid monitor layout")?;
-        let offset = (
-            i32::try_from(left).context("Invalid monitor layout")?,
-            i32::try_from(top).context("Invalid monitor layout")?,
-        );
+        let (x, y, w, h) =
+            bounding_rect(shown.iter().map(|(_, rect)| *rect)).context("Invalid monitor layout")?;
+        let offset = (x, y);
         let names = shown.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("+");
         let mut monitor = Self::grim_output(GrimOutput {
             compositor,
@@ -1205,82 +1188,76 @@ impl Monitor {
         };
         let sx = self.screen.width as f32 / uw.max(1) as f32;
         let sy = self.screen.height as f32 / uh.max(1) as f32;
+        // Portals do not report focus. Still show status on exactly one output.
+        let status = self
+            .outputs
+            .iter()
+            .position(|o| o.focused)
+            .or_else(|| {
+                self.outputs
+                    .iter()
+                    .position(|o| (o.rect.0, o.rect.1) == (ux, uy))
+            })
+            .unwrap_or(0);
         self.outputs
             .iter()
-            .map(|output| {
+            .enumerate()
+            .map(|(index, output)| {
                 let (x, y, w, h) = output.rect;
                 let view = View {
                     x: (i64::from(x) - i64::from(ux)) as f32 * sx,
                     y: (i64::from(y) - i64::from(uy)) as f32 * sy,
                     width: w as f32 * sx,
                     height: h as f32 * sy,
-                    status: output.focused,
+                    status: index == status,
                 };
                 (output.name.clone(), view)
             })
             .collect()
     }
 
-    /// Give each output inside `logical_rect` its own view when the rectangle covers
-    /// several outputs. KDE shares the whole workspace with RemoteDesktop and offers
-    /// no monitor choice, so one overlay would otherwise stretch the workspace onto
-    /// a single output.
+    /// KDE may omit the stream position even for a region share. Only infer a
+    /// workspace when its entire logical size matches, allowing rounding as in EIS.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn split_workspace(&mut self, outputs: &[(String, Rect)]) {
-        let Some(stream) = self.logical_rect else {
+        let Some((_, _, width, height)) = self.logical_rect else {
             return;
         };
-        // KDE omits a workspace stream's position, and fractional scaling can round its
-        // size differently from the outputs. Match by size, as pointer mapping does.
-        const ROUNDING: u32 = 2;
-        let area = bounding_rect(outputs)
-            .filter(|(_, _, w, h)| {
-                w.abs_diff(stream.2) <= ROUNDING && h.abs_diff(stream.3) <= ROUNDING
-            })
-            .unwrap_or(stream);
-        let (left, top, right, bottom) = rect_edges(area);
-        let shown: Vec<&(String, Rect)> = outputs
-            .iter()
-            .filter(|(_, rect)| {
-                let (x0, y0, x1, y1) = rect_edges(*rect);
-                rect.2 > 0 && rect.3 > 0 && x0 >= left && y0 >= top && x1 <= right && y1 <= bottom
-            })
-            .collect();
-        if shown.len() < 2 {
+        let Some(area) = bounding_rect(outputs.iter().map(|(_, rect)| *rect)) else {
+            return;
+        };
+        let matches_stream = |w: u32, h: u32| width.abs_diff(w) <= 2 && height.abs_diff(h) <= 2;
+        if outputs.len() < 2
+            || !matches_stream(area.2, area.3)
+            || outputs
+                .iter()
+                .any(|&(_, (_, _, w, h))| w == 0 || h == 0 || matches_stream(w, h))
+        {
             return;
         }
-        // Status text needs one view. KDE does not report focus, so use the output
-        // at the workspace origin.
-        let status = shown
-            .iter()
-            .position(|(_, rect)| (rect.0, rect.1) == (area.0, area.1))
-            .unwrap_or(0);
         self.logical_rect = Some(area);
-        self.outputs = shown
-            .into_iter()
-            .enumerate()
-            .map(|(index, (name, rect))| OutputRect {
+        self.offset = (area.0, area.1);
+        self.outputs = outputs
+            .iter()
+            .map(|(name, rect)| OutputRect {
                 name: name.clone(),
                 rect: *rect,
-                focused: index == status,
+                focused: false,
             })
             .collect();
     }
 
-    /// Lay an offline preview out across every output, the way a KDE workspace
-    /// share is laid out. Without a capture the canvas would otherwise be a fixed
-    /// 16:9 frame that KWin stretches onto whichever output it picks.
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn workspace_preview(
-        compositor: Compositor,
-        outputs: &[(String, Rect)],
-    ) -> Result<Self> {
-        let (x, y, width, height) = bounding_rect(outputs).context("No outputs to preview")?;
-        let mut monitor = Self::default_for(compositor);
-        monitor.logical_rect = Some((x, y, width, height));
-        monitor.offset = (x, y);
-        monitor.dimensions = Arc::new(RwLock::new((width, height)));
-        monitor.screen = scale_screen(width, height)?;
+    pub(crate) fn workspace_preview(outputs: &[(String, Rect)]) -> Result<Self> {
+        let (x, y, width, height) = bounding_rect(outputs.iter().map(|(_, rect)| *rect))
+            .context("No outputs to preview")?;
+        let mut monitor = Self {
+            logical_rect: Some((x, y, width, height)),
+            offset: (x, y),
+            dimensions: Arc::new(RwLock::new((width, height))),
+            screen: scale_screen(width, height)?,
+            ..Self::default_for(Compositor::KdeWayland)
+        };
         monitor.split_workspace(outputs);
         Ok(monitor)
     }
@@ -1303,8 +1280,7 @@ impl Monitor {
                     (v.x + v.width).round() as i64,
                     (v.y + v.height).round() as i64,
                 );
-                // KDE does not report focus; its status view is not a focused display.
-                let focused = if output.focused && self.compositor != Compositor::KdeWayland {
+                let focused = if output.focused {
                     if self.compositor == Compositor::Windows {
                         ", primary"
                     } else {
@@ -2481,6 +2457,11 @@ mod tests {
 
         let layout = monitor.describe_layout().context("layout")?;
         assert!(layout.contains("2 displays"), "{layout}");
+        assert!(layout.contains("DP-1 (x 0..961, y 0..540)"), "{layout}");
+        assert!(
+            layout.contains("HDMI-A-1 (x 961..1366, y 0..720)"),
+            "{layout}"
+        );
         assert!(!layout.contains("focused"), "{layout}");
         Ok(())
     }
@@ -2488,19 +2469,19 @@ mod tests {
     #[test]
     fn kde_offline_preview_spans_every_output_unstretched() -> Result<()> {
         let outputs = landscape_and_portrait();
-        let preview = Monitor::workspace_preview(Compositor::KdeWayland, &outputs)?;
+        let preview = Monitor::workspace_preview(&outputs)?;
         assert_eq!(preview.logical_rect, Some((0, 0, 3640, 1920)));
         assert_eq!((preview.screen.width, preview.screen.height), (1366, 720));
         assert_unstretched(&preview, &outputs);
 
         let portrait = vec![("HDMI-A-1".to_owned(), (2560, 0, 1080, 1920))];
-        let single = Monitor::workspace_preview(Compositor::KdeWayland, &portrait)?;
+        let single = Monitor::workspace_preview(&portrait)?;
         assert!(single.outputs.is_empty());
         assert_eq!(single.logical_rect, Some((2560, 0, 1080, 1920)));
         let aspect = single.screen.width as f32 / single.screen.height as f32;
         assert!((aspect - 1080.0 / 1920.0).abs() < 0.01, "{aspect}");
 
-        assert!(Monitor::workspace_preview(Compositor::KdeWayland, &[]).is_err());
+        assert!(Monitor::workspace_preview(&[]).is_err());
         Ok(())
     }
 
@@ -2516,9 +2497,32 @@ mod tests {
         monitor.screen = scale_screen(3127, 1919)?;
         monitor.split_workspace(&outputs);
         assert_eq!(monitor.logical_rect, Some((-2048, 0, 3128, 1920)));
+        assert_eq!(monitor.offset, (-2048, 0));
         assert_unstretched(&monitor, &outputs);
         assert_eq!(monitor.views().iter().filter(|(_, v)| v.status).count(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn kde_does_not_infer_a_workspace_from_a_partial_or_ambiguous_share() {
+        let mut monitor = Monitor::default_for(Compositor::KdeWayland);
+        monitor.logical_rect = Some((0, 0, 3840, 1080));
+        let pair = [
+            ("DP-1".to_owned(), (0, 0, 1920, 1080)),
+            ("DP-2".to_owned(), (1920, 0, 1920, 1080)),
+        ];
+        for extra in [
+            ("unshared", (-1920, 0, 1920, 1080)),
+            ("invalid", (0, 0, 0, 1080)),
+            ("mirrored", (0, 0, 3840, 1080)),
+            ("overflow", (i32::MAX, 0, u32::MAX, 100)),
+        ] {
+            let mut outputs = pair.to_vec();
+            outputs.push((extra.0.to_owned(), extra.1));
+            monitor.split_workspace(&outputs);
+            assert!(monitor.views().is_empty(), "{extra:?}");
+            assert!(monitor.describe_layout().is_none());
+        }
     }
 
     #[test]
