@@ -12,7 +12,7 @@ use std::{
         unix::{fs::OpenOptionsExt, net::UnixStream},
     },
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -29,11 +29,8 @@ use ashpd::desktop::{
         Stream as PortalStream,
     },
 };
-use fast_image_resize::{
-    FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
-    images::{Image, ImageRef},
-};
-use image::{RgbImage, RgbaImage};
+use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
+use image::RgbaImage;
 use pipewire::{
     channel as pw_channel,
     context::ContextRc,
@@ -66,10 +63,7 @@ use xkbcommon::xkb;
 
 use super::{
     PortalGrants,
-    capture::{
-        ActionBanner, Compositor, Dimensions, finish_rgb_frame, packed_rgba_to_rgb,
-        prepare_frame_from_rgba, scale_screen_to_height,
-    },
+    capture::{ActionBanner, Dimensions, finish_rgb_frame, rgba_to_rgb, scale_screen},
     keys,
 };
 use crate::{
@@ -79,6 +73,7 @@ use crate::{
     protocol::Screen,
 };
 
+const MAX_VIDEO_DIMENSION: u32 = 16384;
 const REMOTE_DESKTOP_TOKEN_FILE: &str = "portal-remote-desktop.token";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,16 +107,27 @@ impl PixelFormat {
 
 /// Copy a raw PipeWire video buffer respecting chunk offset and row stride into
 /// tightly packed `RgbaImage`.
-fn copy_video_frame(
-    src: &[u8],
-    width: u32,
-    height: u32,
-    stride: usize,
+fn copy_pipewire_chunk(
+    raw: &[u8],
+    offset: usize,
+    length: usize,
+    stride: i32,
+    size: Rectangle,
     format: PixelFormat,
     spare: &mut Vec<u8>,
 ) -> Result<RgbaImage> {
+    let end = offset
+        .checked_add(length)
+        .context("PipeWire chunk overflow")?;
+    let src = raw
+        .get(offset..end)
+        .context("PipeWire chunk outside buffer")?;
+    let stride = usize::try_from(stride).context("Negative PipeWire stride")?;
+    let Rectangle { width, height } = size;
     ensure!(
-        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 64 * 1024 * 1024,
+        (1..=MAX_VIDEO_DIMENSION).contains(&width)
+            && (1..=MAX_VIDEO_DIMENSION).contains(&height)
+            && u64::from(width) * u64::from(height) <= 64 * 1024 * 1024,
         "Invalid PipeWire frame dimensions {width}x{height}"
     );
     let bpp = format.bytes_per_pixel();
@@ -277,92 +283,6 @@ impl Drop for SessionCloser {
     }
 }
 
-fn portal_height(value: Option<&str>) -> u32 {
-    match value {
-        Some("960") => 960,
-        Some("1080") => 1080,
-        _ => 720,
-    }
-}
-
-#[derive(Default)]
-struct PortalResize {
-    resizer: Resizer,
-    output: Vec<u8>,
-}
-
-impl PortalResize {
-    fn rgb(&mut self, image: &RgbaImage, screen: Screen) -> Result<RgbImage> {
-        let input = ImageRef::new(
-            image.width(),
-            image.height(),
-            image.as_raw(),
-            PixelType::U8x4,
-        )?;
-        self.output
-            .resize(screen.width as usize * screen.height as usize * 4, 0);
-        let mut output = Image::from_slice_u8(
-            screen.width,
-            screen.height,
-            &mut self.output,
-            PixelType::U8x4,
-        )?;
-        // Keep the legacy independent RGB channels, even under transparent
-        // pixels. Alpha is discarded after convolution, as with Triangle.
-        let options = ResizeOptions::new()
-            .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
-            .use_alpha(false);
-        self.resizer.resize(&input, &mut output, &options)?;
-        Ok(packed_rgba_to_rgb(
-            output.buffer(),
-            screen.width,
-            screen.height,
-        ))
-    }
-}
-
-fn prepare_portal_frame(
-    resize: Option<&Mutex<PortalResize>>,
-    image: &RgbaImage,
-    screen: Screen,
-    dimensions: Option<Dimensions>,
-    banner: Option<&ActionBanner>,
-    encoding: FrameEncoding,
-) -> Result<VideoFrame> {
-    let Some(resize) = resize.filter(|_| image.dimensions() != (screen.width, screen.height))
-    else {
-        return prepare_frame_from_rgba(image, screen, dimensions, banner, encoding);
-    };
-    let rgb = match resize.try_lock() {
-        Ok(mut workspace) => workspace.rgb(image, screen)?,
-        Err(_) => PortalResize::default().rgb(image, screen)?,
-    };
-    let frame = finish_rgb_frame(rgb, banner, encoding)?;
-    if let Some(dimensions) = dimensions {
-        *dimensions.write().unwrap() = image.dimensions();
-    }
-    Ok(frame)
-}
-
-fn copy_pipewire_chunk(
-    raw: &[u8],
-    offset: usize,
-    length: usize,
-    stride: i32,
-    size: Rectangle,
-    format: PixelFormat,
-    spare: &mut Vec<u8>,
-) -> Result<RgbaImage> {
-    let end = offset
-        .checked_add(length)
-        .context("PipeWire chunk overflow")?;
-    let data = raw
-        .get(offset..end)
-        .context("PipeWire chunk outside buffer")?;
-    let stride = usize::try_from(stride).context("Negative PipeWire stride")?;
-    copy_video_frame(data, size.width, size.height, stride, format, spare)
-}
-
 fn publish_pipewire_frame(
     slot: &(Mutex<FrameSlot>, Condvar),
     frame: RgbaImage,
@@ -375,7 +295,6 @@ fn publish_pipewire_frame(
         cv.notify_all();
         previous
     };
-    // A cache entry or an in-flight reader may still own the old frame.
     if let Some(previous) = previous
         && let Ok(image) = Arc::try_unwrap(previous)
     {
@@ -391,7 +310,8 @@ struct FrameSlot {
 }
 
 struct CachedPortalFrame {
-    source: Arc<RgbaImage>,
+    // Keep identity without preventing the producer from reclaiming the pixels.
+    source: Weak<RgbaImage>,
     target_dims: (u32, u32),
     banner: Option<ActionBanner>,
     encoding: FrameEncoding,
@@ -406,7 +326,7 @@ impl CachedPortalFrame {
         banner: Option<&ActionBanner>,
         encoding: FrameEncoding,
     ) -> bool {
-        Arc::ptr_eq(&self.source, source)
+        self.source.as_ptr() == Arc::as_ptr(source)
             && self.target_dims == (screen.width, screen.height)
             && self.encoding == encoding
             && match (&self.banner, banner) {
@@ -417,10 +337,57 @@ impl CachedPortalFrame {
     }
 }
 
+#[derive(Default)]
+struct PortalFrames {
+    cached: Option<CachedPortalFrame>,
+    resizer: Resizer,
+    output: RgbaImage,
+}
+
+impl PortalFrames {
+    fn prepare(
+        &mut self,
+        image: &Arc<RgbaImage>,
+        screen: Screen,
+        banner: Option<ActionBanner>,
+        encoding: FrameEncoding,
+    ) -> Result<VideoFrame> {
+        if let Some(cached) = &self.cached
+            && cached.matches(image, screen, banner.as_ref(), encoding)
+        {
+            return Ok(cached.frame.clone());
+        }
+
+        let target_dims = (screen.width, screen.height);
+        let rgb = if image.dimensions() == target_dims {
+            rgba_to_rgb(image)
+        } else {
+            if self.output.dimensions() != target_dims {
+                self.output = RgbaImage::new(screen.width, screen.height);
+            }
+            // Screen pixels are independent RGB channels, even when alpha is zero.
+            let options = ResizeOptions::new()
+                .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+                .use_alpha(false);
+            self.resizer
+                .resize(image.as_ref(), &mut self.output, &options)?;
+            rgba_to_rgb(&self.output)
+        };
+        let frame = finish_rgb_frame(rgb, banner.as_ref(), encoding)?;
+        self.cached = Some(CachedPortalFrame {
+            source: Arc::downgrade(image),
+            target_dims,
+            banner,
+            encoding,
+            frame: frame.clone(),
+        });
+        Ok(frame)
+    }
+}
+
 struct PipeWireHandle {
     slot: Arc<(Mutex<FrameSlot>, Condvar)>,
-    cache: Arc<Mutex<Option<CachedPortalFrame>>>,
-    resize: Option<Arc<Mutex<PortalResize>>>,
+    frames: Arc<Mutex<PortalFrames>>,
     quit: Mutex<Option<pw_channel::Sender<()>>>,
     _session: Arc<SessionCloser>,
 }
@@ -444,7 +411,7 @@ impl PortalCapture {
         pw_fd: OwnedFd,
         stream: &PortalStream,
         session: Arc<SessionCloser>,
-        bilinear: bool,
+        fps: f64,
     ) -> Result<Self> {
         let node_id = stream.pipe_wire_node_id();
         let logical_rect = StreamGeometry::from(stream).logical_rect();
@@ -457,7 +424,7 @@ impl PortalCapture {
             .name("pipewire-capture".into())
             .spawn(move || {
                 let result =
-                    run_pipewire_loop(pw_fd, node_id, slot_thread.clone(), quit_rx, init_tx);
+                    run_pipewire_loop(pw_fd, node_id, fps, slot_thread.clone(), quit_rx, init_tx);
                 let (lock, cv) = &*slot_thread;
                 let mut state = lock.lock().unwrap();
                 state.closed = true;
@@ -477,8 +444,7 @@ impl PortalCapture {
         Ok(Self {
             inner: Arc::new(PipeWireHandle {
                 slot,
-                cache: Arc::new(Mutex::new(None)),
-                resize: bilinear.then(Arc::default),
+                frames: Arc::default(),
                 quit: Mutex::new(Some(quit_tx)),
                 _session: session,
             }),
@@ -521,8 +487,7 @@ impl PortalCapture {
         encoding: FrameEncoding,
     ) -> Result<VideoFrame> {
         let slot = self.inner.slot.clone();
-        let cache = self.inner.cache.clone();
-        let resize = self.inner.resize.clone();
+        let frames = self.inner.frames.clone();
         tokio::task::spawn_blocking(move || {
             let image = {
                 let (lock, cv) = &*slot;
@@ -550,42 +515,36 @@ impl PortalCapture {
                     .context("No PipeWire frame received yet")?
                     .clone()
             };
-            if let Some(cached) = cache.lock().unwrap().as_ref()
-                && cached.matches(&image, screen, banner.as_ref(), encoding)
-            {
-                *dimensions.write().unwrap() = image.dimensions();
-                return Ok(cached.frame.clone());
-            }
-            let frame = prepare_portal_frame(
-                resize.as_deref(),
-                &image,
-                screen,
-                Some(dimensions),
-                banner.as_ref(),
-                encoding,
-            )?;
-            *cache.lock().unwrap() = Some(CachedPortalFrame {
-                source: image,
-                target_dims: (screen.width, screen.height),
-                banner,
-                encoding,
-                frame: frame.clone(),
-            });
+            let frame = frames
+                .lock()
+                .unwrap()
+                .prepare(&image, screen, banner, encoding)?;
+            *dimensions.write().unwrap() = image.dimensions();
             Ok(frame)
         })
         .await?
     }
 }
 
+#[derive(Default)]
 struct PwUserData {
-    format: VideoInfoRaw,
-    has_format: bool,
+    format: Option<(Rectangle, PixelFormat)>,
     spare: Vec<u8>,
+}
+
+fn video_format(param: &Pod) -> Option<(Rectangle, PixelFormat)> {
+    if format_utils::parse_format(param).ok()? != (MediaType::Video, MediaSubtype::Raw) {
+        return None;
+    }
+    let mut format = VideoInfoRaw::default();
+    format.parse(param).ok()?;
+    Some((format.size(), PixelFormat::from_spa(format.format())?))
 }
 
 fn run_pipewire_loop(
     pw_fd: OwnedFd,
     node_id: u32,
+    fps: f64,
     slot: Arc<(Mutex<FrameSlot>, Condvar)>,
     quit_rx: pw_channel::Receiver<()>,
     init_tx: std::sync::mpsc::Sender<Result<()>>,
@@ -614,11 +573,7 @@ fn run_pipewire_loop(
     let loop_err = main_loop.clone();
 
     let _listener = stream
-        .add_local_listener_with_user_data(PwUserData {
-            format: Default::default(),
-            has_format: false,
-            spare: Vec::new(),
-        })
+        .add_local_listener_with_user_data(PwUserData::default())
         .state_changed(move |_, _, _, new_state| {
             if let StreamState::Error(msg) = new_state {
                 let (lock, cv) = &*slot_state;
@@ -630,33 +585,17 @@ fn run_pipewire_loop(
             }
         })
         .param_changed(|_, user_data, id, param| {
-            let Some(param) = param else { return };
-            if id != ParamType::Format.as_raw() {
-                return;
-            }
-            let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
-                return;
-            };
-            if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
-                return;
-            }
-            let mut format = VideoInfoRaw::default();
-            if format.parse(param).is_ok() {
-                user_data.format = format;
-                user_data.has_format = true;
+            if id == ParamType::Format.as_raw() {
+                user_data.format = param.and_then(video_format);
             }
         })
         .process(move |stream, user_data| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
-            if !user_data.has_format {
-                return;
-            }
-            let Some(pixel_format) = PixelFormat::from_spa(user_data.format.format()) else {
+            let Some((size, pixel_format)) = user_data.format else {
                 return;
             };
-            let size = user_data.format.size();
             let datas = buffer.datas_mut();
             if datas.is_empty() {
                 return;
@@ -677,8 +616,7 @@ fn run_pipewire_loop(
                 pixel_format,
                 &mut user_data.spare,
             );
-            // The copy is app-owned. Dropping the buffer at callback exit
-            // returns it to PipeWire without affecting the published frame.
+            drop(buffer);
             if let Ok(image) = copied {
                 publish_pipewire_frame(&slot_proc, image, &mut user_data.spare);
             }
@@ -686,7 +624,37 @@ fn run_pipewire_loop(
         .register()
         .map_err(|e| anyhow!("PipeWire listener register failed: {e}"))?;
 
-    let obj = pod::object!(
+    let [preferred, fallback] = capture_formats(fps)?;
+    let mut params = [
+        Pod::from_bytes(&preferred).context("Invalid PipeWire format pod")?,
+        Pod::from_bytes(&fallback).context("Invalid PipeWire fallback pod")?,
+    ];
+
+    stream
+        .connect(
+            Direction::Input,
+            Some(node_id),
+            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )
+        .map_err(|e| anyhow!("PipeWire stream connect failed: {e}"))?;
+
+    let loop_quit = main_loop.clone();
+    let _quit_attach = quit_rx.attach(main_loop.loop_(), move |_| {
+        loop_quit.quit();
+    });
+
+    let _ = init_tx.send(Ok(()));
+    main_loop.run();
+    Ok(())
+}
+
+fn capture_formats(fps: f64) -> Result<[Vec<u8>; 2]> {
+    let target = Fraction {
+        num: (fps * 1000.0).ceil() as u32,
+        denom: 1000,
+    };
+    let mut base = pod::object!(
         SpaTypes::ObjectParamFormat,
         ParamType::EnumFormat,
         pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
@@ -716,52 +684,46 @@ fn run_pipewire_loop(
                 height: 1
             },
             Rectangle {
-                width: 16384,
-                height: 16384
+                width: MAX_VIDEO_DIMENSION,
+                height: MAX_VIDEO_DIMENSION
             }
         ),
-        pod::property!(
-            FormatProperties::VideoMaxFramerate,
-            Choice,
-            Range,
-            Fraction,
-            Fraction { num: 20, denom: 1 },
-            Fraction { num: 1, denom: 1 },
-            Fraction { num: 20, denom: 1 }
-        ),
+    );
+    let rate = |max| {
         pod::property!(
             FormatProperties::VideoFramerate,
             Choice,
             Range,
             Fraction,
-            Fraction { num: 30, denom: 1 },
+            target,
             Fraction { num: 0, denom: 1 },
-            Fraction { num: 120, denom: 1 }
-        ),
-    );
-    let pod_bytes = PodSerializer::serialize(IoCursor::new(Vec::new()), &pod::Value::Object(obj))
-        .map_err(|e| anyhow!("PipeWire pod serialization failed: {e:?}"))?
-        .0
-        .into_inner();
-    let mut params = [Pod::from_bytes(&pod_bytes).context("Invalid PipeWire format pod")?];
-
-    stream
-        .connect(
-            Direction::Input,
-            Some(node_id),
-            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
-            &mut params,
+            max
         )
-        .map_err(|e| anyhow!("PipeWire stream connect failed: {e}"))?;
-
-    let loop_quit = main_loop.clone();
-    let _quit_attach = quit_rx.attach(main_loop.loop_(), move |_| {
-        loop_quit.quit();
-    });
-
-    let _ = init_tx.send(Ok(()));
-    main_loop.run();
-    Ok(())
+    };
+    let mut preferred = base.clone();
+    preferred.properties.push(rate(target));
+    // With framerate 0/1 (variable), SPA uses maxFramerate instead.
+    preferred.properties.push(pod::property!(
+        FormatProperties::VideoMaxFramerate,
+        Choice,
+        Range,
+        Fraction,
+        target,
+        Fraction {
+            num: 1,
+            denom: 1000
+        },
+        target
+    ));
+    // Keep fixed-rate producers and sources with a higher minimum negotiable.
+    base.properties.push(rate(Fraction { num: 120, denom: 1 }));
+    let serialize = |obj| -> Result<Vec<u8>> {
+        let (bytes, _) =
+            PodSerializer::serialize(IoCursor::new(Vec::new()), &pod::Value::Object(obj))
+                .map_err(|e| anyhow!("PipeWire pod serialization failed: {e:?}"))?;
+        Ok(bytes.into_inner())
+    };
+    Ok([serialize(preferred)?, serialize(base)?])
 }
 
 // ============================================================================
@@ -2327,15 +2289,8 @@ fn plan_portal_transport(
     }
 }
 
-pub async fn open(mode: PortalInputMode, compositor: Compositor) -> Result<PortalOpenResult> {
-    let kde = compositor == Compositor::KdeWayland;
-    let target_height = if kde {
-        portal_height(env::var("FREEFALL_KDE_HEIGHT").ok().as_deref())
-    } else {
-        720
-    };
-    let bilinear = kde && env::var("FREEFALL_KDE_RESIZE").ok().as_deref() != Some("triangle");
-    open_with(mode, |mode| open_session(mode, target_height, bilinear)).await
+pub async fn open(mode: PortalInputMode, fps: f64) -> Result<PortalOpenResult> {
+    open_with(mode, |mode| open_session(mode, fps)).await
 }
 
 async fn open_with<T, F, Fut>(mode: PortalInputMode, mut attempt: F) -> Result<T>
@@ -2363,11 +2318,7 @@ enum SessionOpen<T = PortalOpenResult> {
     EisUnusable(anyhow::Error),
 }
 
-async fn open_session(
-    mode: PortalInputMode,
-    target_height: u32,
-    bilinear: bool,
-) -> Result<SessionOpen> {
+async fn open_session(mode: PortalInputMode, fps: f64) -> Result<SessionOpen> {
     let runtime = Handle::current();
     let screencast = Screencast::new()
         .await
@@ -2440,11 +2391,11 @@ async fn open_session(
         .await
         .map_err(|e| anyhow!("OpenPipeWireRemote failed: {e}"))?;
 
-    let capture = PortalCapture::start(pw_fd, &stream, closer.clone(), bilinear)?;
+    let capture = PortalCapture::start(pw_fd, &stream, closer.clone(), fps)?;
     let first_dims = capture.wait_first_frame(Duration::from_secs(5)).await?;
     let logical_rect = capture.logical_rect;
     let logical_size = logical_rect.map_or(first_dims, |(_, _, w, h)| (w, h));
-    let screen = scale_screen_to_height(first_dims.0, first_dims.1, target_height)?;
+    let screen = scale_screen(first_dims.0, first_dims.1)?;
 
     let node_id = stream.pipe_wire_node_id();
     let missing = missing_grant_labels(grants);
@@ -2589,6 +2540,7 @@ fn _assert_fd_trait(fd: &OwnedFd) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::capture::prepare_frame_from_rgba;
     use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
@@ -2880,6 +2832,88 @@ mod tests {
     }
 
     #[test]
+    fn pipewire_negotiates_requested_fixed_and_variable_rates() -> Result<()> {
+        use pipewire::spa::{pod::deserialize::PodDeserializer, utils::ChoiceEnum};
+
+        let rate_range = |bytes: &[u8], key: FormatProperties| {
+            let (_, pod::Value::Object(format)) =
+                PodDeserializer::deserialize_any_from(bytes).unwrap()
+            else {
+                panic!("expected a format object");
+            };
+            let prop = format
+                .properties
+                .into_iter()
+                .find(|p| p.key == key.as_raw())?;
+            let pod::Value::Choice(pod::ChoiceValue::Fraction(choice)) = prop.value else {
+                panic!("expected frame rate choices");
+            };
+            let ChoiceEnum::Range { default, min, max } = choice.1 else {
+                panic!("expected a frame rate range");
+            };
+            let value = |rate: Fraction| f64::from(rate.num) / f64::from(rate.denom);
+            Some((value(default), value(min), value(max)))
+        };
+        for fps in [0.01, 1.0, crate::config::DEFAULT_FPS, 12.25, 29.97, 30.0] {
+            let [preferred, fallback] = capture_formats(fps)?;
+            let rate = FormatProperties::VideoFramerate;
+            let max_rate = FormatProperties::VideoMaxFramerate;
+            assert_eq!(rate_range(&preferred, rate), Some((fps, 0.0, fps)));
+            let (default, min, max) = rate_range(&preferred, max_rate).unwrap();
+            assert_eq!((default, max), (fps, fps));
+            assert!(min > 0.0 && min <= fps);
+            assert_eq!(rate_range(&fallback, rate), Some((fps, 0.0, 120.0)));
+            assert_eq!(rate_range(&fallback, max_rate), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn portal_resize_preserves_rgb_across_source_and_target_changes() -> Result<()> {
+        let mut frames = PortalFrames::default();
+        let mut screen = Screen {
+            width: 64,
+            height: 32,
+            ink: false,
+        };
+        for (w, h) in [(113, 57), (164, 83), (64, 32), (23, 17)] {
+            let source = Arc::new(RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([
+                    (x * 19) as u8,
+                    (y * 7) as u8,
+                    (x ^ y) as u8,
+                    (x % 3 == 0) as u8 * 255,
+                ])
+            }));
+            let previous = (!frames.output.is_empty()).then(|| frames.output.as_ptr());
+            let fast = frames.prepare(&source, screen, None, FrameEncoding::NativeRaw)?;
+            if let Some(previous) = previous {
+                assert_eq!(previous, frames.output.as_ptr());
+            }
+            let legacy =
+                prepare_frame_from_rgba(&source, screen, None, None, FrameEncoding::NativeRaw)?;
+            let (VideoFrame::Raw { data: a, .. }, VideoFrame::Raw { data: b, .. }) = (fast, legacy)
+            else {
+                bail!("expected RGB24");
+            };
+            assert_eq!(a.len(), b.len());
+            for (&fast, &original) in a.iter().zip(b.iter()) {
+                assert!(fast.abs_diff(original) <= 2, "{fast} vs {original}");
+            }
+        }
+        screen.width = 32;
+        let source = Arc::new(RgbaImage::from_pixel(64, 64, image::Rgba([120, 80, 60, 0])));
+        let VideoFrame::Jpeg(jpeg) = frames.prepare(&source, screen, None, FrameEncoding::Jpeg)?
+        else {
+            bail!("expected JPEG");
+        };
+        let decoded = image::load_from_memory(&jpeg)?.into_rgb8();
+        assert_eq!(decoded.dimensions(), (32, 32));
+        assert!(decoded[(0, 0)].0[0].abs_diff(120) < 4);
+        Ok(())
+    }
+
+    #[test]
     fn copy_pipewire_chunk_handles_every_format_with_offset_and_padding() -> Result<()> {
         let size = Rectangle {
             width: 2,
@@ -2937,14 +2971,43 @@ mod tests {
     }
 
     #[test]
-    fn pipewire_keeps_last_valid_frame_and_reuses_only_exclusive_storage() -> Result<()> {
+    fn invalid_pipewire_chunks_leave_spare_untouched() {
+        let raw = [12; 32];
+        let mut spare = vec![99; 16];
+        for (offset, length, stride, width, height) in [
+            (usize::MAX, 2, 8, 2, 2),
+            (17, 16, 8, 2, 2),
+            (4, 15, 8, 2, 2),
+            (4, 16, -8, 2, 2),
+            (4, 16, 7, 2, 2),
+            (4, 0, 8, 2, 2),
+            (4, 16, 8, 2, 0),
+            (4, 16, 0, u32::MAX, 1),
+        ] {
+            let size = Rectangle { width, height };
+            let copied = copy_pipewire_chunk(
+                &raw,
+                offset,
+                length,
+                stride,
+                size,
+                PixelFormat::Bgrx,
+                &mut spare,
+            );
+            assert!(copied.is_err());
+            assert_eq!(spare, [99; 16]);
+        }
+    }
+
+    #[test]
+    fn pipewire_reuses_cached_pixels_but_never_an_in_flight_frame() -> Result<()> {
         let slot = (Mutex::new(FrameSlot::default()), Condvar::new());
         let mut spare = Vec::new();
         let size = Rectangle {
             width: 2,
             height: 2,
         };
-        let mut raw = [91; 24];
+        let mut raw = [91; 32];
         let first = copy_pipewire_chunk(&raw, 4, 16, 0, size, PixelFormat::Rgba, &mut spare)?;
         publish_pipewire_frame(&slot, first, &mut spare);
         let held = slot.0.lock().unwrap().latest.as_ref().unwrap().clone();
@@ -2953,41 +3016,18 @@ mod tests {
         let second = copy_pipewire_chunk(&raw, 4, 16, 8, size, PixelFormat::Bgrx, &mut spare)?;
         let second_ptr = second.as_raw().as_ptr();
         publish_pipewire_frame(&slot, second, &mut spare);
+        let mut frames = PortalFrames::default();
+        let screen = Screen {
+            width: 2,
+            height: 2,
+            ink: false,
+        };
+        let prepare = |frames: &mut PortalFrames| {
+            let image = slot.0.lock().unwrap().latest.clone().unwrap();
+            frames.prepare(&image, screen, None, FrameEncoding::NativeRaw)
+        };
+        let second_frame = prepare(&mut frames)?;
         assert!(spare.is_empty());
-        for (offset, length, stride) in [
-            (usize::MAX, 2, 8),
-            (9, 16, 8),
-            (4, 15, 8),
-            (4, 16, -8),
-            (4, 16, 7),
-            (4, 0, 8),
-        ] {
-            assert!(
-                copy_pipewire_chunk(
-                    &raw,
-                    offset,
-                    length,
-                    stride,
-                    size,
-                    PixelFormat::Bgrx,
-                    &mut spare
-                )
-                .is_err()
-            );
-        }
-        assert_eq!(
-            slot.0
-                .lock()
-                .unwrap()
-                .latest
-                .as_ref()
-                .unwrap()
-                .as_raw()
-                .as_ptr(),
-            second_ptr
-        );
-        assert_eq!(held.as_raw(), &[91; 16]);
-
         let resized = Rectangle {
             width: 4,
             height: 2,
@@ -2996,179 +3036,23 @@ mod tests {
         assert_eq!(third.dimensions(), (4, 2));
         publish_pipewire_frame(&slot, third, &mut spare);
         assert_eq!(spare.as_ptr(), second_ptr);
+        raw.fill(42);
         let fourth = copy_pipewire_chunk(&raw, 0, 16, 8, size, PixelFormat::Rgba, &mut spare)?;
         assert_eq!(fourth.as_raw().as_ptr(), second_ptr);
+        publish_pipewire_frame(&slot, fourth, &mut spare);
+        assert_eq!(second_frame, VideoFrame::rgb24(2, 2, vec![17; 12])?);
+        assert_eq!(
+            prepare(&mut frames)?,
+            VideoFrame::rgb24(2, 2, vec![42; 12])?
+        );
+
+        let smaller = copy_pipewire_chunk(&raw, 0, 16, 0, size, PixelFormat::Rgba, &mut spare)?;
+        assert_eq!(smaller.as_raw(), &[42; 16]);
+        publish_pipewire_frame(&slot, smaller, &mut spare);
+        raw.fill(23);
+        let larger = copy_pipewire_chunk(&raw, 0, 32, 0, resized, PixelFormat::Rgba, &mut spare)?;
+        assert_eq!(larger.as_raw(), &[23; 32]);
         assert_eq!(held.as_raw(), &[91; 16]);
-        Ok(())
-    }
-
-    #[test]
-    fn portal_bilinear_matches_triangle_rgb_with_straight_alpha_and_both_encodings() -> Result<()> {
-        let source = RgbaImage::from_fn(113, 57, |x, y| {
-            image::Rgba([
-                (x * 19) as u8,
-                (y * 7) as u8,
-                (x ^ y) as u8,
-                (x % 3 == 0) as u8 * 255,
-            ])
-        });
-        let opaque = RgbaImage::from_fn(113, 57, |x, y| {
-            let [r, g, b, _] = source[(x, y)].0;
-            image::Rgba([r, g, b, 255])
-        });
-        let resize = Mutex::new(PortalResize::default());
-        for (width, height) in [(64, 32), (22, 10), (120, 60)] {
-            let screen = Screen {
-                width,
-                height,
-                ink: false,
-            };
-            let bilinear = prepare_portal_frame(
-                Some(&resize),
-                &source,
-                screen,
-                None,
-                None,
-                FrameEncoding::NativeRaw,
-            )?;
-            let opacity_control = prepare_portal_frame(
-                Some(&resize),
-                &opaque,
-                screen,
-                None,
-                None,
-                FrameEncoding::NativeRaw,
-            )?;
-            assert_eq!(bilinear, opacity_control);
-            let legacy =
-                prepare_portal_frame(None, &source, screen, None, None, FrameEncoding::NativeRaw)?;
-            let (VideoFrame::Raw { data: a, .. }, VideoFrame::Raw { data: b, .. }) =
-                (bilinear, legacy)
-            else {
-                bail!("expected RGB24");
-            };
-            assert_eq!(a.len(), width as usize * height as usize * 3);
-            for (fast, legacy) in a.iter().zip(b.iter()) {
-                assert!(fast.abs_diff(*legacy) <= 2, "{fast} vs {legacy}");
-            }
-
-            let dimensions = Arc::new(std::sync::RwLock::new((0, 0)));
-            let banner = ActionBanner::new("@ff a", "cyan").context("banner")?;
-            let jpeg = prepare_portal_frame(
-                Some(&resize),
-                &source,
-                screen,
-                Some(dimensions.clone()),
-                Some(&banner),
-                FrameEncoding::Jpeg,
-            )?;
-            assert_eq!(*dimensions.read().unwrap(), source.dimensions());
-            let VideoFrame::Jpeg(jpeg) = jpeg else {
-                bail!("expected JPEG")
-            };
-            assert_eq!(
-                image::load_from_memory(&jpeg)?.into_rgb8().dimensions(),
-                (width, height)
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn kde_portal_height_preserves_three_screen_geometry_and_even_size() -> Result<()> {
-        let regions = vec![
-            region(0, 420, 1920, 1080),
-            region(1920, 420, 1920, 1080),
-            region(3840, 0, 1080, 1920),
-        ];
-        let stream = geometry(None, (4920, 1920));
-        for (configured, width, height) in [
-            (None, 1846, 720),
-            (Some("720"), 1846, 720),
-            (Some("960"), 2460, 960),
-            (Some("1080"), 2768, 1080),
-            (Some("unsupported"), 1846, 720),
-        ] {
-            let screen = scale_screen_to_height(4920, 1920, portal_height(configured))?;
-            assert_eq!((screen.width, screen.height), (width, height));
-            for (x, y) in [(960, 960), (2880, 960), (4380, 960), (4918, 1918)] {
-                let pixel = (x * width / 4920, y * height / 1920);
-                let mapped = eis_point(&regions, None, stream, (width, height), pixel)?;
-                assert_near(mapped, (x as f32, y as f32), 3.0);
-            }
-            let gap = eis_point(&regions, None, stream, (width, height), (0, 0))?;
-            assert_near(gap, (0.0, 420.0), 2.0);
-            let portrait = scale_screen_to_height(1080, 1920, height)?;
-            assert_eq!(portrait.height, height);
-            assert!(portrait.width.is_multiple_of(2));
-            assert!((portrait.width as f64 - f64::from(height) * 1080.0 / 1920.0).abs() <= 1.5);
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "paired release timing, synthetic source through actual portal preparation"]
-    fn kde_portal_paired_benchmark() -> Result<()> {
-        use std::hint::black_box;
-
-        let resize = Mutex::new(PortalResize::default());
-        let source = RgbaImage::from_fn(4920, 1920, |x, y| {
-            image::Rgba([
-                (x ^ y) as u8,
-                (y * 3) as u8,
-                if (x / 3 + y / 4) % 2 == 0 { 255 } else { 0 },
-                255,
-            ])
-        });
-        for height in [720, 960, 1080] {
-            let screen = scale_screen_to_height(source.width(), source.height(), height)?;
-            let mut times = [Vec::new(), Vec::new()];
-            let mut max_delta = [0; 3];
-            for repeat in 0..10 {
-                let mut pair = [None, None];
-                for variant in [repeat % 2, 1 - repeat % 2] {
-                    let start = Instant::now();
-                    let frame = prepare_portal_frame(
-                        (variant == 1).then_some(&resize),
-                        black_box(&source),
-                        screen,
-                        None,
-                        None,
-                        FrameEncoding::NativeRaw,
-                    )?;
-                    if repeat > 0 {
-                        times[variant].push(start.elapsed().as_secs_f64() * 1000.0);
-                    }
-                    pair[variant] = Some(black_box(frame));
-                }
-                let [
-                    Some(VideoFrame::Raw { data: a, .. }),
-                    Some(VideoFrame::Raw { data: b, .. }),
-                ] = pair
-                else {
-                    bail!("expected RGB24");
-                };
-                for (a, b) in a.as_chunks::<3>().0.iter().zip(b.as_chunks::<3>().0) {
-                    for i in 0..3 {
-                        max_delta[i] = max_delta[i].max(a[i].abs_diff(b[i]));
-                    }
-                }
-            }
-            for samples in &mut times {
-                samples.sort_unstable_by(f64::total_cmp);
-            }
-            println!(
-                "{}x{} {:?} max RGB delta {:?} Triangle {:.2} ms {:?} Bilinear {:.2} ms {:?}",
-                screen.width,
-                height,
-                resize.lock().unwrap().resizer.cpu_extensions(),
-                max_delta,
-                times[0][4],
-                times[0],
-                times[1][4],
-                times[1]
-            );
-        }
         Ok(())
     }
 
@@ -3737,20 +3621,14 @@ mod tests {
         let banner_a = ActionBanner::new("@ff a", "cyan").context("banner a")?;
         let banner_b = ActionBanner::new("@ff a", "cyan").context("banner b")?;
 
-        let frame = prepare_frame_from_rgba(
+        let mut frames = PortalFrames::default();
+        frames.prepare(
             &src_a,
             screen,
-            None,
-            Some(&banner_a),
+            Some(banner_a.clone()),
             FrameEncoding::NativeRaw,
         )?;
-        let cached = CachedPortalFrame {
-            source: src_a.clone(),
-            target_dims: (screen.width, screen.height),
-            banner: Some(banner_a.clone()),
-            encoding: FrameEncoding::NativeRaw,
-            frame,
-        };
+        let cached = frames.cached.unwrap();
         assert!(cached.matches(&src_a, screen, Some(&banner_a), FrameEncoding::NativeRaw));
         assert!(!cached.matches(&src_b, screen, Some(&banner_a), FrameEncoding::NativeRaw));
         assert!(!cached.matches(
