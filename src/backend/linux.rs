@@ -1306,6 +1306,11 @@ impl Linux {
         }
         let target = self.text_target().await?;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        // EIS validates the whole command before an Enter can submit a prefix.
+        #[cfg(target_os = "linux")]
+        if self.portal.as_ref().is_some_and(PortalInput::uses_eis) {
+            return self.portal_keyboard()?.type_text(&text).await;
+        }
         for chunk in text.split_inclusive(['\n', '\t']) {
             ensure!(
                 self.dms || target != Some(HyprlandTarget::DmsLauncher),
