@@ -199,8 +199,8 @@ impl Meter {
             summary.push_str(&format!(" · Credits {credits:.2}"));
         }
         ui.label(RichText::new(summary).size(12.).color(p.muted));
-        if usage.reached {
-            ui.label(RichText::new("Limit reached").size(12.).color(p.amber));
+        if let Some(warning) = usage.warning() {
+            ui.label(RichText::new(warning).size(12.).color(p.amber));
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)

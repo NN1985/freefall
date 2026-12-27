@@ -220,7 +220,7 @@ async fn offer(State(app): State<Shared>, Json(body): Json<Offer>) -> Result<Res
         Ok((status, sdp)) if status.is_success() => {
             Ok((status, Json(json!({"transport":{"sdp":sdp}}))).into_response())
         }
-        Ok((status, _)) => Err(status),
+        Ok((status, message)) => Ok((status, Json(json!({"error": message}))).into_response()),
         Err(e) => {
             eprintln!("[OFFER] {e:#}");
             Err(StatusCode::BAD_GATEWAY)

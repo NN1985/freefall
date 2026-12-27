@@ -244,6 +244,15 @@ async function offline() {
     await disconnect(s, i === RAPID_COUNT - 1);
   }
   check(offers === canceled, 'Rapid disconnect left an offer running');
+  const rejection = 'Skydive offer failed (HTTP 403 Forbidden): Simulated denial';
+  window.fetch = (url, options) => url === '/offer'
+    ? Promise.resolve(Response.json({error:rejection}, {status:403}))
+    : originalFetch(url, options);
+  el('sessionBtn').click();
+  const denied = current;
+  await until(() => !current && denied.ws.readyState === WebSocket.CLOSED, 'offer rejection');
+  check(el('notice').textContent === rejection, 'Missing offer rejection detail');
+  window.fetch = originalFetch;
   await checkLocalSession({reject:true});
   await checkLocalSession();
   if (PLANNER) await checkLocalSession({reconnected:true});
@@ -654,7 +663,7 @@ fn check_trace(trace: &Path, live: bool, voice: bool, planner: bool) -> Result<(
     } else if live {
         2
     } else {
-        8 + RAPID_CONNECTIONS + usize::from(planner)
+        9 + RAPID_CONNECTIONS + usize::from(planner)
     };
     let ends = events.iter().filter(|e| e["dir"] == "end").count();
     if ends != expected {
@@ -682,6 +691,10 @@ fn check_trace(trace: &Path, live: bool, voice: bool, planner: bool) -> Result<(
     }
     for entry in &events {
         let message = entry["event"]["message"].as_str().unwrap_or_default();
+        if !live && message == "[FATAL] Skydive offer failed (HTTP 403 Forbidden): Simulated denial"
+        {
+            continue;
+        }
         if message.starts_with("[JS ERR]")
             || message.starts_with("[JS REJECT]")
             || message.starts_with("[FATAL]")

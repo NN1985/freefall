@@ -170,7 +170,7 @@ async fn handshake(
         memory,
     )
     .await?;
-    ensure!(status.is_success(), "Skydive offer failed (HTTP {status})");
+    ensure!(status.is_success(), "{answer}");
     ice.lock().unwrap().record_remote_sdp(&answer);
     send(
         worker.stdin()?,

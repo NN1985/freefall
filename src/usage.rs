@@ -44,6 +44,7 @@ impl Window {
 pub(crate) struct Usage {
     pub windows: Vec<Window>,
     pub reached: bool,
+    denied: bool,
     pub credits: Option<f64>,
 }
 
@@ -61,16 +62,28 @@ impl Usage {
         .filter_map(|(key, slot)| Window::parse(&limits[key], slot))
         .collect();
         let reached = limits["limit_reached"].as_bool() == Some(true);
+        let denied = limits["allowed"].as_bool() == Some(false);
         let balance = &data["credits"]["balance"];
         let credits = balance
             .as_f64()
             .or_else(|| balance.as_str()?.trim().parse().ok())
             .filter(|credits| credits.is_finite() && *credits >= 0.0);
-        (reached || !windows.is_empty()).then_some(Self {
+        (reached || denied || !windows.is_empty()).then_some(Self {
             windows,
             reached,
+            denied,
             credits,
         })
+    }
+
+    pub(crate) fn warning(&self) -> Option<&'static str> {
+        if self.reached {
+            Some("Limit reached")
+        } else if self.denied {
+            Some("Usage endpoint reports allowed=false")
+        } else {
+            None
+        }
     }
 }
 
@@ -81,8 +94,8 @@ impl fmt::Display for Usage {
             write!(f, "{separator}{label} {used}% used")?;
             separator = " · ";
         }
-        if self.reached {
-            write!(f, "{separator}Limit reached")?;
+        if let Some(warning) = self.warning() {
+            write!(f, "{separator}{warning}")?;
         }
         Ok(())
     }
@@ -92,6 +105,7 @@ impl fmt::Display for Usage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     SignIn,
+    Forbidden,
     RateLimited,
     Request,
     NotReported,
@@ -101,7 +115,8 @@ impl Failure {
     fn from_status(status: StatusCode) -> Option<Self> {
         match status {
             status if status.is_success() => None,
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Some(Self::SignIn),
+            StatusCode::UNAUTHORIZED => Some(Self::SignIn),
+            StatusCode::FORBIDDEN => Some(Self::Forbidden),
             StatusCode::TOO_MANY_REQUESTS => Some(Self::RateLimited),
             _ => Some(Self::Request),
         }
@@ -112,6 +127,7 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::SignIn => "Sign-in unavailable",
+            Self::Forbidden => "Usage check forbidden (HTTP 403)",
             Self::RateLimited => "Too many requests, try again later",
             Self::Request => "Check failed",
             Self::NotReported => "No usage reported",
@@ -193,6 +209,34 @@ mod tests {
     }
 
     #[test]
+    fn allowance_can_be_denied_without_exhausting_a_window() {
+        let usage = Usage::parse(&json!({
+            "rate_limit": {"allowed": true},
+            "skydive_rate_limit": {
+                "allowed": false, "limit_reached": false,
+                "primary_window": {"used_percent": 6}
+            }
+        }))
+        .unwrap();
+        assert!(!usage.reached);
+        assert_eq!(
+            usage.to_string(),
+            "Primary 6% used · Usage endpoint reports allowed=false"
+        );
+        let shared = Usage::parse(&json!({"rate_limit": {"allowed": false}})).unwrap();
+        assert_eq!(shared.warning(), usage.warning());
+        assert!(Usage::parse(&json!({"rate_limit": {"allowed": "false"}})).is_none());
+        assert_eq!(
+            Usage::parse(&json!({
+                "rate_limit": {"allowed": false, "limit_reached": true}
+            }))
+            .unwrap()
+            .to_string(),
+            "Limit reached"
+        );
+    }
+
+    #[test]
     fn missing_readings_are_not_zero_and_overage_is_exhausted() {
         let primary =
             |used| Usage::parse(&json!({"rate_limit": {"primary_window": {"used_percent": used}}}));
@@ -214,7 +258,7 @@ mod tests {
         for (status, failure) in [
             (200, None),
             (401, Some(Failure::SignIn)),
-            (403, Some(Failure::SignIn)),
+            (403, Some(Failure::Forbidden)),
             (429, Some(Failure::RateLimited)),
             (302, Some(Failure::Request)),
             (503, Some(Failure::Request)),

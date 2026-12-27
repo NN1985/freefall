@@ -4,9 +4,13 @@ These notes describe what freefall has exercised against the undocumented servic
 
 ## Signaling
 
-The Rust controller reads the signed-in Codex account, posts JSON to `https://chatgpt.com/realtime/sd` with bearer authentication and the ChatGPT account ID, and passes the answer SDP to the peer. It does not follow redirects. `--probe` checks account access separately without signaling a session.
+The Rust controller reads the signed-in Codex account, posts JSON to `https://chatgpt.com/realtime/sd` with bearer authentication and the ChatGPT account ID when available, and passes the answer SDP to the peer. It does not follow redirects. `--probe` checks account access separately without signaling a session.
 
 Desktop and Android clients identify themselves as `Freefall/<version> (<os>) SkydiveEvents/1` and send no `oai-client-version`. In December 2026 the offer endpoint began returning 403 for `oai-client-version` values below a moving minimum (`26.1215.40050` was refused, `26.1215.40051` accepted), while omitting the header succeeded. The user agent did not affect the result.
+
+The desktop bar checks `GET /backend-api/wham/usage?source=skydive` with the same credential resolver and headers as the offer. It prefers `skydive_rate_limit` and falls back to the shared `rate_limit`. The separate `--probe` checks general `wham/usage` and `tbo/primary` (`selection.available`). None of these checks submits an offer. A usage percentage or an availability flag cannot guarantee session access, and a 403 alone does not identify a plan restriction.
+
+Desktop clients show selected JSON error fields from a rejected offer, bounded and stripped of the current access token and account ID. A challenge marked by `cf-mitigated: challenge` is identified separately. Freefall discards unstructured bodies.
 
 Both transports share the same Rust command loop. The native worker reads length-prefixed JSON and JPEG on stdin and emits JSON lines on stdout. The optional Chrome page uses a loopback WebSocket for frames and events. Its connection ID allows one same-origin offer while the socket is active. A disconnect cancels pending signaling, releases held input and clears the overlay.
 
@@ -33,7 +37,7 @@ An abbreviated offer for a voice-only question looks like this.
 }
 ```
 
-The signaling endpoint answers any well-formed offer. The service validates the session after the data channel opens. An unknown key or unsupported value ends the session with an `error` event (`code: "invalid_session"`, `message: "Unsupported field in session.computer."` or similar, with the path in `param`). `session.created` echoes the normalized `session.computer`, including `reasoning_effort`. In December 2026 the service accepted `none`, `xlow`, `low`, `medium`, `high` and `xhigh` and rejected `minimal`, as well as `computer.speed`, `computer.model_speed`, `session.speed` and `session.service_tier`. `session.model` is a recognized key, but `"skydive"` returned "The requested model is unavailable." The macOS client reads per-engine speed options from a remote engine list, which was empty for the tested account, so Freefall does not send `session.model`.
+Once the signaling endpoint accepts an offer, the service validates the session after the data channel opens. An unknown key or unsupported value ends the session with an `error` event (`code: "invalid_session"`, `message: "Unsupported field in session.computer."` or similar, with the path in `param`). `session.created` echoes the normalized `session.computer`, including `reasoning_effort`. In December 2026 the service accepted `none`, `xlow`, `low`, `medium`, `high` and `xhigh` and rejected `minimal`, as well as `computer.speed`, `computer.model_speed`, `session.speed` and `session.service_tier`. `session.model` is a recognized key, but `"skydive"` returned "The requested model is unavailable." The macOS client reads per-engine speed options from a remote engine list, which was empty for the tested account, so Freefall does not send `session.model`.
 
 Skydive can also reject startup with `rate_limit_exceeded` after ICE connects. Like the Android client, the desktop client treats an `error` before `session.created` as a rejection and reports it immediately. Once the session is established, an `error` alone does not close it.
 

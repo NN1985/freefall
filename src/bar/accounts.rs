@@ -316,7 +316,11 @@ impl BarApp {
                         ui.ctx().request_repaint_after(Duration::from_secs(30));
                         (
                             format!("{usage} · {}", usage::age_label(checked.elapsed())),
-                            if usage.reached { p.amber } else { p.muted },
+                            if usage.warning().is_some() {
+                                p.amber
+                            } else {
+                                p.muted
+                            },
                         )
                     }
                 };
