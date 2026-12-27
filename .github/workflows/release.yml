@@ -210,6 +210,7 @@ jobs:
             README.md \
             LICENSE \
             src/brand/inter/Inter-LICENSE.txt \
+            src/ink/KaTeX-fonts-LICENSE.txt \
             "${STAGE_DIR}/"
           tar -C dist -czf "dist/${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}"
           rm -rf "${STAGE_DIR}"
@@ -308,7 +309,7 @@ jobs:
           # 1. Portable zip archive + smoke test
           $archive = Join-Path $distDir "freefall-${env:TAG}-windows-x86_64.zip"
           Compress-Archive -Force `
-            -Path "$binDir\freefall.exe","$binDir\freefall-rtc.exe","README.md","LICENSE","src/brand/inter/Inter-LICENSE.txt" `
+            -Path "$binDir\freefall.exe","$binDir\freefall-rtc.exe","README.md","LICENSE","src/brand/inter/Inter-LICENSE.txt","src/ink/KaTeX-fonts-LICENSE.txt" `
             -DestinationPath $archive
           $smoke = Join-Path $env:RUNNER_TEMP "freefall-smoke-zip"
           if (Test-Path $smoke) { Remove-Item -Recurse -Force $smoke }

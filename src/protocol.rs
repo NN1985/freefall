@@ -179,6 +179,10 @@ impl Screen {
             if x11_replies {
                 context.push_str(" For diagram labels and callouts, start the text1 text with '@label ' and supply a point at the target. Draw each box as a closed pen stroke first, then place its short label inside. Omit the prefix for ordinary floating replies.");
             }
+            let toasts = opts.mode == Mode::Webos && opts.webos_toasts_enabled();
+            if !directed && !text_only && !toasts {
+                context.push_str(r" Write formulas in text1 as LaTeX between \( and \), such as \(\frac{a}{b}\). They are drawn as equations. Do not type LaTeX into an app unless asked.");
+            }
             if !directed && text_only {
                 context.push_str(" Answer spoken or typed questions with a brief text1 ink reply.");
             } else if !directed {
@@ -1635,6 +1639,28 @@ mod tests {
             let keys = session["computer"]["keyboard"]["keys"].as_array();
             assert_eq!(keys.is_some_and(|k| k.contains(&json!("f4"))), windows);
         }
+    }
+
+    #[test]
+    fn latex_is_requested_only_where_replies_are_drawn() {
+        let screen = Screen {
+            width: 1280,
+            height: 720,
+            ink: true,
+        };
+        let asks = |args: &[&str]| {
+            let opts = Options::parse_from([&["freefall", "--mode"], args].concat());
+            screen.session(&opts)["context"]
+                .as_str()
+                .unwrap()
+                .contains(r"LaTeX between \( and \)")
+        };
+        assert!(asks(&["linux"]));
+        assert!(asks(&["ios"]));
+        assert!(asks(&["webos", "--no-webos-toasts"]));
+        // These show the reply as plain text.
+        assert!(!asks(&["webos"]));
+        assert!(!asks(&["ios", "--ios-view", "text"]));
     }
 
     #[test]

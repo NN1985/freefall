@@ -151,6 +151,7 @@ The native Kotlin/Compose Android app ([`android/`](android/)) runs directly on 
 
 - **Direct native WebRTC (`/realtime/sd`)** — Written in Rust with OpenH264 video, Opus audio, and a pre-negotiated SCTP data channel. Pure-Rust ink rendering (`tiny-skia` + `cosmic-text`) with no Cairo or Pango dependency.
 - **Click-through overlays everywhere** — `wlr-layer-shell` on Hyprland, Sway, Niri, and KDE Plasma; native GNOME Shell 45–51 extension; X SHAPE 1.1 on X11; Win32 layered transparent window on Windows; two-window native overlay on Android.
+- **Math and right-to-left replies** — Replies draw LaTeX formulas such as `\(\frac{a}{b}\)` as equations, and Hebrew and Arabic text is aligned to the right.
 - **Offline hands-free wake word** — Pure-Rust streaming Zipformer keyword spotter (`tract-onnx`). Say **“hey freefall”** to connect and **“stop freefall”** to tear down immediately — zero cloud wake-word traffic while on standby.
 - **Desktop-native integration** — Automatic described `Super` shortcut discovery on Hyprland, multi-monitor capture (`--monitors all`), allowlisted `@ff` local actions, system audio sharing, and an optional parent Codex model that directs Skydive (`--planner`).
 - **Safety & transparency built in** — Offline `--demo` mode needs no account, `--print-context` previews exact instructions before connecting, `Esc Esc` immediately stops and releases all held input, and `--probe` / `--doctor` checks your environment without capturing the screen.

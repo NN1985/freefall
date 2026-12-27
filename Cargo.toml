@@ -25,6 +25,11 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 jpeg-decoder = { version = "0.3", default-features = false }
 openh264 = "0.9"
 opus = "0.3"
+ratex-font = "0.1.16"
+ratex-katex-fonts = "0.1.16"
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-types = "0.1.16"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustfft = "6.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -40,6 +45,8 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 tract-onnx = "0.22"
+ttf-parser = "0.25"
+unicode-bidi = "0.3"
 unicode-script = "0.5"
 unicode-segmentation = "1"
 uuid = { version = "1", features = ["v4"] }

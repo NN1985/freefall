@@ -76,6 +76,7 @@
             install -Dm644 packaging/io.github.colonelpanic8.freefall.appdata.xml \
               "$out/share/metainfo/io.github.colonelpanic8.freefall.appdata.xml"
             install -Dm644 src/brand/inter/Inter-LICENSE.txt "$out/share/licenses/freefall/Inter-LICENSE.txt"
+            install -Dm644 src/ink/KaTeX-fonts-LICENSE.txt "$out/share/licenses/freefall/KaTeX-fonts-LICENSE.txt"
           '';
           postFixup = ''
             wrapProgram "$out/bin/freefall" \
