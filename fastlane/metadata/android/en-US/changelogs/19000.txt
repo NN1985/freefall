@@ -1,0 +1,4 @@
+* Added: On Linux and Windows, set `bar_corner_radius = 0` in `config.toml` for square corners on the floating bar. The default is 25.
+* Changed: Screen sharing on KDE and GNOME uses less CPU on large desktops and requests the frame rate set by `--fps`.
+* Changed: The desktop client shows the reason for HTTP 403 errors when Skydive provides one. The usage display warns when the service reports `allowed=false`.
+* ...see CHANGELOG.md for the rest.

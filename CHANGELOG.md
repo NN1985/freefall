@@ -2,6 +2,24 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.19.0]
+
+### Added
+- On Linux and Windows, set `bar_corner_radius = 0` in `config.toml` for square corners on the floating bar. The default is 25.
+
+### Changed
+- Screen sharing on KDE and GNOME uses less CPU on large desktops and requests the frame rate set by `--fps`.
+- The desktop client shows the reason for HTTP 403 errors when Skydive provides one. The usage display warns when the service reports `allowed=false`.
+
+### Fixed
+- Replies wrap on one monitor instead of stretching across screens or getting cut off on KDE, Hyprland and Umbriel. **Test overlay** previews each monitor.
+- On KDE, Freefall can type characters missing from the active keyboard layout and follows layout changes during a session.
+- Wayland input no longer stalls when a keyboard or pointer message arrives in parts during setup.
+- On busy systems, Freefall gives Hyprland more time to report which monitors are awake.
+
+### Security
+- You can now [report vulnerabilities privately on GitHub](https://github.com/colonelpanic8/freefall/security/advisories/new).
+
 ## [0.18.1]
 
 ### Fixed

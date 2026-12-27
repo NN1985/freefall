@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.19.0" date="2026-12-26">
+      <description>
+        <p>Reduces CPU use when sharing large desktops on KDE and GNOME, keeps replies on one monitor, and improves typing on KDE. You can now adjust the corners of the floating bar and see more detail when Skydive refuses a session.</p>
+      </description>
+    </release>
     <release version="0.18.1" date="2026-12-23">
       <description>
         <p>Improves LG TV sessions in the Android app: clearer status when typing, a visible preview after sending, and reliable detection of a TV that is off.</p>
