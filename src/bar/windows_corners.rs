@@ -7,9 +7,7 @@ use std::num::NonZeroIsize;
 struct Shape {
     left: i32,
     top: i32,
-    /// Exclusive right bound passed to `CreateRoundRectRgn` (`left + width + 1`).
     right_exclusive: i32,
-    /// Exclusive bottom bound passed to `CreateRoundRectRgn` (`top + height + 1`).
     bottom_exclusive: i32,
     diameter: i32,
 }
@@ -26,24 +24,18 @@ impl Shape {
         if !scale.is_finite() || scale <= 0.0 || left < 0 || top < 0 || width <= 0 || height <= 0 {
             return None;
         }
-        // GDI CreateRoundRectRgn excludes the right and bottom edges.
-        let right_exclusive = left.checked_add(width)?.checked_add(1)?;
-        let bottom_exclusive = top.checked_add(height)?.checked_add(1)?;
         let raw_diameter = (2.0 * f32::from(radius) * scale).round();
-        if !raw_diameter.is_finite() || raw_diameter <= 0.0 {
+        if !raw_diameter.is_finite() {
             return None;
         }
-        let max_diameter = width.min(height);
-        let diameter = if raw_diameter >= max_diameter as f32 {
-            max_diameter
-        } else {
-            raw_diameter as i32
-        };
-        (diameter > 0).then_some(Self {
+        let diameter = (raw_diameter as i32).min(width).min(height);
+        // Only CreateRoundRectRgn needs an extra pixel on the right and bottom.
+        let extra = i32::from(diameter > 0);
+        Some(Self {
             left,
             top,
-            right_exclusive,
-            bottom_exclusive,
+            right_exclusive: left.checked_add(width)?.checked_add(extra)?,
+            bottom_exclusive: top.checked_add(height)?.checked_add(extra)?,
             diameter,
         })
     }
@@ -134,7 +126,7 @@ impl BarRegion {
             Shape::from_physical_rect(left, top, width, height, scale, radius)
         });
         self.sync_with(window.hwnd, shape, |hwnd, shape| {
-            apply_round_rect_region(hwnd, shape, redraw)
+            apply_region(hwnd, shape, redraw)
         })
     }
 }
@@ -181,24 +173,33 @@ fn client_bounds_in_window(hwnd: NonZeroIsize) -> Option<(i32, i32, i32, i32)> {
 }
 
 #[cfg(windows)]
-fn apply_round_rect_region(hwnd: NonZeroIsize, shape: Shape, redraw: bool) -> bool {
+fn apply_region(hwnd: NonZeroIsize, shape: Shape, redraw: bool) -> bool {
     use windows_sys::Win32::{
         Foundation::HWND,
-        Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+        Graphics::Gdi::{CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
     };
 
     // SAFETY: `hwnd` is this undecorated window on the UI thread. All bounds
     // were overflow-checked in `Shape::from_physical_rect`, and Windows takes
     // ownership of `region` only when `SetWindowRgn` returns non-zero.
     unsafe {
-        let region = CreateRoundRectRgn(
-            shape.left,
-            shape.top,
-            shape.right_exclusive,
-            shape.bottom_exclusive,
-            shape.diameter,
-            shape.diameter,
-        );
+        let region = if shape.diameter == 0 {
+            CreateRectRgn(
+                shape.left,
+                shape.top,
+                shape.right_exclusive,
+                shape.bottom_exclusive,
+            )
+        } else {
+            CreateRoundRectRgn(
+                shape.left,
+                shape.top,
+                shape.right_exclusive,
+                shape.bottom_exclusive,
+                shape.diameter,
+                shape.diameter,
+            )
+        };
         if region.is_null() {
             return false;
         }
@@ -214,7 +215,7 @@ fn apply_round_rect_region(hwnd: NonZeroIsize, shape: Shape, redraw: bool) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bar::BAR_RADIUS;
+    use crate::config::MAX_BAR_CORNER_RADIUS as BAR_RADIUS;
 
     #[test]
     fn collapsed_pill_has_half_circle_ends_and_the_panel_keeps_them() {
@@ -296,7 +297,6 @@ mod tests {
             Shape::from_physical_rect(0, 0, 540, 75, f32::INFINITY, BAR_RADIUS),
             None
         );
-        assert_eq!(Shape::from_physical_rect(0, 0, 540, 75, 1.5, 0), None);
         assert_eq!(
             Shape::from_physical_rect(0, 0, i32::MAX, 75, 1.5, BAR_RADIUS),
             None
@@ -305,6 +305,27 @@ mod tests {
             Shape::from_physical_rect(10, 0, i32::MAX - 10, 75, 1.5, BAR_RADIUS),
             None
         );
+    }
+
+    #[test]
+    fn reloading_square_corners_replaces_the_rounded_region_on_the_same_window() {
+        let hwnd = NonZeroIsize::new(1).unwrap();
+        let mut region = BarRegion::default();
+        for (radius, diameter, right, bottom) in
+            [(12, 36, 542, 78), (0, 0, 541, 77), (25, 75, 542, 78)]
+        {
+            let shape = Shape::from_physical_rect(1, 2, 540, 75, 1.5, radius);
+            let mut applied = None;
+            region.sync_with(hwnd, shape, |_, shape| {
+                applied = Some((
+                    shape.diameter,
+                    shape.right_exclusive,
+                    shape.bottom_exclusive,
+                ));
+                true
+            });
+            assert_eq!(applied, Some((diameter, right, bottom)));
+        }
     }
 
     #[test]
