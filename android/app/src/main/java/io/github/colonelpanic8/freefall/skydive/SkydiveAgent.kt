@@ -588,6 +588,8 @@ class SkydiveAgent(
         } catch (error: SkydiveRejected) {
             uncertain = false
             status = "not_dispatched"
+            // Commands chosen before Skydive could see this refusal must not run, such as Enter after refused text.
+            lastInputNtpMillis = currentTimeMillis() + NTP_EPOCH_MILLIS
             throw error
         } finally {
             steps +=

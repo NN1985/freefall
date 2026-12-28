@@ -684,6 +684,7 @@ internal class AndroidSkydiveSession(
                 }
             }
         }
+        var refusal: String? = null
         try {
             return inputs.withLock {
                 checkScreen()
@@ -705,8 +706,10 @@ internal class AndroidSkydiveSession(
                     route.report(detail)
                     throw SkydiveFailure(detail, inputUncertain = error.inputUncertain)
                 } catch (error: PortalCommandFailure) {
-                    // A TV refuses harmless things, such as typing with no text field focused.
-                    if (television && !error.dispatched) throw SkydiveRejected(error.detail)
+                    if (isHarmlessRefusal(command.method, television, error)) {
+                        refusal = error.detail
+                        throw SkydiveRejected(error.detail)
+                    }
                     val message = formatScreenControlFailure(route.name, error)
                     if (error.recoverable) route.report(message)
                     throw SkydiveFailure(message, inputUncertain = error.dispatched)
@@ -728,7 +731,11 @@ internal class AndroidSkydiveSession(
             withContext(Dispatchers.Main.immediate) {
                 activeTone = HudTone.LISTENING
                 if (Build.VERSION.SDK_INT >= 26 && overlayProblem == null) {
-                    updateHud(tone = if (microphoneProblem == null && streamProblem == null) HudTone.LISTENING else HudTone.MUTED_OR_WARN)
+                    val listening = refusal == null && microphoneProblem == null && streamProblem == null
+                    updateHud(
+                        tone = if (listening) HudTone.LISTENING else HudTone.MUTED_OR_WARN,
+                        statusOverride = refusal?.let { "Couldn't type: $it" },
+                    )
                 }
             }
         }
@@ -760,6 +767,13 @@ internal class AndroidSkydiveSession(
         const val PREVIEW_INTERVAL_MS = 140L
     }
 }
+
+/** Nothing reached the device and screen control still works, so only this command fails. */
+internal fun isHarmlessRefusal(
+    method: String,
+    television: Boolean,
+    error: PortalCommandFailure,
+): Boolean = !error.dispatched && (television || (method == "keyboard/input" && !error.recoverable))
 
 internal fun formatScreenControlFailure(
     routeName: String,
