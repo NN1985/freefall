@@ -18,10 +18,12 @@ for bin in freefall freefall-rtc freefall-wayland; do
   install -m 0755 "${BIN_DIR}/${bin}" "${APPDIR}/usr/bin/${bin}"
 done
 
+# The awk lookups below read all their input. Exiting early can kill ldd or
+# ldconfig with SIGPIPE, which pipefail turns into a failed build.
 # Bundle libopus if available so freefall-rtc runs even without distro opus installed.
 # Leave libc, libgbm, libxcb, and GL/EGL to the host so host Mesa/NVIDIA GPU
 # drivers work across distributions.
-OPUS_PATH="$(ldd "${BIN_DIR}/freefall-rtc" | awk '/libopus\.so/ {print $3; exit}')"
+OPUS_PATH="$(ldd "${BIN_DIR}/freefall-rtc" | awk '/libopus\.so/ && !found++ {print $3}')"
 if [[ -n "${OPUS_PATH}" && -r "${OPUS_PATH}" ]]; then
   cp -L "${OPUS_PATH}" "${APPDIR}/usr/lib/libopus.so.0"
 fi
@@ -31,9 +33,9 @@ fi
 # lacks them, so the control bar still starts on X11 systems without PipeWire.
 # winit loads libxkbcommon-x11 at runtime, so ldd does not list it.
 for lib in libpipewire-0.3.so.0 libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
-  LIB_PATH="$(ldd "${BIN_DIR}/freefall" | awk -v lib="${lib}" '$1 == lib {print $3; exit}')"
+  LIB_PATH="$(ldd "${BIN_DIR}/freefall" | awk -v lib="${lib}" '$1 == lib && !found++ {print $3}')"
   if [[ -z "${LIB_PATH}" ]]; then
-    LIB_PATH="$(/sbin/ldconfig -p | awk -v lib="${lib}" '$1 == lib {print $NF; exit}')"
+    LIB_PATH="$(/sbin/ldconfig -p | awk -v lib="${lib}" '$1 == lib && !found++ {print $NF}')"
   fi
   if [[ -z "${LIB_PATH}" || ! -r "${LIB_PATH}" ]]; then
     echo "${lib} not found for ${BIN_DIR}/freefall" >&2
