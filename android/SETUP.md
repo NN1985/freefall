@@ -300,6 +300,18 @@ freefall_adb shell dumpsys activity activities |
   main screen, then with the gesture. Android must deliver the invocation.
 - **Screen control fails** — Confirm Shizuku is running and Freefall is
   authorized. A ROM may still reject the secondary display or input.
+- **Shizuku did not start Freefall's helper in time** — On some MediaTek
+  devices, Shizuku runs and Freefall is authorized, but Android crashes the
+  helper process before Freefall's code loads. See
+  [Shizuku issue 1198](https://github.com/RikkaApps/Shizuku/issues/1198).
+  If restarting Shizuku does not help, check for an update. An
+  [upstream change](https://github.com/RikkaApps/Shizuku-API/commit/707ea66b11a1a974b975a3b4af4e9fe57c0f11cd)
+  removes the call that crashes, but it is newer than Shizuku 13.6.0 and
+  Freefall cannot apply it for you. Until your Shizuku includes it, set up
+  Portal and choose **Settings → Screen control → Portal first**. Turn
+  **Virtual display** off and use **Share screen**. Portal only works for that
+  regular screen share. Voice assistant, virtual display and locked use still
+  need Shizuku's helper.
 - **Only wallpaper appears** — Confirm version 0.12.6 or later. Use **Home** in
   the preview or ask the assistant to open Apps. During an authorized test,
   check that `VirtualAppsActivity` and then Calculator appear on the same

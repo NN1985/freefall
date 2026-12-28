@@ -185,6 +185,7 @@ class ShizukuControlHost internal constructor(
     @Volatile
     private var listenersRegistered = false
 
+    private val startupTimeoutMillis = minOf(bindTimeoutMillis, STARTUP_TIMEOUT_MILLIS)
     private val ipcExecutor = ipcDispatcher.asExecutor()
     private var surface: WeakReference<ComponentActivity>? = null
 
@@ -273,27 +274,6 @@ class ShizukuControlHost internal constructor(
 
     fun openShizukuApp(): Boolean = bridge.openApp()
 
-    suspend fun unavailableReason(): String? =
-        withContext(mainDispatcher) {
-            when (val status = accessStatus()) {
-                ALLOWED -> {
-                    null
-                }
-
-                NOT_ALLOWED -> {
-                    when {
-                        permissionDenied -> PERMISSION_DENIED
-                        !hasForegroundSurface() -> SURFACE_REQUIRED
-                        else -> null
-                    }
-                }
-
-                else -> {
-                    status
-                }
-            }
-        }
-
     suspend fun accessStatus(): String =
         try {
             ipc(bindTimeoutMillis) {
@@ -316,6 +296,28 @@ class ShizukuControlHost internal constructor(
             } catch (error: ShizukuUnavailableException) {
                 error.message ?: accessStatus()
             }
+        }
+
+    /** Connects the helper before the first capture, leaving time in the startup budget to report a failure or try another route. */
+    suspend fun prepareForSession() {
+        requireServiceForStartup()
+    }
+
+    private suspend fun requireServiceForStartup(): IDeviceControl =
+        withContext(mainDispatcher) {
+            val started = clockMillis()
+            val status =
+                withTimeoutOrNull(startupTimeoutMillis) {
+                    if (restartMutex.isLocked) restartMutex.withLock {}
+                    accessStatus()
+                } ?: throw ShizukuUnavailableException(HELPER_TIMEOUT)
+            if (status == NOT_ALLOWED && permissionDenied) throw ShizukuUnavailableException(PERMISSION_DENIED)
+            ensureAccess(status, interactive = false)
+            // Give the helper its full allowance after a permission prompt.
+            val elapsed = if (status == NOT_ALLOWED) 0L else clockMillis() - started
+            withTimeoutOrNull(startupTimeoutMillis - elapsed) {
+                connectHelper(bindTimeoutMillis)
+            } ?: throw ShizukuUnavailableException(HELPER_TIMEOUT)
         }
 
     suspend fun restartHelper() {
@@ -404,7 +406,7 @@ class ShizukuControlHost internal constructor(
             private set
 
         suspend fun open() {
-            val bound = withContext(mainDispatcher) { requireService(interactive = false) }
+            val bound = requireServiceForStartup()
             helper = bound
             displayId =
                 call(bound, VIRTUAL_TIMEOUT_MILLIS) {
@@ -713,7 +715,14 @@ class ShizukuControlHost internal constructor(
         interactive: Boolean,
         timeoutMillis: Long,
     ): IDeviceControl {
-        val status = accessStatus()
+        ensureAccess(accessStatus(), interactive)
+        return connectHelper(timeoutMillis)
+    }
+
+    private suspend fun ensureAccess(
+        status: String,
+        interactive: Boolean,
+    ) {
         if (status != ALLOWED) {
             if (status != NOT_ALLOWED) throw ShizukuUnavailableException(status)
             if (!hasForegroundSurface()) throw ShizukuUnavailableException(SURFACE_REQUIRED)
@@ -721,6 +730,9 @@ class ShizukuControlHost internal constructor(
         } else {
             permissionDenied = false
         }
+    }
+
+    private suspend fun connectHelper(timeoutMillis: Long): IDeviceControl {
         service?.takeIf { bridge.isServiceAlive(it) }?.let { return it }
         pendingBinding?.let { return awaitBinding(it, timeoutMillis) }
         val binding = CompletableDeferred<IDeviceControl>()
@@ -812,6 +824,7 @@ class ShizukuControlHost internal constructor(
         private const val HUNG_CANCEL_MILLIS = 2_500L
         private const val FRAME_TIMEOUT_MILLIS = 4_000L
         private const val BIND_TIMEOUT_MILLIS = 10_000L
+        private const val STARTUP_TIMEOUT_MILLIS = 6_000L
         private const val TIMEOUT_MILLIS = 15_000L
         private const val VIRTUAL_TIMEOUT_MILLIS = 5_000L
         private const val VIRTUAL_WIDTH = 720

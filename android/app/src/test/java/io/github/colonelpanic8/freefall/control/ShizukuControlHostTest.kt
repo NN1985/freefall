@@ -47,7 +47,7 @@ class ShizukuControlHostTest {
             bridge.onBind = { host.onHelperConnected(FakeDeviceControl()) }
 
             assertEquals(ShizukuControlHost.ALLOWED, host.accessStatus())
-            assertEquals(null, host.unavailableReason())
+            host.prepareForSession()
             assertEquals(ShizukuControlHost.ALLOWED, host.requestAccess())
         }
 
@@ -943,7 +943,7 @@ class ShizukuControlHostTest {
         assertFalse(canRetryCommandAfterReconnect(IllegalArgumentException("Unsupported command")))
     }
 
-    private class FakeShizukuBridge(
+    internal class FakeShizukuBridge(
         var installed: Boolean = true,
         var binderAlive: Boolean = true,
         var granted: Boolean = false,
@@ -1018,7 +1018,7 @@ class ShizukuControlHostTest {
         }
     }
 
-    private class FakeDeviceControl(
+    internal class FakeDeviceControl(
         var commandHandler: (String?, String?, Long) -> String = { _, _, _ -> """{"ok":true}""" },
         var videoFrameHandler: (IntArray?, Long) -> Bitmap? = { _, _ -> null },
     ) : IDeviceControl {
