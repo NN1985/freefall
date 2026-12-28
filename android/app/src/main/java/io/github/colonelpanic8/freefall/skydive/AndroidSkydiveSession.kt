@@ -707,7 +707,7 @@ internal class AndroidSkydiveSession(
                     throw SkydiveFailure(detail, inputUncertain = error.inputUncertain)
                 } catch (error: PortalCommandFailure) {
                     if (isHarmlessRefusal(command.method, television, error)) {
-                        refusal = error.detail
+                        if (command.method == "keyboard/input") refusal = error.detail
                         throw SkydiveRejected(error.detail)
                     }
                     val message = formatScreenControlFailure(route.name, error)
