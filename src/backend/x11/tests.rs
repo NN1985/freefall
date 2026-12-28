@@ -427,6 +427,10 @@ fn replies_survive_missing_points_and_gaps_and_callouts_stay_on_one_screen() -> 
     }
     assert!(layout.paint(&ink)?.data().iter().all(|&b| b == 0));
     let edge = video(&layout, 2356, 1760);
+    let formula = format!(r"\[{}\]", ["x_1"; 45].join("+"));
+    let wide =
+        json!({"type":"text1","text":format!("@label {formula}"),"points":[[edge.x,edge.y]]});
+    assert_eq!(ink.caption(&wide, &layout)?, Some(formula.as_str()));
     let label = json!({"type":"computer.ink","tool":"text1","text":"@label Settings","points":[[edge.x,edge.y]]});
     assert_eq!(ink.caption(&label, &layout)?, None);
     let image = layout.paint(&ink)?;

@@ -53,6 +53,7 @@ install -D -m 0644 "${REPO_ROOT}/packaging/io.github.colonelpanic8.freefall.appd
   "${APPDIR}/usr/share/metainfo/io.github.colonelpanic8.freefall.appdata.xml"
 install -m 0644 "${REPO_ROOT}/LICENSE" "${APPDIR}/usr/share/licenses/freefall/LICENSE"
 install -m 0644 "${REPO_ROOT}/src/brand/inter/Inter-LICENSE.txt" "${APPDIR}/usr/share/licenses/freefall/Inter-LICENSE.txt"
+install -m 0644 "${REPO_ROOT}/src/ink/KaTeX-fonts-LICENSE.txt" "${APPDIR}/usr/share/licenses/freefall/KaTeX-fonts-LICENSE.txt"
 
 cat > "${APPDIR}/AppRun" <<'EOF'
 #!/usr/bin/env sh

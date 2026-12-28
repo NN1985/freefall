@@ -6,7 +6,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use cosmic_text::Weight;
 use serde::{Deserialize, Serialize};
 use tiny_skia::{FillRule, Pixmap, Transform};
 use tokio::sync::watch;
@@ -158,24 +157,28 @@ fn surface(image: &mut Pixmap, rect: (i32, i32, i32, i32), radius: f32, color: C
 }
 
 // Limit shaping work and bubble height, leaving the complete response in Log.
-fn fit(text: &str, size: u8, width: i32, height: i32) -> Result<TextBlock> {
-    let shape =
-        |s: &str| TextBlock::with_weight(s, size.clamp(14, 23).into(), width, Weight::MEDIUM);
+fn fit(text: &str, badge: Badge, size: u8, width: i32, height: i32) -> Result<TextBlock> {
+    let shape = |s: &str, width| {
+        TextBlock::caption(
+            s,
+            size.clamp(14, 23).into(),
+            width,
+            matches!(badge, Badge::Reply(_)),
+        )
+    };
     let end = text.char_indices().nth(1024).map_or(text.len(), |(n, _)| n);
     if end == text.len() {
-        let block = shape(text)?;
+        let block = shape(text, width)?;
         if block.height <= height {
             // Balance short multi-line messages instead of leaving a single
             // trailing word on a wide bubble. Preserve explicit line breaks.
             if (2..=4).contains(&block.line_count()) && !text.contains('\n') {
                 for percent in [60, 70, 80, 90] {
-                    let candidate = TextBlock::with_weight(
-                        text,
-                        size.clamp(14, 23).into(),
-                        width * percent / 100,
-                        Weight::MEDIUM,
-                    )?;
-                    if candidate.line_count() == block.line_count() {
+                    let candidate = shape(text, width * percent / 100)?;
+                    if candidate.line_count() == block.line_count()
+                        && candidate.scale() == block.scale()
+                        && candidate.height <= height
+                    {
                         return Ok(candidate);
                     }
                 }
@@ -186,10 +189,10 @@ fn fit(text: &str, size: u8, width: i32, height: i32) -> Result<TextBlock> {
     let mut boundaries: Vec<_> = text[..end].char_indices().map(|(n, _)| n).collect();
     boundaries.push(end);
     let (mut low, mut high) = (0, boundaries.len());
-    let mut best = shape("…")?;
+    let mut best = shape("…", width)?;
     while low < high {
         let mid = (low + high) / 2;
-        let candidate = shape(&format!("{}…", text[..boundaries[mid]].trim_end()))?;
+        let candidate = shape(&format!("{}…", text[..boundaries[mid]].trim_end()), width)?;
         if candidate.height <= height {
             best = candidate;
             low = mid + 1;
@@ -229,9 +232,9 @@ impl Card {
     fn new(text: &str, badge: Badge, font: u8, rect: Rect) -> Result<Self> {
         let (w, h) = (WIDTH.min(rect.width as i32), HEIGHT.min(rect.height as i32));
         ensure!(w >= 120 && h >= 160, "Display too small for a reply");
-        let message = fit(text, font, w - 52, h - 130)?;
+        let message = fit(text, badge, font, w - 52, h - 130)?;
         let (name, dot) = badge.style();
-        let status = TextBlock::with_weight(name, 12.0, 84, Weight::BOLD)?;
+        let status = TextBlock::new(name, 12.0, 84)?;
         let mark = image::load_from_memory(brand::ICON)?
             .resize_exact(28, 28, image::imageops::FilterType::Lanczos3)
             .into_rgba8();
@@ -643,6 +646,54 @@ impl Replies {
 mod tests {
     use super::*;
     use crate::options::Monitors;
+
+    #[test]
+    fn only_replies_interpret_math_in_the_caption_window() -> Result<()> {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        let message = |badge| Card::new(r"Check \[x\] here", badge, 17, rect);
+        assert_eq!(message(Badge::Reply("Listening"))?.message.line_count(), 3);
+        for badge in [Badge::Checking, Badge::Blocked] {
+            assert_eq!(message(badge)?.message.line_count(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_formulas_shrink_to_fit_the_reply_window() -> Result<()> {
+        let width = WIDTH - 52;
+        for text in [
+            r"\[(a+b)^6=a^6+6a^5b+15a^4b^2+20a^3b^3+15a^2b^4+6ab^5+b^6\]",
+            r"The expansion is \[(a+b)^6=a^6+6a^5b+15a^4b^2+20a^3b^3+15a^2b^4+6ab^5+b^6\]",
+        ] {
+            let block = fit(text, Badge::Reply("Listening"), 17, width, HEIGHT - 130)?;
+            assert!(block.scale() < 1.0 && block.width <= width);
+            // Every painted pixel is inside the text area.
+            let margin = 60;
+            let (w, h) = (block.width + 2 * margin, block.height + 2 * margin);
+            let mut image = Pixmap::new(w as u32, h as u32).unwrap();
+            block.draw(&mut image, margin, margin, Color(1., 1., 1., 1.));
+            let painted = |x: i32, y: i32| image.pixel(x as u32, y as u32).unwrap().alpha() > 0;
+            let outside = |x: i32, y: i32| {
+                !(margin - 1..=margin + block.width).contains(&x)
+                    || !(margin..margin + block.height).contains(&y)
+            };
+            let pixels = || (0..h).flat_map(|y| (0..w).map(move |x| (x, y)));
+            assert!(pixels().any(|(x, y)| painted(x, y)));
+            assert!(!pixels().any(|(x, y)| outside(x, y) && painted(x, y)));
+        }
+        // Balancing short lines must not shrink a formula that already fits.
+        let text = r"Here is the short expansion of the square: $(a+b)^2=a^2+2ab+b^2$";
+        assert_eq!(
+            fit(text, Badge::Reply("Listening"), 17, width, HEIGHT - 130)?.scale(),
+            1.0
+        );
+        Ok(())
+    }
 
     #[test]
     fn safety_overlays_preserve_replies_and_respect_visibility() -> Result<()> {

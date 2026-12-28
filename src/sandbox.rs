@@ -90,7 +90,7 @@ impl Sandbox {
         }
 
         let text = |pixmap: &mut Pixmap, x: f64, y: f64, size: f64, s: &str| -> Result<()> {
-            let mut block = TextBlock::new(s, size, width - x as i32 - 15)?;
+            let block = TextBlock::new(s, size, width - x as i32 - 15)?;
             block.draw(
                 pixmap,
                 x.round() as i32,

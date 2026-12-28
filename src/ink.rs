@@ -8,8 +8,8 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use cosmic_text::{
-    Attrs, Buffer, Color as TextColor, Family, FontSystem, LayoutGlyph, Metrics, Shaping,
-    SwashCache, Weight, Wrap,
+    Attrs, AttrsList, Buffer, BufferLine, Color as TextColor, Family, FontSystem, LayoutGlyph,
+    LineEnding, LineIter, Metrics, Shaping, SwashCache, Weight, Wrap,
 };
 use serde_json::Value;
 use tiny_skia::{
@@ -20,7 +20,11 @@ use tiny_skia::{
 mod card;
 #[cfg(any(windows, test))]
 pub(crate) mod dismiss;
+mod math;
+mod paragraph;
 use card::{Card, intersects};
+use math::Formula;
+use paragraph::Paragraph;
 
 type Point = (f64, f64);
 /// Left, top, width and height of the video region a text card must stay inside.
@@ -167,93 +171,144 @@ fn blend_pixel(pixmap: &mut Pixmap, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) 
     dst[3] = (sa + (u32::from(dst[3]) * inv + 127) / 255).min(255) as u8;
 }
 
+/// How a piece of text is set. Only replies and labels read LaTeX.
+#[derive(Clone, Copy)]
+struct TextStyle {
+    weight: Weight,
+    spacing: f64,
+    math: bool,
+}
+
+/// Labels and replies drawn as ink.
+const INK_TEXT: TextStyle = TextStyle {
+    weight: Weight::MEDIUM,
+    spacing: 1.36,
+    math: true,
+};
+
 pub(crate) struct TextBlock {
-    buffer: Buffer,
+    text: ShapedText,
+    /// Below 1 when a formula is wider than the space given and must shrink to fit.
+    scale: f32,
     pub(crate) width: i32,
     pub(crate) height: i32,
 }
 
 impl TextBlock {
     pub(crate) fn new(text: &str, size: f64, max_width: i32) -> Result<Self> {
-        Self::styled(text, size, max_width, Weight::BOLD, 1.25)
+        Self::styled(
+            text,
+            size,
+            max_width,
+            TextStyle {
+                weight: Weight::BOLD,
+                spacing: 1.25,
+                math: false,
+            },
+        )
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn line_count(&self) -> usize {
-        self.buffer.layout_runs().count()
+        self.text.lines.len()
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn with_weight(
-        text: &str,
-        size: f64,
-        max_width: i32,
-        weight: Weight,
-    ) -> Result<Self> {
-        Self::styled(text, size, max_width, weight, 1.25)
+    pub(crate) fn scale(&self) -> f32 {
+        self.scale
     }
 
-    fn styled(text: &str, size: f64, max_width: i32, weight: Weight, spacing: f64) -> Result<Self> {
-        ensure!(
-            !text.contains('\0') && text.len() <= 64 * 1024,
-            "Invalid display text"
-        );
-        let font_size = (size as f32).max(1.0);
-        let line_height = ((size * spacing).ceil() as f32).max(font_size + 1.0);
-        let mut engine = text_engine().lock().unwrap();
-        let mut buffer = Buffer::new(
-            &mut engine.font_system,
-            Metrics::new(font_size, line_height),
-        );
-        let mut borrowed = buffer.borrow_with(&mut engine.font_system);
-        borrowed.set_wrap(Wrap::WordOrGlyph);
-        borrowed.set_size(Some(max_width.max(1) as f32), None);
-        let attrs = Attrs::new().family(Family::SansSerif).weight(weight);
-        borrowed.set_text(text, &attrs, Shaping::Advanced, None);
-        borrowed.shape_until_scroll(false);
+    #[cfg(target_os = "linux")]
+    pub(crate) fn caption(text: &str, size: f64, max_width: i32, is_reply: bool) -> Result<Self> {
+        Self::styled(
+            text,
+            size,
+            max_width,
+            TextStyle {
+                weight: Weight::MEDIUM,
+                spacing: 1.25,
+                math: is_reply,
+            },
+        )
+    }
 
-        let mut max_w = 0.0f32;
-        let mut total_h = 0.0f32;
-        for run in buffer.layout_runs() {
-            max_w = max_w.max(run.line_w);
-            total_h = total_h.max(run.line_top + run.line_height);
-        }
+    fn styled(text: &str, size: f64, max_width: i32, style: TextStyle) -> Result<Self> {
+        let text = shape_text(text, size, max_width, style, false)?;
+        let scale = if text.lines.iter().any(|line| !line.math.is_empty()) {
+            (max_width.max(1) as f32 / text.width).min(1.0)
+        } else {
+            1.0
+        };
         Ok(Self {
-            buffer,
-            width: max_w.ceil().max(1.0) as i32,
-            height: total_h.ceil().max(1.0) as i32,
+            width: (text.width * scale) as i32,
+            height: (text.height() * scale).ceil().max(1.0) as i32,
+            scale,
+            text,
         })
     }
 
-    pub(crate) fn draw(&mut self, pixmap: &mut Pixmap, ox: i32, oy: i32, color: Color) {
-        let mut engine = text_engine().lock().unwrap();
-        let TextEngine {
-            font_system,
-            swash_cache,
-        } = &mut *engine;
-        self.buffer.draw(
-            font_system,
-            swash_cache,
-            color.to_text_color(),
-            |x, y, w, h, c| {
-                let (r, g, b, a) = c.as_rgba_tuple();
-                if a == 0 {
-                    return;
-                }
-                for dy in 0..h as i32 {
-                    for dx in 0..w as i32 {
-                        blend_pixel(pixmap, ox + x + dx, oy + y + dy, r, g, b, a);
-                    }
-                }
-            },
-        );
+    pub(crate) fn draw(&self, pixmap: &mut Pixmap, ox: i32, oy: i32, color: Color) {
+        let layout = TextLayout {
+            lines: &self.text.lines,
+            reveals: None,
+            pad_x: 0.0,
+            pad_y: 0.0,
+            box_w: self.text.width,
+            box_h: self.text.height(),
+            color,
+        };
+        rasterize_shaped_lines(pixmap, &layout, self.scale, (ox, oy), (0.0, 0.0));
     }
+}
+
+fn shape_buffer(paragraphs: &[Paragraph], metrics: Metrics, width: f32, weight: Weight) -> Buffer {
+    let attrs = Attrs::new().family(Family::SansSerif).weight(weight);
+    let mut engine = text_engine().lock().unwrap();
+    let mut buffer = Buffer::new(&mut engine.font_system, metrics);
+    let mut borrowed = buffer.borrow_with(&mut engine.font_system);
+    borrowed.set_wrap(Wrap::WordOrGlyph);
+    borrowed.set_size(Some(width), None);
+    borrowed.lines = paragraphs
+        .iter()
+        .map(|paragraph| {
+            let mut list = AttrsList::new(&attrs);
+            for slot in &paragraph.slots {
+                list.add_span(slot.range(), &attrs.clone().letter_spacing(slot.spacing));
+            }
+            BufferLine::new(
+                paragraph.text.as_str(),
+                LineEnding::None,
+                list,
+                Shaping::Advanced,
+            )
+        })
+        .collect();
+    borrowed.shape_until_scroll(false);
+    buffer
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineAlign {
+    Left,
+    Center,
+    Right,
+}
+
+struct PlacedFormula {
+    formula: Formula,
+    x: f32,
+    start: usize,
+    size: f32,
 }
 
 struct ShapedLine {
     glyphs: Vec<LayoutGlyph>,
     clusters: Vec<usize>,
+    math: Vec<PlacedFormula>,
     baseline: f32,
+    width: f32,
+    height: f32,
+    align: LineAlign,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,18 +347,48 @@ fn logical_clusters(text: &str, glyphs: &[LayoutGlyph]) -> Vec<usize> {
 struct ShapedText {
     lines: Vec<ShapedLine>,
     width: f32,
-    line_height: f32,
+}
+
+impl ShapedText {
+    fn height(&self) -> f32 {
+        lines_height(&self.lines)
+    }
+}
+
+fn lines_height(lines: &[ShapedLine]) -> f32 {
+    lines.iter().map(|line| line.height).sum()
 }
 
 fn shape_lines(text: &str, size: f64, max_width: i32, animate: bool) -> Result<ShapedText> {
-    let spacing = 1.36;
-    let block = TextBlock::styled(text, size, max_width, Weight::MEDIUM, spacing)?;
+    shape_text(text, size, max_width, INK_TEXT, animate)
+}
+
+fn shape_text(
+    text: &str,
+    size: f64,
+    max_width: i32,
+    style: TextStyle,
+    animate: bool,
+) -> Result<ShapedText> {
+    ensure!(
+        !text.contains('\0') && text.len() <= 64 * 1024,
+        "Invalid display text"
+    );
     let font_size = (size as f32).max(1.0);
-    let line_height = ((size * spacing).ceil() as f32).max(font_size + 1.0);
+    let line_height = ((size * style.spacing).ceil() as f32).max(font_size + 1.0);
+    let mut paragraphs = paragraph::compose(text, style);
+    let buffer = shape_buffer(
+        &paragraphs,
+        Metrics::new(font_size, line_height),
+        max_width.max(1) as f32,
+        style.weight,
+    );
     let mut lines = Vec::new();
-    let mut max_w = 0.0_f32;
-    for run in block.buffer.layout_runs() {
+    let mut max_w = 1.0_f32;
+    for run in buffer.layout_runs() {
+        let paragraph = &mut paragraphs[run.line_i];
         let mut glyphs = run.glyphs.to_vec();
+        glyphs.retain(|g| g.start >= paragraph.mark);
         // Right-aligned (e.g. RTL) runs are positioned relative to the wrap limit.
         let left = glyphs
             .iter()
@@ -313,28 +398,60 @@ fn shape_lines(text: &str, size: f64, max_width: i32, animate: bool) -> Result<S
         for glyph in &mut glyphs {
             glyph.x -= left;
         }
-        let line_w = if glyphs.is_empty() {
+        let width = if glyphs.is_empty() {
             run.line_w
         } else {
             glyphs.iter().map(|g| g.x + g.w).fold(0.0_f32, f32::max)
-        };
-        max_w = max_w.max(line_w.ceil());
+        }
+        .ceil();
+        max_w = max_w.max(width);
         let clusters = if animate {
             logical_clusters(run.text, &glyphs)
         } else {
             Vec::new()
         };
+        let mut baseline = run.line_y - run.line_top;
+        let mut height = line_height;
+        let mut math = Vec::new();
+        glyphs.retain(|glyph| {
+            let Ok(index) = paragraph.slots.binary_search_by_key(&glyph.start, |s| s.at) else {
+                return true;
+            };
+            let slot = paragraph.slots.remove(index);
+            // Make room for fractions and other tall formulas on this line only.
+            let grow = |needed: f32, room: f32| {
+                if needed > room {
+                    (needed + font_size * 0.2 - room).ceil()
+                } else {
+                    0.0
+                }
+            };
+            let above = grow(slot.formula.ascent * font_size, baseline);
+            baseline += above;
+            height += above;
+            height += grow(slot.formula.descent * font_size, height - baseline);
+            math.push(PlacedFormula {
+                formula: slot.formula,
+                x: glyph.x,
+                start: glyph.start,
+                size: font_size,
+            });
+            false
+        });
         lines.push(ShapedLine {
             glyphs,
             clusters,
-            baseline: run.line_y - run.line_top,
+            math,
+            baseline,
+            width,
+            height,
+            align: paragraph.align,
         });
     }
     ensure!(!lines.is_empty(), "Empty ink text");
     Ok(ShapedText {
         lines,
-        width: max_w.max(1.0),
-        line_height,
+        width: max_w,
     })
 }
 
@@ -343,7 +460,6 @@ struct TextLayout<'a> {
     reveals: Option<&'a [LineReveal]>,
     pad_x: f32,
     pad_y: f32,
-    line_height: f32,
     box_w: f32,
     box_h: f32,
     color: Color,
@@ -364,7 +480,11 @@ fn rasterize_shaped_lines(
     let text_color = layout.color.to_text_color();
     let (ox, oy) = origin;
     let (dx, dy) = subpixel;
+    let text_w = layout.box_w - 2.0 * layout.pad_x;
+    let mut top = layout.pad_y;
     for (index, line) in layout.lines.iter().enumerate() {
+        let y = top + line.baseline;
+        top += line.height;
         let reveal = layout
             .reveals
             .and_then(|r| r.get(index).copied())
@@ -372,14 +492,33 @@ fn rasterize_shaped_lines(
         if reveal == LineReveal::None {
             continue;
         }
-        let y = layout.pad_y + index as f32 * layout.line_height + line.baseline;
+        let x = layout.pad_x
+            + match line.align {
+                LineAlign::Left => 0.0,
+                LineAlign::Center => ((text_w - line.width) / 2.0).floor(),
+                LineAlign::Right => text_w - line.width,
+            };
+        for math in &line.math {
+            if let LineReveal::UpToStart(max_start) = reveal
+                && math.start > max_start
+            {
+                continue;
+            }
+            math.formula.paint(
+                pixmap,
+                ox as f32 + dx + (x + math.x) * scale,
+                oy as f32 + dy + y * scale,
+                math.size * scale,
+                layout.color,
+            );
+        }
         for glyph in &line.glyphs {
             if let LineReveal::UpToStart(max_start) = reveal
                 && glyph.start > max_start
             {
                 continue;
             }
-            let physical = glyph.physical((layout.pad_x * scale + dx, y * scale + dy), scale);
+            let physical = glyph.physical((x * scale + dx, y * scale + dy), scale);
             swash_cache.with_pixels(font_system, physical.cache_key, text_color, |x, y, c| {
                 let (r, g, b, a) = c.as_rgba_tuple();
                 blend_pixel(pixmap, ox + x + physical.x, oy + y + physical.y, r, g, b, a);
@@ -1137,20 +1276,33 @@ impl Ink {
         }
         // Keep a short, intentional callout on its target output, including
         // the background padding. Longer labels become floating captions.
-        let width = rect.width as i32;
-        let height = rect.height as i32;
-        let block = TextBlock::new(text, 17., (width - 16).min(480))?;
-        if block.line_count() != 1 || block.width + 16 > width || block.height + 8 > height {
+        let size = 17.0 * scale;
+        let label = LabelLayout::new(
+            self.width,
+            self.height,
+            LabelAnchor::At((0., 0.)),
+            text,
+            size,
+            INK_TEXT,
+        )?;
+        let (left, top) = layout.video_point((rect.x, rect.y));
+        let (right, bottom) =
+            layout.video_point((rect.x + rect.width as i32, rect.y + rect.height as i32));
+        let max_x = (right - label.width).floor();
+        let max_y = (bottom - label.height - label.shadow).floor();
+        if label.shaped.lines.len() != 1
+            || f64::from(label.shaped.width) > 480. * scale
+            || left.ceil() > max_x
+            || top.ceil() > max_y
+        {
             return Ok(Some(text));
         }
-        let at = layout.video_point((
-            point.0.clamp(rect.x + 8, rect.x + width - block.width - 8),
-            point
-                .1
-                .clamp(rect.y + 4, rect.y + height - block.height - 4),
-        ));
+        let at = (
+            (x - label.pad_x).clamp(left.ceil(), max_x) + label.pad_x,
+            y.clamp(top.ceil(), max_y),
+        );
         self.apply(&serde_json::json!({
-            "type":"annotations.label", "text":text, "color":cmd["color"], "size": 17.0 * scale, "at":at
+            "type":"annotations.label", "text":text, "color":cmd["color"], "size":size, "at":at
         }))?;
         Ok(None)
     }
@@ -1390,7 +1542,7 @@ impl Ink {
 
     fn paint_status(&self, pixmap: &mut Pixmap, left: i32, top: i32, width: i32) -> Result<()> {
         if let Some((text, tone)) = self.status.as_ref() {
-            let mut block = TextBlock::new(text, 20.0, width - 64)?;
+            let block = TextBlock::new(text, 20.0, width - 64)?;
             let w = (block.width + 44) as f32;
             let h = (block.height + 24) as f32;
             let x = left as f32 + (width as f32 - w) / 2.0;
@@ -1594,7 +1746,8 @@ fn draw_label(
     size: f64,
     color: Color,
 ) -> Result<()> {
-    LabelLayout::new(canvas_w, canvas_h, anchor, text, size)?.paint(pixmap, transform, color)
+    LabelLayout::new(canvas_w, canvas_h, anchor, text, size, INK_TEXT)?
+        .paint(pixmap, transform, color)
 }
 
 struct LabelLayout {
@@ -1617,16 +1770,22 @@ impl LabelLayout {
         anchor: LabelAnchor,
         text: &str,
         size: f64,
+        style: TextStyle,
     ) -> Result<Self> {
         ensure!(!text.trim().is_empty(), "Empty ink text");
         let (w, h) = (f64::from(canvas_w), f64::from(canvas_h));
         let size = size.min(h / 2.0).min(w / 2.0).max(1.0);
         let pad_x = (size * 0.76).round().max(12.0);
         let pad_y = (size * 0.43).round().max(8.0);
-        let shaped = shape_lines(text, size, (canvas_w - 2 * pad_x as i32).max(1), false)?;
-        let text_height = f64::from(shaped.line_height) * shaped.lines.len() as f64;
+        let shaped = shape_text(
+            text,
+            size,
+            (canvas_w - 2 * pad_x as i32).max(1),
+            style,
+            false,
+        )?;
         let width = f64::from(shaped.width) + 2.0 * pad_x;
-        let height = text_height + 2.0 * pad_y;
+        let height = f64::from(shaped.height()) + 2.0 * pad_y;
         let shadow = f64::from(shadow_depth(size as f32));
         let chip_height = height + shadow;
         const MIN_ROOM: f64 = 20.0;
@@ -1727,7 +1886,6 @@ impl LabelLayout {
                 reveals: None,
                 pad_x: pad_x as f32,
                 pad_y: pad_y as f32,
-                line_height: shaped.line_height,
                 box_w: width as f32,
                 box_h: height as f32,
                 color,
@@ -1784,6 +1942,10 @@ pub(crate) fn render_label_chip(
         LabelAnchor::At(anchor),
         text,
         size,
+        TextStyle {
+            math: false,
+            ..INK_TEXT
+        },
     )?;
     let x = layout.x.floor() as u32;
     let y = layout.y.floor() as u32;
@@ -2317,7 +2479,7 @@ mod tests {
             assert!((58..=66).contains(&height), "pill height {height}");
 
             let mut reference = Pixmap::new(64, 64).unwrap();
-            TextBlock::styled("H", font_px, 64, Weight::MEDIUM, 1.36)?.draw(
+            TextBlock::styled("H", font_px, 64, INK_TEXT)?.draw(
                 &mut reference,
                 0,
                 0,
@@ -2361,7 +2523,7 @@ mod tests {
             .filter(|&b| b > 0)
             .collect();
         let mut reference = Pixmap::new(64, 64).unwrap();
-        TextBlock::styled("H", 30.0, 64, Weight::MEDIUM, 1.36)?.draw(
+        TextBlock::styled("H", 30.0, 64, INK_TEXT)?.draw(
             &mut reference,
             0,
             0,
@@ -2549,6 +2711,127 @@ mod tests {
         let mut zwsp = Ink::new(640, 480);
         zwsp.apply(&json!({"type":"text1","points":[[96,40]],"text":"\u{200b}"}))?;
         let _ = pixels(&zwsp)?;
+        Ok(())
+    }
+
+    fn align_of(text: &str) -> Vec<LineAlign> {
+        shape_lines(text, 24.0, 600, false)
+            .unwrap()
+            .lines
+            .iter()
+            .map(|line| line.align)
+            .collect()
+    }
+
+    #[test]
+    fn right_to_left_replies_are_right_aligned() -> Result<()> {
+        use LineAlign::{Center, Left, Right};
+        assert_eq!(align_of("Hello\nworld"), [Left, Left]);
+        assert_eq!(align_of("שלום\nמה שלומך היום?"), [Right, Right]);
+        // A Latin first word does not turn a Hebrew or Arabic line around.
+        assert_eq!(align_of("Freefall מציירת על המסך"), [Right]);
+        assert_eq!(align_of("Freefall يرسم على الشاشة"), [Right]);
+        // Neither does one quoted word in an English line.
+        assert_eq!(align_of("שלום is how you say hello in Hebrew"), [Left]);
+        // Lines without Hebrew stay on the side the reply is read from.
+        assert_eq!(align_of("התוצאה היא:\n12.5\nOK"), [Right, Right, Right]);
+        assert_eq!(align_of("12.5"), [Left]);
+        assert_eq!(align_of(r"לכן \[x=1\] וזהו"), [Right, Center, Right]);
+        // A displayed formula keeps its own line next to another formula.
+        assert_eq!(align_of(r"\[x=1\] \(y=2\)"), [Center, Left]);
+        assert_eq!(align_of(r"\[x=1\], \[y=2\]."), [Center, Center]);
+
+        // Both lines end at the same right edge, in one reply and across stacked ones.
+        let whole = json!({"type":"text1","points":[[60,40]],"text":"שלום\nמה שלומך היום"});
+        let first = json!({"type":"text1","points":[[60,40]],"text":"שלום"});
+        let second = json!({"type":"text1","points":[[60,70]],"text":"מה שלומך היום"});
+        for commands in [vec![whole], vec![first, second]] {
+            let mut ink = Ink::new(1280, 720);
+            for command in &commands {
+                ink.apply(command)?;
+            }
+            let [InkItem::Card(card)] = ink.items.as_slice() else {
+                panic!("expected one card");
+            };
+            let bounds = card.bounds();
+            let frame = pixels(&ink)?;
+            let middle = (bounds.top() + (bounds.height() - 2.0) / 2.0) as usize;
+            let edge = |rows: std::ops::Range<usize>| {
+                rows.flat_map(|y| (0..1280).map(move |x| (x, y)))
+                    .filter(|(x, y)| (frame[y * 1280 + x] >> 8) & 0xff > 150)
+                    .map(|(x, _)| x)
+                    .max()
+                    .unwrap()
+            };
+            let upper = edge(bounds.top() as usize..middle);
+            let lower = edge(middle..bounds.bottom() as usize);
+            assert!(upper.abs_diff(lower) <= 3, "{upper} {lower}");
+            assert!(upper as f32 > bounds.right() - 24.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_leading_latin_word_is_read_first_in_a_right_to_left_line() -> Result<()> {
+        let shaped = shape_lines("OK שלום", 24.0, 600, true)?;
+        let line = &shaped.lines[0];
+        let x = |start: usize| line.glyphs.iter().find(|g| g.start == start).unwrap().x;
+        // Offsets count the direction mark in front of the text.
+        let mark = '\u{200f}'.len_utf8();
+        assert!(x(mark) > x(mark + "OK ".len()));
+        assert_eq!(line.clusters.len(), "OK שלום".chars().count());
+        Ok(())
+    }
+
+    #[test]
+    fn formulas_take_their_place_in_the_line() -> Result<()> {
+        let plain = shape_lines("Area is x here", 24.0, 600, false)?;
+        let small = shape_lines(r"Area is \(x\) here", 24.0, 600, true)?;
+        let tall = shape_lines("Area\nis \\(\\dfrac{a}{b}\\) here", 24.0, 600, false)?;
+        assert_eq!(small.lines.len(), 1);
+        assert_eq!(small.lines[0].height, plain.lines[0].height);
+        assert_eq!(small.lines[0].math.len(), 1);
+        // The formula appears in one step.
+        assert_eq!(small.lines[0].clusters.len(), "Area is x here".len());
+        // Only the line with the fraction grows.
+        assert_eq!(tall.lines[0].height, plain.lines[0].height);
+        assert!(tall.lines[1].height > plain.lines[0].height);
+
+        // In a Hebrew line the formula is to the left of the words before it.
+        let hebrew = shape_lines(r"השטח הוא \(x\) מטר", 24.0, 600, false)?;
+        let line = &hebrew.lines[0];
+        let math = &line.math[0];
+        assert!(
+            line.glyphs
+                .iter()
+                .all(|g| (g.start < math.start) == (g.x > math.x))
+        );
+
+        // A formula wider than the card shrinks with it and stays on screen.
+        let mut ink = Ink::new(640, 360);
+        let wide = format!(r"\({}\)", ["x_1"; 60].join("+"));
+        ink.apply(&json!({"type":"text1","points":[[10,40]],"text":wide}))?;
+        let [InkItem::Card(card)] = ink.items.as_slice() else {
+            panic!("expected one card");
+        };
+        assert!(card.bounds().right() <= 640.0);
+        Ok(())
+    }
+
+    #[test]
+    fn text_fields_keep_latex_as_typed() -> Result<()> {
+        let typed = TextBlock::new(r"\(x\)", 24.0, 600)?;
+        assert!(typed.text.lines[0].math.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn action_results_keep_formula_delimiters_literal() -> Result<()> {
+        let chip = |text| render_label_chip(1280, 720, (40., 60.), text, 24., "cyan");
+        let plain = chip("@ff output • value is x")?;
+        let literal = chip(r"@ff output • value is \[x\]")?;
+        assert_eq!(literal.pixmap.height(), plain.pixmap.height());
+        assert!(literal.pixmap.width() > plain.pixmap.width());
         Ok(())
     }
 

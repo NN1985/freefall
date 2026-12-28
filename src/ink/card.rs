@@ -70,7 +70,7 @@ impl Card {
         }
         let scale = scale * card.placement.sx;
         let w = card.total_width() * scale;
-        let h = (card.height(card.lines.len()) + shadow_depth(card.size)) * scale;
+        let h = (card.height() + shadow_depth(card.size)) * scale;
         card.placement = Transform::from_translate(
             area.left() + (area.width() - w) / 2.,
             area.top() + (area.height() - h) / 2.,
@@ -87,8 +87,8 @@ impl Card {
         (self.size * 1.36).ceil().max(self.size + 1.0)
     }
 
-    fn height(&self, count: usize) -> f32 {
-        self.line_height() * count as f32 + 2.0 * self.pad_y
+    fn height(&self) -> f32 {
+        lines_height(&self.lines) + 2.0 * self.pad_y
     }
 
     fn total_width(&self) -> f32 {
@@ -99,7 +99,7 @@ impl Card {
         let (left, top, w, h) = self.area;
         let (left, top, w, h) = (left as f32, top as f32, w as f32, h as f32);
         let width = self.total_width();
-        let height = self.height(self.lines.len()) + shadow_depth(self.size);
+        let height = self.height() + shadow_depth(self.size);
         let room = if self.lines.len() == 1 {
             (h - (self.anchor.1 as f32 - top)).max(20.0).min(h)
         } else {
@@ -116,8 +116,8 @@ impl Card {
     }
 
     pub(super) fn bounds(&self) -> Rect {
-        let bottom = self.placement.ty
-            + (self.height(self.lines.len()) + shadow_depth(self.size)) * self.placement.sy;
+        let bottom =
+            self.placement.ty + (self.height() + shadow_depth(self.size)) * self.placement.sy;
         let left = self.placement.tx.floor();
         let top = self.placement.ty.floor();
         let right = self.right().ceil().max(left + 1.0);
@@ -127,7 +127,7 @@ impl Card {
 
     pub(super) fn text_bottom(&self) -> f32 {
         // Bottom edge of the line box, excluding bottom padding.
-        self.placement.ty + (self.height(self.lines.len()) - self.pad_y) * self.placement.sy
+        self.placement.ty + (self.height() - self.pad_y) * self.placement.sy
     }
 
     fn grazes(&self, bottom: f32) -> bool {
@@ -136,7 +136,7 @@ impl Card {
     }
 
     fn accepts(&self, other: &Self) -> bool {
-        let bottom = self.placement.ty + self.height(self.lines.len()) * self.placement.sy;
+        let bottom = self.placement.ty + self.height() * self.placement.sy;
         let next = self.last_input_y + 1.8 * f64::from(self.line_height());
         self.color == other.color
             && self.area == other.area
@@ -167,7 +167,7 @@ impl Card {
         // Widen very long standalone replies instead of crushing them into a narrow column.
         if self.lines.is_empty()
             && compact_wrap < available
-            && self.height(shaped.lines.len()) + shadow_depth(self.size) > h as f32
+            && shaped.height() + 2.0 * self.pad_y + shadow_depth(self.size) > h as f32
         {
             shaped = shape_lines(text, f64::from(self.size), available, animate)?;
         }
@@ -271,7 +271,7 @@ impl Card {
     fn paint_background_only(&self, pixmap: &mut Pixmap, transform: Transform) {
         let placed = transform.pre_concat(self.placement);
         let width = self.total_width();
-        let height = self.height(self.lines.len());
+        let height = self.height();
         draw_background(
             pixmap,
             placed,
@@ -316,7 +316,7 @@ impl Card {
     ) -> Result<()> {
         let placed = transform.pre_concat(self.placement);
         let width = self.total_width();
-        let height = self.height(self.lines.len());
+        let height = self.height();
         self.paint_background_only(pixmap, transform);
         let reveals: Vec<LineReveal> = if let Some(t) = now
             && self.reveal_end(t).is_some()
@@ -335,7 +335,6 @@ impl Card {
                 reveals: (!reveals.is_empty()).then_some(reveals.as_slice()),
                 pad_x: self.pad_x(),
                 pad_y: self.pad_y,
-                line_height: self.line_height(),
                 box_w: width,
                 box_h: height,
                 color: self.color,
