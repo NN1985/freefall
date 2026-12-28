@@ -165,6 +165,17 @@ jobs:
           desktop-file-validate packaging/freefall.desktop
           appstreamcli validate --no-net packaging/io.github.colonelpanic8.freefall.appdata.xml
 
+      - name: Check crates.io package metadata and size
+        run: |
+          cargo package --locked --no-verify
+          SIZE="$(stat -c '%s' target/package/freefall-*.crate)"
+          echo "Packaged crate size: ${SIZE} bytes"
+          rm -rf target/package
+          if (( SIZE > 10 * 1024 * 1024 )); then
+            echo "Packaged crate exceeds crates.io's 10 MiB limit (${SIZE} bytes)." >&2
+            exit 1
+          fi
+
   rust-windows:
     name: Rust check, test & build (Windows)
     needs: changes

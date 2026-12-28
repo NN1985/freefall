@@ -1,4 +1,8 @@
-//! Shared session and desktop support for freefall.
+//! Internal session, media, and desktop support for the `freefall` binaries.
+//!
+//! This crate is distributed primarily for its executables (`freefall`,
+//! `freefall-rtc`, and `freefall-wayland`). Its library modules are internal
+//! and do not carry SemVer stability guarantees.
 
 #[macro_use]
 pub mod output;

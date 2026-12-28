@@ -5,7 +5,50 @@ version = "0.20.0"
 edition = "2024"
 description = "Linux, Windows, and Android WebRTC client for Skydive"
 license = "MIT"
-publish = false
+repository = "https://github.com/colonelpanic8/freefall"
+homepage = "https://colonelpanic8.github.io/freefall/"
+readme = "README.md"
+keywords = ["skydive", "webrtc", "overlay", "wayland", "voice"]
+categories = ["command-line-utilities", "multimedia", "gui"]
+include = [
+    "/build.rs",
+    "/src/**",
+    "/contrib/gnome-extension/**",
+    "/packaging/freefall.rc",
+    "/packaging/freefall.ico",
+    "/LICENSE",
+    "/README.md",
+]
+
+[features]
+default = ["wayland-helper"]
+wayland-helper = []
+
+[[bin]]
+name = "freefall"
+path = "src/main.rs"
+
+[[bin]]
+name = "freefall-rtc"
+path = "src/bin/freefall-rtc/main.rs"
+
+[[bin]]
+name = "freefall-wayland"
+path = "src/bin/freefall-wayland.rs"
+required-features = ["wayland-helper"]
+
+[package.metadata.binstall]
+disabled-strategies = ["quick-install"]
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-linux-x86_64.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ name }-v{ version }-linux-x86_64/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-windows-x86_64.zip"
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
 
 [dependencies]
 anyhow = "1"

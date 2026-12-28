@@ -320,6 +320,17 @@ Windows releases statically link the MSVC runtime (`+crt-static`), so no separat
 - **WinGet manifests (`freefall-*-winget.zip`):** Ready-to-validate multi-file WinGet manifests (`colonelpanic8.Freefall`).
 - **Portable `.zip` (`freefall-*-windows-x86_64.zip`):** Extract and double-click `freefall.exe` (keep `freefall-rtc.exe` in the same folder), or run `.\freefall.exe --mode windows --bar` from PowerShell.
 
+### Cargo (`crates.io`)
+
+- **Prebuilt binaries via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) (recommended for Cargo users on Linux & Windows `x86_64`):**
+  ```sh
+  cargo binstall freefall
+  ```
+- **From source via `cargo install`:** Requires the native build dependencies listed in **Build from source** below (on Windows, set `CMAKE_POLICY_VERSION_MINIMUM=3.5` and pass `--no-default-features` to skip the Linux-only `freefall-wayland` helper):
+  ```sh
+  cargo install freefall --locked
+  ```
+
 ### Android
 
 - **F-Droid / Obtainium:** [Add Freefall to F-Droid](https://colonelpanic8.github.io/freefall/#fdroid) or enter the self-hosted repository address `https://colonelpanic8.github.io/freefall/fdroid/repo`.
@@ -344,12 +355,12 @@ Open **Settings → Voice assistant** in Freefall. Check your ChatGPT sign-in, m
 - A rising chime plays when the assistant starts listening and a falling chime when the session ends.
 - Android must deliver the gesture. After a reboot, unlock the phone once and restart Shizuku if needed. A battery exemption may help network recovery from sleep. Startup stops after 20 seconds if the required services or network remain unavailable.
 
-The [release workflow](.github/workflows/release.yml) publishes automatically whenever a push to `main` bumps the version in `Cargo.toml`, uploading all packages, `freefall.apk`, and `SHA256SUMS`.
+The [release workflow](.github/workflows/release.yml) publishes automatically whenever a push to `main` bumps the version in `Cargo.toml`, uploading all packages, `freefall.apk`, and `SHA256SUMS`, and publishing the crate to [crates.io](https://crates.io/crates/freefall).
 
 <details>
 <summary><strong>Build from source (Linux & Windows)</strong></summary>
 
-Freefall builds with stable Rust (1.85+ for edition 2024), `curl`, `tar`, `patch`, and native headers for OpenH264 and Opus. Ink and sandbox rendering are pure Rust (`tiny-skia` + `cosmic-text`) and do **not** require Cairo or Pango.
+Freefall builds with current stable Rust (1.89+, edition 2024), `curl`, `tar`, `patch`, and native headers for OpenH264 and Opus. Ink and sandbox rendering are pure Rust (`tiny-skia` + `cosmic-text`) and do **not** require Cairo or Pango.
 
 #### Linux
 
