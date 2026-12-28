@@ -1,4 +1,4 @@
-//! On-demand Skydive usage for the selected profile, with optional reminders.
+//! Persistent Skydive usage for the selected profile, with optional reminders.
 use super::*;
 use crate::usage::{Failure, Usage};
 use auth::AuthSource;
@@ -111,6 +111,7 @@ impl Meter {
         self.pending = None;
         match result {
             Ok(usage) => {
+                eprintln!("[USAGE] Skydive {usage}");
                 self.failure = None;
                 self.failures = 0;
                 self.next = Some(now + INTERVAL);
@@ -124,6 +125,7 @@ impl Meter {
                 text
             }
             Err(failure) => {
+                eprintln!("[USAGE] {failure}");
                 self.failure = Some(failure);
                 self.failures += 1;
                 let delay = INTERVAL * (1 << self.failures.min(4));
@@ -210,7 +212,9 @@ impl Meter {
                 ui.label(RichText::new(window.label).size(12.).strong());
                 ui.add(egui::ProgressBar::new(f32::from(window.used) / 100.0).desired_width(110.0));
                 let mut text = format!("{}% used", window.used);
-                if let Some(reset_at) = window.reset_at {
+                if !window.renews {
+                    text.push_str(" · No renewal");
+                } else if let Some(reset_at) = window.reset_at {
                     text.push_str(" · ");
                     text.push_str(&reset_label(reset_at.saturating_sub(now)));
                 }
@@ -237,6 +241,113 @@ fn reset_label(seconds: u64) -> String {
     }
 }
 
+fn countdown(seconds: u64) -> String {
+    match seconds {
+        0 => "Reset due".into(),
+        1..86400 => format!(
+            "Resets in {:02}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        ),
+        _ => format!(
+            "Resets in {}d {}h {:02}m",
+            seconds / 86400,
+            seconds / 3600 % 24,
+            seconds / 60 % 60
+        ),
+    }
+}
+
+impl Meter {
+    fn strip(&self, ui: &mut egui::Ui, p: &Palette, now: u64) -> egui::Response {
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 21.0), Sense::click());
+        let painter = ui.painter_at(rect);
+        let font = FontId::proportional(12.);
+        let Some((at, u)) = &self.last else {
+            let message = self.failure.map_or_else(
+                || "Checking Skydive usage…".into(),
+                |e| format!("Skydive usage unavailable · {e}"),
+            );
+            painter.text(
+                rect.left_center(),
+                egui::Align2::LEFT_CENTER,
+                message,
+                font,
+                p.muted,
+            );
+            return response.on_hover_text("Open Account to refresh");
+        };
+        let window = u.windows.iter().max_by_key(|w| w.used);
+        let used = window.map_or(0, |w| w.used);
+        let stale = self.failure.is_some();
+        let color = if stale {
+            p.muted
+        } else if u.reached || used >= 95 {
+            p.red_text
+        } else if u.warning().is_some() || used >= 80 {
+            p.amber
+        } else {
+            p.accent
+        };
+        let state = if stale {
+            "Last known"
+        } else if u.reached {
+            "Limit reached"
+        } else if u.warning().is_some() {
+            "Access denied"
+        } else {
+            "Skydive"
+        };
+        let label = window.map_or_else(
+            || state.to_owned(),
+            |w| format!("{state}  ·  {}  {}% used", w.label, w.used),
+        );
+        let left = painter.text(
+            rect.left_center(),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font.clone(),
+            color,
+        );
+        if let Some(w) = window {
+            let time = if !w.renews {
+                "No renewal".into()
+            } else if let Some(reset) = w.reset_at {
+                let secs = reset.saturating_sub(now);
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs(if secs >= 86400 { 60 } else { 1 }));
+                countdown(secs)
+            } else {
+                "Reset unknown".into()
+            };
+            let right = painter.text(
+                rect.right_center(),
+                egui::Align2::RIGHT_CENTER,
+                time,
+                font,
+                p.muted,
+            );
+            let start = left.right() + 14.;
+            let width = right.left() - 14. - start;
+            if width > 0. {
+                let mut track = egui::Rect::from_min_size(
+                    Pos2::new(start, rect.center().y - 2.5),
+                    Vec2::new(width, 5.),
+                );
+                painter.rect_filled(track, 3., p.border);
+                track.set_width(width * f32::from(used) / 100.);
+                painter.rect_filled(track, 3., color);
+            }
+        }
+        response.on_hover_text(format!(
+            "{u}\nChecked {} · Click for Account",
+            age_label(at.elapsed())
+        ))
+    }
+}
+
 impl BarState {
     pub(super) fn usage_reminders_active(&self) -> bool {
         self.connection == ConnectionState::Connected
@@ -246,14 +357,47 @@ impl BarState {
 
 impl BarApp {
     pub(super) fn poll_usage(&mut self, ctx: &egui::Context) {
-        if !self.state.usage_reminders_active() || self.state.usage.pending.is_some() {
+        if !matches!(&self.state.auth_status, AuthStatus::SignedIn(s) if !s.expired)
+            || self.state.usage.identity.is_none()
+            || self.state.sign_in.is_in_progress()
+            || self.state.usage.pending.is_some()
+            || self.state.connection == ConnectionState::Connecting
+        {
             return;
         }
         let now = Instant::now();
-        if let Some(next) = self.state.usage.next.filter(|t| *t > now) {
+        let meter = &self.state.usage;
+        let next = meter.next.map(|next| {
+            if meter.failure.is_none() && self.state.connection != ConnectionState::Connected {
+                next + (Duration::from_secs(300) - INTERVAL)
+            } else {
+                next
+            }
+        });
+        if let Some(next) = next.filter(|t| *t > now) {
             ctx.request_repaint_after(next - now);
         } else if let Some(action) = self.state.usage.request() {
             self.dispatch(action);
+        }
+    }
+
+    pub(super) fn usage_strip(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if !matches!(&self.state.auth_status, AuthStatus::SignedIn(s) if !s.expired) {
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if self
+            .state
+            .usage
+            .strip(ui, p, now)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.state.settings.tab = SettingsTab::Account;
+            self.set_pane(ui.ctx(), Some(BarPane::Settings));
         }
     }
 
@@ -283,7 +427,7 @@ impl BarApp {
                 false,
             )
             .on_hover_text(
-                "Check about once a minute while connected. Reminders never pause the session or change billing.",
+                "Show threshold notices while connected. The meter refreshes independently.",
             )
             .clicked()
             {
@@ -331,6 +475,64 @@ mod tests {
             panic!("a check is already pending")
         };
         state.apply_bar_event(BarEvent::Usage(id, result));
+    }
+
+    #[test]
+    fn trial_notice_and_shared_allowance_are_distinct() {
+        let mut data = json!({
+            "rate_limit":{"allowed":true,"limit_reached":false,
+                "primary_window":{"is_trial":true,"used_percent":99,"will_reset":false}},
+            "rate_limit_upsell":{"banner_type":"plus_rate_limit_reached"}
+        });
+        let exhausted = Usage::parse(&data).unwrap();
+        assert!(exhausted.reached);
+        assert!(!exhausted.windows[0].renews);
+        data["skydive_rate_limit"] = json!({"primary_window":{"used_percent":11,"is_trial":true}});
+        assert!(!Usage::parse(&data).unwrap().reached);
+        data["skydive_rate_limit"] = json!({"primary_window":{"used_percent":99}});
+        assert!(!Usage::parse(&data).unwrap().reached);
+    }
+
+    #[test]
+    fn meter_countdown_and_stale_strip() {
+        assert_eq!(countdown(90060), "Resets in 1d 1h 01m");
+        assert_eq!(countdown(1), "Resets in 00:00:01");
+        assert_eq!(countdown(0), "Reset due");
+        let mut state = reminding_state();
+        state.base_opts.loaded_config.usage_reminders = None;
+        check(&mut state, Ok(usage(99, 3601)));
+        for (theme, label) in [(BarTheme::Dark, "Skydive"), (BarTheme::Light, "Last known")] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx);
+            let palette = Palette::for_theme(theme);
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(560., 48.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        state.usage.strip(ui, &palette, 1);
+                    });
+                },
+            );
+            let labels: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                labels
+                    .iter()
+                    .any(|s| s.starts_with(label) && s.contains("99% used")),
+                "{labels:?}"
+            );
+            assert!(labels.contains(&"Resets in 01:00:00"));
+            check(&mut state, Err(Failure::Request));
+        }
     }
 
     #[test]

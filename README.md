@@ -607,7 +607,9 @@ The native Rust peer connects to a passive ICE-TCP candidate on port 443. It req
 
 ## Diagnostics, authentication, and tracing
 
-In **Settings → Account**, press **Refresh** to check the current profile's Skydive allowance. **Usage reminders** (`usage_reminders = true`, off by default) checks on connection and about once a minute while connected, less often after failures. The bar briefly shows a notice when usage reaches 50%, 80%, 95% or 100%, and keeps it in the log. Trials can have their own allowance. If a refresh fails, the bar says why and keeps the last reading with its age. Reminders leave the session running and do not set spending limits or authorize purchases.
+On the **zorin** branch, the expanded bar shows the most-used Skydive window and its reset countdown. Click the meter to open **Settings → Account** for all windows and **Refresh**. Only the signed-in profile is checked automatically, about once a minute while connected and every five minutes while idle. The last reading stays visible after a failed check. The Plus trial can report an exhausted allowance at 99% even while the generic flags still allow access.
+
+**Usage reminders** (`usage_reminders = true`, off by default) adds notices at 50%, 80%, 95% and 100% while connected. Turning off notices leaves the meter running. Reminders never pause the session, set spending limits or authorize purchases.
 
 **Skydive offer failed (HTTP 403 Forbidden)** means the session request was refused before WebRTC connected. Usage and session access are checked separately. Run `freefall --probe` with the same profile and check the `[Account]` section. If reporting a problem, share only the error code or sanitized reason and the `tbo/primary` availability value. Keep account identifiers, credentials, and full logs private.
 

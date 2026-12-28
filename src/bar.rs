@@ -2530,6 +2530,14 @@ impl BarState {
         match event {
             SessionEvent::State(state) => {
                 let was_active = self.is_active();
+                if self.connection != state
+                    && matches!(
+                        state,
+                        ConnectionState::Connected | ConnectionState::Disconnected
+                    )
+                {
+                    self.usage.check_soon();
+                }
                 self.connection = state;
                 match state {
                     ConnectionState::Connecting => {
@@ -6396,6 +6404,7 @@ impl BarApp {
             self.start_bar_drag(&drag_handle);
         }
 
+        self.usage_strip(ui, &p);
         if self.state.pending_confirm.is_some() {
             self.confirm_banner_ui(ui);
         } else {

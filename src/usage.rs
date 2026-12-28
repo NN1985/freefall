@@ -17,6 +17,7 @@ pub(crate) struct Window {
     pub slot: &'static str,
     /// Unix time in seconds.
     pub reset_at: Option<u64>,
+    pub renews: bool,
 }
 
 impl Window {
@@ -36,6 +37,7 @@ impl Window {
             label,
             slot,
             reset_at: data["reset_at"].as_u64(),
+            renews: data["will_reset"] != false,
         })
     }
 }
@@ -61,7 +63,11 @@ impl Usage {
         .into_iter()
         .filter_map(|(key, slot)| Window::parse(&limits[key], slot))
         .collect();
-        let reached = limits["limit_reached"].as_bool() == Some(true);
+        // The Plus trial can reject a connection at 99% with allowed=true.
+        // Never apply a shared account banner to a separate, healthy allowance.
+        let trial_exhausted = windows.iter().any(|w| w.label == "Trial" && w.used >= 99)
+            && data["rate_limit_upsell"]["banner_type"] == "plus_rate_limit_reached";
+        let reached = limits["limit_reached"] == true || trial_exhausted;
         let denied = limits["allowed"].as_bool() == Some(false);
         let balance = &data["credits"]["balance"];
         let credits = balance
@@ -149,6 +155,7 @@ pub(crate) async fn fetch(
             .client()
             .map_err(|_| Failure::SignIn)?
             .get(USAGE_URL)
+            .header("x-openai-codex-pricing-chooser", "1")
             .send()
             .await
             .map_err(|_| Failure::Request)?;
