@@ -66,10 +66,12 @@ permissions. Freefall declares one of them, notification access, for its optiona
 notification features. The access stays off until you grant it in Android
 settings.
 
-Try installing from
-[the F-Droid repository](https://colonelpanic8.github.io/freefall/#fdroid) inside
-the F-Droid app. Google does not list app stores among the blocked sources, but
-this route has not been confirmed on an affected phone. Leave Play Protect on.
+Try installing through an app installer instead. Add
+[the F-Droid repository](https://colonelpanic8.github.io/freefall/#fdroid) to the
+F-Droid app, or add `https://github.com/colonelpanic8/freefall` to
+[Obtainium](https://obtainium.imranr.dev). Google does not list app installers
+among the blocked sources, but neither route has been confirmed on an affected
+phone. Leave Play Protect on.
 
 ## Use the headphone button
 
