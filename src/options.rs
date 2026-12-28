@@ -644,6 +644,12 @@ impl Options {
         }
     }
 
+    /// Whether the user can give another request after Skydive finishes one.
+    /// Planner sessions still end, since `computer.stop` pauses the planner.
+    pub(crate) fn accepts_follow_ups(&self) -> bool {
+        !self.planner_enabled() && (self.mic() || self.bar || self.interactive || self.ui)
+    }
+
     pub fn set_mic(&mut self, enabled: bool) {
         self.session_mic = Some(enabled);
     }
