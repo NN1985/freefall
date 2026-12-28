@@ -61,7 +61,17 @@ impl Usage {
         .into_iter()
         .filter_map(|(key, slot)| Window::parse(&limits[key], slot))
         .collect();
-        let reached = limits["limit_reached"].as_bool() == Some(true);
+        // A Plus trial can report 99% and allowed=true after it is exhausted.
+        // Only honor the banner when it names the same reset as a trial window.
+        let banner = &data["rate_limit_upsell"];
+        let trial_reached = banner["banner_type"] == "plus_rate_limit_reached"
+            && banner["reset_at"].as_u64().is_some_and(|reset| {
+                ["primary_window", "secondary_window"].iter().any(|&key| {
+                    limits[key]["is_trial"] == true
+                        && limits[key]["reset_at"].as_u64() == Some(reset)
+                })
+            });
+        let reached = limits["limit_reached"] == true || trial_reached;
         let denied = limits["allowed"].as_bool() == Some(false);
         let balance = &data["credits"]["balance"];
         let credits = balance
@@ -186,6 +196,34 @@ pub(crate) async fn finish_checks(cancel: &CancellationToken, checks: &mut JoinS
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn plus_trial_exhaustion_can_precede_the_limit_flags() {
+        let mut data = json!({
+            "rate_limit": {
+                "allowed": true, "limit_reached": false,
+                "primary_window": {"used_percent": 99, "is_trial": true, "reset_at": 12345}
+            }
+        });
+        let parse = |data: &Value| Usage::parse(data).unwrap();
+        assert_eq!(parse(&data).warning(), None);
+        data["rate_limit_upsell"] = json!({
+            "banner_type": "plus_rate_limit_reached", "reset_at": 12345
+        });
+        assert_eq!(parse(&data).to_string(), "Trial 99% used · Limit reached");
+
+        // A banner for the shared window must not override a separate allowance.
+        data["skydive_rate_limit"] = json!({
+            "primary_window": {"used_percent": 10, "is_trial": true, "reset_at": 54321}
+        });
+        assert_eq!(parse(&data).warning(), None);
+        data["skydive_rate_limit"] = Value::Null;
+        data["rate_limit"]["primary_window"]["is_trial"] = json!(false);
+        assert_eq!(parse(&data).warning(), None);
+        data["rate_limit"]["primary_window"]["is_trial"] = json!(true);
+        data["rate_limit_upsell"]["reset_at"] = json!(54321);
+        assert_eq!(parse(&data).warning(), None);
+    }
 
     #[test]
     fn skydive_allowance_takes_precedence_over_shared_usage() {
