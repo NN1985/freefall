@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.20.1" date="2026-12-28">
+      <description>
+        <p>On Android, Freefall confirms that Portal is the app receiving your Portal token before sending it. Portal now needs Shizuku on Android 11 and later.</p>
+      </description>
+    </release>
     <release version="0.20.0" date="2026-12-27">
       <description>
         <p>Desktop replies and labels now display LaTeX equations. Hebrew and Arabic replies align to the right. On Android, regular screen sharing can try Portal if the Shizuku helper fails to start.</p>

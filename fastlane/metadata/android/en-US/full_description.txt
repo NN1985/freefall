@@ -1,5 +1,5 @@
 Ask Skydive to point out a control, set a timer or draw an explanation over the app you’re using. Freefall runs directly on your Android device. Tap through the drawings and use the floating controls to mute the microphone, hide annotations or stop the session.
 
-Freefall is an unofficial open-source client. You need a ChatGPT account with Skydive access, Shizuku or local Portal for screen capture and control, and permission to display over other apps.
+Freefall is an unofficial open-source client. You need a ChatGPT account with Skydive access, Shizuku for screen capture and control (with local Portal as an optional fallback), and permission to display over other apps.
 
 Live sessions share your screen and enabled microphone with OpenAI, can interact with signed-in apps and use account quota. Close sensitive apps before connecting.

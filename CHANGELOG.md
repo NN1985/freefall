@@ -2,6 +2,14 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.20.1]
+
+### Security
+- Android: another app could collect a saved Portal token by taking Portal's port while Portal was stopped. Freefall now confirms that Portal is listening before sending it. To replace a token, clear Portal's app data. Reported by Yiheng Sun (Xi'an Jiaotong University).
+
+### Changed
+- Android: Portal now needs an official Mobilerun Portal release and, on Android 11 and later, Shizuku running with Freefall allowed. It no longer works on Android 10.
+
 ## [0.20.0]
 
 ### Added
