@@ -768,13 +768,11 @@ class FreefallController(
                     ),
                 )
             } else if (virtual) {
-                val host = checkNotNull(shizukuHost)
                 val display = checkNotNull(attempt.display)
                 listOf(
                     ScreenRoute(
                         name = "shizuku-virtual",
                         transport = display,
-                        problem = host::unavailableReason,
                         report = { report("shizuku-virtual", it) },
                         capture = display::frame,
                         supportsPinch = true,
@@ -793,7 +791,6 @@ class FreefallController(
                         ScreenRoute(
                             name = name,
                             transport = host.asTransport(),
-                            problem = host::unavailableReason,
                             report = report,
                             capture = host::videoFrame,
                             supportsPinch = true,

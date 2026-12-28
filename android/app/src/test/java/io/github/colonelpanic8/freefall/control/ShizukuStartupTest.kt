@@ -76,14 +76,14 @@ class ShizukuStartupTest {
         }
 
     @Test
-    fun `a slow bind request shares the helper's startup limit`() =
+    fun `a slow access check and bind request leave enough time for Portal`() =
         runTest {
-            val startup = Startup(this, ipcDispatcher = SlowDispatcher(this, delayMillis = 1_000L))
-            val (route, _) = startup.open(startup.shizuku, startup.portal())
+            val startup = Startup(this, ipcDispatcher = SlowDispatcher(this, delayMillis = 2_000L))
+            val (route, _) = startup.open(startup.shizuku, startup.portal(captureMillis = 3_000L))
 
-            // Two access checks take a second each, then the bind request and the missing reply take six together.
             assertEquals("portal", route.name)
-            assertEquals(8_000L, testScheduler.currentTime)
+            assertEquals(9_000L, testScheduler.currentTime)
+            assertEquals(1, startup.bridge.unbindCalls)
         }
 
     @Test
@@ -106,7 +106,6 @@ class ShizukuStartupTest {
                 ScreenRoute(
                     name = "shizuku-virtual",
                     transport = display,
-                    problem = startup.host::unavailableReason,
                     detached = true,
                     prepare = display::open,
                     release = { released = true },
@@ -156,6 +155,19 @@ class ShizukuStartupTest {
         }
 
     @Test
+    fun `a denied permission does not prompt again on the next session`() =
+        runTest {
+            val startup = Startup(this, granted = false)
+            val first = async { startup.failure(startup.shizuku) }
+            runCurrent()
+            startup.bridge.deliverPermissionResult(ShizukuControlHost.PERMISSION_REQUEST_CODE, granted = false)
+            assertTrue(first.await().message!!.contains(ShizukuControlHost.PERMISSION_DENIED))
+
+            assertEquals("portal", startup.open(startup.shizuku, startup.portal()).first.name)
+            assertEquals(1, startup.bridge.permissionRequests)
+        }
+
+    @Test
     fun `setup outside a session keeps the longer helper timeout`() =
         runTest {
             val startup = Startup(this)
@@ -175,6 +187,7 @@ class ShizukuStartupTest {
                 mainDispatcher = StandardTestDispatcher(scope.testScheduler),
                 ipcDispatcher = ipcDispatcher,
                 foregroundSurfaceOverride = { true },
+                clockMillis = { scope.testScheduler.currentTime },
             )
         val reports = mutableListOf<Pair<String, String?>>()
         val measured = mutableListOf<String>()
@@ -185,7 +198,6 @@ class ShizukuStartupTest {
             ScreenRoute(
                 name = "shizuku",
                 transport = host.asTransport(),
-                problem = host::unavailableReason,
                 report = { reports += "shizuku" to it },
                 prepare = host::prepareForSession,
             )

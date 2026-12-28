@@ -47,7 +47,7 @@ class ShizukuControlHostTest {
             bridge.onBind = { host.onHelperConnected(FakeDeviceControl()) }
 
             assertEquals(ShizukuControlHost.ALLOWED, host.accessStatus())
-            assertEquals(null, host.unavailableReason())
+            host.prepareForSession()
             assertEquals(ShizukuControlHost.ALLOWED, host.requestAccess())
         }
 

@@ -304,7 +304,7 @@ freefall_adb shell dumpsys activity activities |
   devices, Shizuku runs and Freefall is authorized, but Android crashes the
   helper process before Freefall's code loads. See
   [Shizuku issue 1198](https://github.com/RikkaApps/Shizuku/issues/1198).
-  Restarting Shizuku does not help. An
+  If restarting Shizuku does not help, check for an update. An
   [upstream change](https://github.com/RikkaApps/Shizuku-API/commit/707ea66b11a1a974b975a3b4af4e9fe57c0f11cd)
   removes the call that crashes, but it is newer than Shizuku 13.6.0 and
   Freefall cannot apply it for you. Until your Shizuku includes it, set up

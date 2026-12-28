@@ -274,32 +274,9 @@ class ShizukuControlHost internal constructor(
 
     fun openShizukuApp(): Boolean = bridge.openApp()
 
-    suspend fun unavailableReason(): String? =
-        withContext(mainDispatcher) {
-            when (val status = accessStatus(startupTimeoutMillis)) {
-                ALLOWED -> {
-                    null
-                }
-
-                NOT_ALLOWED -> {
-                    when {
-                        permissionDenied -> PERMISSION_DENIED
-                        !hasForegroundSurface() -> SURFACE_REQUIRED
-                        else -> null
-                    }
-                }
-
-                else -> {
-                    status
-                }
-            }
-        }
-
-    suspend fun accessStatus(): String = accessStatus(bindTimeoutMillis)
-
-    private suspend fun accessStatus(timeoutMillis: Long): String =
+    suspend fun accessStatus(): String =
         try {
-            ipc(timeoutMillis) {
+            ipc(bindTimeoutMillis) {
                 when {
                     !bridge.pingBinder() -> if (bridge.isInstalled()) SERVER_STOPPED else NOT_INSTALLED
                     bridge.isPreV11() -> UPDATE_SHIZUKU
@@ -328,7 +305,19 @@ class ShizukuControlHost internal constructor(
 
     private suspend fun requireServiceForStartup(): IDeviceControl =
         withContext(mainDispatcher) {
-            requireService(interactive = false, timeoutMillis = startupTimeoutMillis, connectMillis = startupTimeoutMillis)
+            val started = clockMillis()
+            val status =
+                withTimeoutOrNull(startupTimeoutMillis) {
+                    if (restartMutex.isLocked) restartMutex.withLock {}
+                    accessStatus()
+                } ?: throw ShizukuUnavailableException(HELPER_TIMEOUT)
+            if (status == NOT_ALLOWED && permissionDenied) throw ShizukuUnavailableException(PERMISSION_DENIED)
+            ensureAccess(status, interactive = false)
+            // Give the helper its full allowance after a permission prompt.
+            val elapsed = if (status == NOT_ALLOWED) 0L else clockMillis() - started
+            withTimeoutOrNull(startupTimeoutMillis - elapsed) {
+                connectHelper(bindTimeoutMillis)
+            } ?: throw ShizukuUnavailableException(HELPER_TIMEOUT)
         }
 
     suspend fun restartHelper() {
@@ -717,22 +706,23 @@ class ShizukuControlHost internal constructor(
             }
         }
 
-    private suspend fun requireService(
-        interactive: Boolean,
-        timeoutMillis: Long = bindTimeoutMillis,
-        connectMillis: Long = timeoutMillis * 2,
-    ): IDeviceControl {
+    private suspend fun requireService(interactive: Boolean): IDeviceControl {
         if (restartMutex.isLocked) restartMutex.withLock {}
-        return bindService(interactive, timeoutMillis, connectMillis)
+        return bindService(interactive = interactive, timeoutMillis = bindTimeoutMillis)
     }
 
-    /** [timeoutMillis] limits the bind request and the helper's reply separately; [connectMillis] limits them together. */
     private suspend fun bindService(
         interactive: Boolean,
         timeoutMillis: Long,
-        connectMillis: Long = timeoutMillis * 2,
     ): IDeviceControl {
-        val status = accessStatus()
+        ensureAccess(accessStatus(), interactive)
+        return connectHelper(timeoutMillis)
+    }
+
+    private suspend fun ensureAccess(
+        status: String,
+        interactive: Boolean,
+    ) {
         if (status != ALLOWED) {
             if (status != NOT_ALLOWED) throw ShizukuUnavailableException(status)
             if (!hasForegroundSurface()) throw ShizukuUnavailableException(SURFACE_REQUIRED)
@@ -740,6 +730,9 @@ class ShizukuControlHost internal constructor(
         } else {
             permissionDenied = false
         }
+    }
+
+    private suspend fun connectHelper(timeoutMillis: Long): IDeviceControl {
         service?.takeIf { bridge.isServiceAlive(it) }?.let { return it }
         pendingBinding?.let { return awaitBinding(it, timeoutMillis) }
         val binding = CompletableDeferred<IDeviceControl>()
@@ -748,10 +741,8 @@ class ShizukuControlHost internal constructor(
         val requested = newConnection()
         connection = requested
         try {
-            return withTimeoutOrNull(connectMillis) {
-                ipc(timeoutMillis) { bridge.bindUserService(requested) }
-                awaitBinding(binding, timeoutMillis)
-            } ?: throw ShizukuUnavailableException(HELPER_TIMEOUT)
+            ipc(timeoutMillis) { bridge.bindUserService(requested) }
+            return awaitBinding(binding, timeoutMillis)
         } catch (error: Exception) {
             if (connection === requested && service == null) {
                 connection = null
