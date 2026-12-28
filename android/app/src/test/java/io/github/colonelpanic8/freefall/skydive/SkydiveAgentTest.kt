@@ -74,6 +74,33 @@ class SkydiveAgentTest {
         }
 
     @Test
+    fun `an Enter chosen before refused text was reported does not run`() =
+        runTest {
+            peer.execute = { if (peer.inputs.size == 1) throw SkydiveRejected("the text field lost focus") }
+            val enter = """"type":"computer.press","key":"enter""""
+            peer.batch(ready("type", """"type":"computer.text","text":"你好"""", 2_208_988_800_900L))
+            peer.batch(ready("queued", enter, 2_208_988_800_900L))
+            peer.batch(ready("later", enter, 2_208_988_801_100L))
+            peer.batch(done)
+            assertEquals(SessionOutcome.COMPLETED, agent.run("Send a message") {}.outcome)
+            assertEquals(listOf("failed", "failed", "succeeded", "succeeded"), peer.statuses())
+            assertEquals(listOf("keyboard/input", "keyboard/key"), peer.inputs.map { it.method })
+        }
+
+    @Test
+    fun `only undelivered text refusals leave a phone session running`() {
+        val refused = PortalCommandFailure("the text field lost focus", dispatched = false, recoverable = false)
+        val broken = PortalCommandFailure("typing was not accepted", dispatched = false, recoverable = true)
+        val partial = PortalCommandFailure("the text edit may have been applied", dispatched = true, recoverable = false)
+        assertTrue(isHarmlessRefusal("keyboard/input", television = false, refused))
+        assertFalse(isHarmlessRefusal("keyboard/input", television = false, broken))
+        assertFalse(isHarmlessRefusal("keyboard/input", television = false, partial))
+        assertFalse(isHarmlessRefusal("tap", television = false, refused))
+        assertTrue(isHarmlessRefusal("tap", television = true, broken))
+        assertFalse(isHarmlessRefusal("tap", television = true, partial))
+    }
+
+    @Test
     fun `separate taps without capture timestamps need a post-input frame`() =
         runTest {
             peer.execute = { peer.frameAfterInput = false }

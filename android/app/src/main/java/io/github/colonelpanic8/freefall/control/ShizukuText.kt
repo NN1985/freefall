@@ -19,9 +19,16 @@ internal fun UiAutomation.editFocusedText(
     val field =
         window.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: throw Failure("no text field is focused", recoverable = false)
-    if (!field.refresh() || field.windowId != window.id || !field.isFocused || !field.isEditable || !field.isEnabled) {
-        throw Failure("no editable text field is focused", recoverable = false)
-    }
+    val problem =
+        when {
+            !field.refresh() -> "the focused field is no longer on screen"
+            field.windowId != window.id -> "the focused field is in another window"
+            !field.isFocused -> "the text field lost focus"
+            !field.isEditable -> "the focused item is not an editable text field"
+            !field.isEnabled -> "the focused text field is disabled"
+            else -> null
+        }
+    if (problem != null) throw Failure(problem, recoverable = false)
     val target =
         FocusedTextField(
             displayId = window.displayId,

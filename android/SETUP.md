@@ -314,6 +314,9 @@ freefall_adb shell dumpsys activity activities |
   works even when the helper crashes. Portal only works for that
   regular screen share. Voice assistant, virtual display and locked use still
   need Shizuku's helper.
+- **Couldn't type** — Freefall found no text field it could safely type into, so
+  it typed nothing and kept the session running. Tap the field, then ask again.
+  The message names the reason, which helps when reporting a problem.
 - **Another app is using Portal's port** — Freefall found a different app
   listening where Portal should be and did not send it your Portal token. Check
   that Portal's local server is on, or choose another port in both apps. Only
