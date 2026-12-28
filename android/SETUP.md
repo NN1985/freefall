@@ -309,9 +309,15 @@ freefall_adb shell dumpsys activity activities |
   removes the call that crashes, but it is newer than Shizuku 13.6.0 and
   Freefall cannot apply it for you. Until your Shizuku includes it, set up
   Portal and choose **Settings → Screen control → Portal first**. Turn
-  **Virtual display** off and use **Share screen**. Portal only works for that
+  **Virtual display** off and use **Share screen**. Keep Shizuku running: Freefall
+  uses it to confirm that Portal is the app receiving your Portal token, which
+  works even when the helper crashes. Portal only works for that
   regular screen share. Voice assistant, virtual display and locked use still
   need Shizuku's helper.
+- **Another app is using Portal's port** — Freefall found a different app
+  listening where Portal should be and did not send it your Portal token. Check
+  that Portal's local server is on, or choose another port in both apps. Only
+  official Mobilerun Portal releases signed by Droidrun are accepted.
 - **Only wallpaper appears** — Confirm version 0.12.6 or later. Use **Home** in
   the preview or ask the assistant to open Apps. During an authorized test,
   check that `VirtualAppsActivity` and then Calculator appear on the same

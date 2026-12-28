@@ -23,7 +23,7 @@ import io.github.colonelpanic8.freefall.auth.SignInState
 import io.github.colonelpanic8.freefall.auth.SubscriptionAccess
 import io.github.colonelpanic8.freefall.control.PortalClient
 import io.github.colonelpanic8.freefall.control.PortalCommand
-import io.github.colonelpanic8.freefall.control.PortalHealth
+import io.github.colonelpanic8.freefall.control.PortalIdentity
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
 import io.github.colonelpanic8.freefall.control.ScreenPoint
 import io.github.colonelpanic8.freefall.control.ScreenPrimitives
@@ -159,6 +159,7 @@ class FreefallController(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val portalHttp by lazy { OkHttpClient() }
+    private val portalIdentity by lazy { PortalIdentity(app) }
     private val signInHelper = ChatGptSignIn(save = accountStore::save)
     private var signInJob: Job? = null
 
@@ -896,21 +897,12 @@ class FreefallController(
         PortalClient(
             port = settings.current.portalPort,
             token = { settings.portalToken() ?: error("Save Portal's token in Freefall settings.") },
+            identity = portalIdentity,
             client = portalHttp,
         )
 
-    private suspend fun portalHealth(): PortalHealth? {
-        val token = settings.portalToken() ?: return null
-        return PortalClient(settings.current.portalPort, { token }, portalHttp).health()
-    }
-
     private suspend fun portalProblem(): String? =
-        when (portalHealth()) {
-            null -> "Save Portal's token in settings to use Portal."
-            PortalHealth.READY -> null
-            PortalHealth.UNAUTHORIZED -> "Portal rejected the saved token."
-            PortalHealth.UNREACHABLE -> "Portal is not responding on 127.0.0.1:${settings.current.portalPort}."
-        }
+        if (settings.portalToken() == null) "Save Portal's token in settings to use Portal." else portalClient().problem()
 
     private fun probeShizukuRoute(status: String?): ScreenRouteStatus =
         routeTracker.probe(

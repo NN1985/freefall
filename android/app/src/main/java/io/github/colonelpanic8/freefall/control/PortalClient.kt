@@ -16,6 +16,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
+import java.net.Proxy
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
@@ -36,8 +37,6 @@ class PortalCommandFailure(
     val repaired: Boolean = false,
 ) : Exception("Screen control refused the command: $detail")
 
-enum class PortalHealth { READY, UNAUTHORIZED, UNREACHABLE }
-
 class CaptureRejected(
     val secure: Boolean,
 ) : Exception("Screen capture was rejected.")
@@ -46,16 +45,20 @@ class CaptureRejected(
 class PortalClient(
     private val port: Int = 8080,
     private val token: () -> String,
+    identity: PortalIdentity,
     client: OkHttpClient = OkHttpClient(),
 ) : ScreenTransport {
     init {
         require(port in 1..65535)
     }
 
+    private val unreachable = "Portal is not responding on 127.0.0.1:$port."
     private val origin = "http://127.0.0.1:$port".toHttpUrl()
     private val http =
         client
             .newBuilder()
+            .proxy(Proxy.NO_PROXY)
+            .addNetworkInterceptor(identity)
             .retryOnConnectionFailure(false)
             .followRedirects(false)
             .followSslRedirects(false)
@@ -64,9 +67,9 @@ class PortalClient(
             .callTimeout(12, TimeUnit.SECONDS)
             .build()
 
-    suspend fun health(): PortalHealth {
+    /** Says why Portal cannot be used, or returns null when it is ready. */
+    suspend fun problem(): String? {
         val credential = token().trim()
-        if (credential.isBlank()) return PortalHealth.UNAUTHORIZED
         val probe =
             http
                 .newBuilder()
@@ -89,22 +92,23 @@ class PortalClient(
                         call: Call,
                         e: IOException,
                     ) {
-                        continuation.resumeWith(Result.success(PortalHealth.UNREACHABLE))
+                        val problem = (e as? PortalIdentityException)?.message ?: unreachable
+                        continuation.resumeWith(Result.success(problem))
                     }
 
                     override fun onResponse(
                         call: Call,
                         response: Response,
                     ) {
-                        val health =
+                        val problem =
                             response.use {
                                 when {
-                                    it.isSuccessful -> PortalHealth.READY
-                                    it.code == 401 || it.code == 403 -> PortalHealth.UNAUTHORIZED
-                                    else -> PortalHealth.UNREACHABLE
+                                    it.isSuccessful -> null
+                                    it.code == 401 || it.code == 403 -> "Portal rejected the saved token."
+                                    else -> unreachable
                                 }
                             }
-                        continuation.resumeWith(Result.success(health))
+                        continuation.resumeWith(Result.success(problem))
                     }
                 },
             )
@@ -164,7 +168,10 @@ class PortalClient(
                         call: Call,
                         e: IOException,
                     ) {
-                        continuation.resumeWithException(IOException("Portal did not respond on port $port (${e.javaClass.simpleName})"))
+                        continuation.resumeWithException(
+                            e as? PortalIdentityException
+                                ?: IOException("Portal did not respond on port $port (${e.javaClass.simpleName})"),
+                        )
                     }
 
                     override fun onResponse(
