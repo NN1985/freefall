@@ -18,6 +18,7 @@ display creation, input and wake varies by phone and ROM.
    [GitHub Releases](https://github.com/colonelpanic8/freefall/releases/latest).
    Update in place to keep your sign-in. The development app with a `.debug`
    suffix has separate settings and permissions.
+   If Play Protect blocks it, see [Play Protect](#play-protect-blocks-the-install).
 2. **Start Shizuku.** Install and open Shizuku. On an unrooted phone, use
    [wireless pairing](#start-shizuku-without-a-computer) below or the
    [USB instructions](#start-shizuku-over-adb). Check that Shizuku says it is
@@ -53,6 +54,22 @@ display creation, input and wake varies by phone and ROM.
 On 0.12.4 and later, listen for a rising chime when the assistant becomes ready
 and a falling chime when the session ends. The on-screen status also works when
 audio is muted.
+
+## Play Protect blocks the install
+
+In India and some other countries, Play Protect may block Freefall with “This app
+can request access to sensitive data. This can increase the risk of identity
+theft or financial fraud.” Google
+[blocks apps](https://developers.google.com/android/play-protect/warning-dev-guidance)
+that come from a browser, messaging app or file manager and declare certain
+permissions. Freefall declares one of them, notification access, for its optional
+notification features. The access stays off until you grant it in Android
+settings.
+
+Try installing from
+[the F-Droid repository](https://colonelpanic8.github.io/freefall/#fdroid) inside
+the F-Droid app. Google does not list app stores among the blocked sources, but
+this route has not been confirmed on an affected phone. Leave Play Protect on.
 
 ## Use the headphone button
 
