@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.20.0" date="2026-12-27">
+      <description>
+        <p>Desktop replies and labels now display LaTeX equations. Hebrew and Arabic replies align to the right. On Android, regular screen sharing can try Portal if the Shizuku helper fails to start.</p>
+      </description>
+    </release>
     <release version="0.19.0" date="2026-12-26">
       <description>
         <p>Reduces CPU use when sharing large desktops on KDE and GNOME, keeps replies on one monitor, and improves typing on KDE. You can now adjust the corners of the floating bar and see more detail when Skydive refuses a session.</p>

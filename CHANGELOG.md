@@ -2,6 +2,15 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.20.0]
+
+### Added
+- On Linux and Windows, replies and labels now render inline and display LaTeX. Unsupported formulas stay visible as written.
+- Desktop replies in Hebrew and Arabic align to the right even when they start with a Latin name.
+
+### Fixed
+- On Android, Freefall now reports when the Shizuku helper fails to start. Regular screen sharing can then try Portal if configured. Virtual display sessions never fall back to sharing the phone's screen.
+
 ## [0.19.0]
 
 ### Added
