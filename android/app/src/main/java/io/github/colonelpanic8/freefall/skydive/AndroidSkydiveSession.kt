@@ -32,7 +32,6 @@ import io.github.colonelpanic8.freefall.skydive.overlay.SkydiveInkOverlay
 import io.github.colonelpanic8.freefall.skydive.overlay.overlayPermissionGranted
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -334,39 +333,18 @@ internal class AndroidSkydiveSession(
     }
 
     private suspend fun prepareScreen(detached: Boolean) {
-        val problems = mutableListOf<String>()
         if (!detached) backgroundSince.filterNotNull().first()
-        for (candidate in routes) {
-            val problem = candidate.problem()
-            if (problem != null) {
-                problems += "${candidate.name}: $problem"
-                continue
-            }
-            if (!candidate.detached) {
-                checkScreen(allowLocked = false)
-                backgroundSince.filterNotNull().first()
-            }
-            try {
-                candidate.prepare()
-                candidate.capture().use { display = it.display }
-                currentCoroutineContext().ensureActive()
-                candidate.report(null)
-                route = candidate
-                return
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: CaptureRejected) {
-                if (error.secure) throw SkydiveFailure("The current app protects its screen from capture.")
-                problems += "${candidate.name} refused screen capture."
-            } catch (error: Exception) {
-                val detail = error.message?.takeIf { it.isNotBlank() } ?: "Screen capture failed."
-                candidate.report(detail)
-                problems += "${candidate.name}: $detail"
-            } finally {
-                if (!::route.isInitialized) withContext(NonCancellable) { runCatching { candidate.release() } }
-            }
-        }
-        throw SkydiveFailure("Freefall could not read the screen. ${problems.joinToString(" ")}")
+        val (opened, size) =
+            openFirstRoute(
+                routes,
+                detached,
+                beforeMainScreen = {
+                    checkScreen(allowLocked = false)
+                    backgroundSince.filterNotNull().first()
+                },
+            )
+        display = size
+        route = opened
     }
 
     private suspend fun awaitMicrophone() {

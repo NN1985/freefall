@@ -185,6 +185,7 @@ class ShizukuControlHost internal constructor(
     @Volatile
     private var listenersRegistered = false
 
+    private val startupTimeoutMillis = minOf(bindTimeoutMillis, STARTUP_TIMEOUT_MILLIS)
     private val ipcExecutor = ipcDispatcher.asExecutor()
     private var surface: WeakReference<ComponentActivity>? = null
 
@@ -275,7 +276,7 @@ class ShizukuControlHost internal constructor(
 
     suspend fun unavailableReason(): String? =
         withContext(mainDispatcher) {
-            when (val status = accessStatus()) {
+            when (val status = accessStatus(startupTimeoutMillis)) {
                 ALLOWED -> {
                     null
                 }
@@ -294,9 +295,11 @@ class ShizukuControlHost internal constructor(
             }
         }
 
-    suspend fun accessStatus(): String =
+    suspend fun accessStatus(): String = accessStatus(bindTimeoutMillis)
+
+    private suspend fun accessStatus(timeoutMillis: Long): String =
         try {
-            ipc(bindTimeoutMillis) {
+            ipc(timeoutMillis) {
                 when {
                     !bridge.pingBinder() -> if (bridge.isInstalled()) SERVER_STOPPED else NOT_INSTALLED
                     bridge.isPreV11() -> UPDATE_SHIZUKU
@@ -316,6 +319,16 @@ class ShizukuControlHost internal constructor(
             } catch (error: ShizukuUnavailableException) {
                 error.message ?: accessStatus()
             }
+        }
+
+    /** Connects the helper before the first capture, leaving time in the startup budget to report a failure or try another route. */
+    suspend fun prepareForSession() {
+        requireServiceForStartup()
+    }
+
+    private suspend fun requireServiceForStartup(): IDeviceControl =
+        withContext(mainDispatcher) {
+            requireService(interactive = false, timeoutMillis = startupTimeoutMillis, connectMillis = startupTimeoutMillis)
         }
 
     suspend fun restartHelper() {
@@ -404,7 +417,7 @@ class ShizukuControlHost internal constructor(
             private set
 
         suspend fun open() {
-            val bound = withContext(mainDispatcher) { requireService(interactive = false) }
+            val bound = requireServiceForStartup()
             helper = bound
             displayId =
                 call(bound, VIRTUAL_TIMEOUT_MILLIS) {
@@ -704,14 +717,20 @@ class ShizukuControlHost internal constructor(
             }
         }
 
-    private suspend fun requireService(interactive: Boolean): IDeviceControl {
+    private suspend fun requireService(
+        interactive: Boolean,
+        timeoutMillis: Long = bindTimeoutMillis,
+        connectMillis: Long = timeoutMillis * 2,
+    ): IDeviceControl {
         if (restartMutex.isLocked) restartMutex.withLock {}
-        return bindService(interactive = interactive, timeoutMillis = bindTimeoutMillis)
+        return bindService(interactive, timeoutMillis, connectMillis)
     }
 
+    /** [timeoutMillis] limits the bind request and the helper's reply separately; [connectMillis] limits them together. */
     private suspend fun bindService(
         interactive: Boolean,
         timeoutMillis: Long,
+        connectMillis: Long = timeoutMillis * 2,
     ): IDeviceControl {
         val status = accessStatus()
         if (status != ALLOWED) {
@@ -729,8 +748,10 @@ class ShizukuControlHost internal constructor(
         val requested = newConnection()
         connection = requested
         try {
-            ipc(timeoutMillis) { bridge.bindUserService(requested) }
-            return awaitBinding(binding, timeoutMillis)
+            return withTimeoutOrNull(connectMillis) {
+                ipc(timeoutMillis) { bridge.bindUserService(requested) }
+                awaitBinding(binding, timeoutMillis)
+            } ?: throw ShizukuUnavailableException(HELPER_TIMEOUT)
         } catch (error: Exception) {
             if (connection === requested && service == null) {
                 connection = null
@@ -812,6 +833,7 @@ class ShizukuControlHost internal constructor(
         private const val HUNG_CANCEL_MILLIS = 2_500L
         private const val FRAME_TIMEOUT_MILLIS = 4_000L
         private const val BIND_TIMEOUT_MILLIS = 10_000L
+        private const val STARTUP_TIMEOUT_MILLIS = 6_000L
         private const val TIMEOUT_MILLIS = 15_000L
         private const val VIRTUAL_TIMEOUT_MILLIS = 5_000L
         private const val VIRTUAL_WIDTH = 720
