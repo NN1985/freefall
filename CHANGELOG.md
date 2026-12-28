@@ -2,6 +2,12 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.20.2]
+
+### Fixed
+- Android: a session no longer ends when Freefall can't type into the current app. The floating controls show the reason, and Skydive can try another way.
+- On Linux and Windows, the usage display warns when a Plus trial has reached its limit, even if the service still reports 99% used.
+
 ## [0.20.1]
 
 ### Security
