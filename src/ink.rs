@@ -219,15 +219,15 @@ impl TextBlock {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn reply(text: &str, size: f64, max_width: i32, weight: Weight) -> Result<Self> {
+    pub(crate) fn caption(text: &str, size: f64, max_width: i32, is_reply: bool) -> Result<Self> {
         Self::styled(
             text,
             size,
             max_width,
             TextStyle {
-                weight,
+                weight: Weight::MEDIUM,
                 spacing: 1.25,
-                math: true,
+                math: is_reply,
             },
         )
     }
@@ -376,7 +376,7 @@ fn shape_text(
     );
     let font_size = (size as f32).max(1.0);
     let line_height = ((size * style.spacing).ceil() as f32).max(font_size + 1.0);
-    let paragraphs = paragraph::compose(text, style);
+    let mut paragraphs = paragraph::compose(text, style);
     let buffer = shape_buffer(
         &paragraphs,
         Metrics::new(font_size, line_height),
@@ -386,7 +386,7 @@ fn shape_text(
     let mut lines = Vec::new();
     let mut max_w = 1.0_f32;
     for run in buffer.layout_runs() {
-        let paragraph = &paragraphs[run.line_i];
+        let paragraph = &mut paragraphs[run.line_i];
         let mut glyphs = run.glyphs.to_vec();
         glyphs.retain(|g| g.start >= paragraph.mark);
         // Right-aligned (e.g. RTL) runs are positioned relative to the wrap limit.
@@ -414,9 +414,10 @@ fn shape_text(
         let mut height = line_height;
         let mut math = Vec::new();
         glyphs.retain(|glyph| {
-            let Some(slot) = paragraph.slots.iter().find(|s| s.at == glyph.start) else {
+            let Ok(index) = paragraph.slots.binary_search_by_key(&glyph.start, |s| s.at) else {
                 return true;
             };
+            let slot = paragraph.slots.remove(index);
             // Make room for fractions and other tall formulas on this line only.
             let grow = |needed: f32, room: f32| {
                 if needed > room {
@@ -430,7 +431,7 @@ fn shape_text(
             height += above;
             height += grow(slot.formula.descent * font_size, height - baseline);
             math.push(PlacedFormula {
-                formula: slot.formula.clone(),
+                formula: slot.formula,
                 x: glyph.x,
                 start: glyph.start,
                 size: font_size,
@@ -1275,20 +1276,33 @@ impl Ink {
         }
         // Keep a short, intentional callout on its target output, including
         // the background padding. Longer labels become floating captions.
-        let width = rect.width as i32;
-        let height = rect.height as i32;
-        let block = TextBlock::reply(text, 17., (width - 16).min(480), Weight::BOLD)?;
-        if block.line_count() != 1 || block.width + 16 > width || block.height + 8 > height {
+        let size = 17.0 * scale;
+        let label = LabelLayout::new(
+            self.width,
+            self.height,
+            LabelAnchor::At((0., 0.)),
+            text,
+            size,
+            INK_TEXT,
+        )?;
+        let (left, top) = layout.video_point((rect.x, rect.y));
+        let (right, bottom) =
+            layout.video_point((rect.x + rect.width as i32, rect.y + rect.height as i32));
+        let max_x = (right - label.width).floor();
+        let max_y = (bottom - label.height - label.shadow).floor();
+        if label.shaped.lines.len() != 1
+            || f64::from(label.shaped.width) > 480. * scale
+            || left.ceil() > max_x
+            || top.ceil() > max_y
+        {
             return Ok(Some(text));
         }
-        let at = layout.video_point((
-            point.0.clamp(rect.x + 8, rect.x + width - block.width - 8),
-            point
-                .1
-                .clamp(rect.y + 4, rect.y + height - block.height - 4),
-        ));
+        let at = (
+            (x - label.pad_x).clamp(left.ceil(), max_x) + label.pad_x,
+            y.clamp(top.ceil(), max_y),
+        );
         self.apply(&serde_json::json!({
-            "type":"annotations.label", "text":text, "color":cmd["color"], "size": 17.0 * scale, "at":at
+            "type":"annotations.label", "text":text, "color":cmd["color"], "size":size, "at":at
         }))?;
         Ok(None)
     }
@@ -1732,7 +1746,8 @@ fn draw_label(
     size: f64,
     color: Color,
 ) -> Result<()> {
-    LabelLayout::new(canvas_w, canvas_h, anchor, text, size)?.paint(pixmap, transform, color)
+    LabelLayout::new(canvas_w, canvas_h, anchor, text, size, INK_TEXT)?
+        .paint(pixmap, transform, color)
 }
 
 struct LabelLayout {
@@ -1755,13 +1770,20 @@ impl LabelLayout {
         anchor: LabelAnchor,
         text: &str,
         size: f64,
+        style: TextStyle,
     ) -> Result<Self> {
         ensure!(!text.trim().is_empty(), "Empty ink text");
         let (w, h) = (f64::from(canvas_w), f64::from(canvas_h));
         let size = size.min(h / 2.0).min(w / 2.0).max(1.0);
         let pad_x = (size * 0.76).round().max(12.0);
         let pad_y = (size * 0.43).round().max(8.0);
-        let shaped = shape_lines(text, size, (canvas_w - 2 * pad_x as i32).max(1), false)?;
+        let shaped = shape_text(
+            text,
+            size,
+            (canvas_w - 2 * pad_x as i32).max(1),
+            style,
+            false,
+        )?;
         let width = f64::from(shaped.width) + 2.0 * pad_x;
         let height = f64::from(shaped.height()) + 2.0 * pad_y;
         let shadow = f64::from(shadow_depth(size as f32));
@@ -1920,6 +1942,10 @@ pub(crate) fn render_label_chip(
         LabelAnchor::At(anchor),
         text,
         size,
+        TextStyle {
+            math: false,
+            ..INK_TEXT
+        },
     )?;
     let x = layout.x.floor() as u32;
     let y = layout.y.floor() as u32;
@@ -2796,6 +2822,16 @@ mod tests {
     fn text_fields_keep_latex_as_typed() -> Result<()> {
         let typed = TextBlock::new(r"\(x\)", 24.0, 600)?;
         assert!(typed.text.lines[0].math.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn action_results_keep_formula_delimiters_literal() -> Result<()> {
+        let chip = |text| render_label_chip(1280, 720, (40., 60.), text, 24., "cyan");
+        let plain = chip("@ff output • value is x")?;
+        let literal = chip(r"@ff output • value is \[x\]")?;
+        assert_eq!(literal.pixmap.height(), plain.pixmap.height());
+        assert!(literal.pixmap.width() > plain.pixmap.width());
         Ok(())
     }
 

@@ -21,7 +21,6 @@ const MAX_FORMULAS: usize = 64;
 const MAX_EXTENT: f64 = 400.0;
 
 /// A formula in units of the surrounding font size, with y down from the baseline.
-#[derive(Clone)]
 pub(super) struct Formula {
     shapes: Vec<Path>,
     pub(super) width: f32,
@@ -61,11 +60,12 @@ pub(super) fn split(text: &str) -> Vec<Segment<'_>> {
     let mut segments = Vec::new();
     let mut plain = 0;
     let mut from = 0;
-    let mut formulas = 0;
     let mut unclosed = Vec::new();
-    while formulas < MAX_FORMULAS
-        && let Some(found) = next_formula(text, from, &mut unclosed)
-    {
+    // Failed parses also count against the work budget.
+    for _ in 0..MAX_FORMULAS {
+        let Some(found) = next_formula(text, from, &mut unclosed) else {
+            break;
+        };
         from = found.outer.end;
         let Some(formula) = render(&text[found.inner], found.display) else {
             continue;
@@ -78,7 +78,6 @@ pub(super) fn split(text: &str) -> Vec<Segment<'_>> {
             display: found.display,
         });
         plain = found.outer.end;
-        formulas += 1;
     }
     if plain < text.len() {
         segments.push(Segment::Text(&text[plain..]));
@@ -120,17 +119,16 @@ fn next_formula(text: &str, mut at: usize, unclosed: &mut Vec<&'static str>) -> 
             continue;
         };
         let inner = start + open;
-        let end = if unclosed.contains(&close) {
-            None
-        } else {
-            closing(&text[inner..], close).map(|end| inner + end)
-        };
-        if end.is_none() {
-            unclosed.push(close);
+        at = inner;
+        if unclosed.contains(&close) {
+            continue;
         }
-        if let Some(end) = end
-            && !text[inner..end].trim().is_empty()
-            && (close != "$" || single_dollars(text, start, end))
+        let Some(offset) = closing(&text[inner..], close) else {
+            unclosed.push(close);
+            continue;
+        };
+        let end = inner + offset;
+        if !text[inner..end].trim().is_empty() && (close != "$" || single_dollars(text, start, end))
         {
             return Some(Delimited {
                 outer: start..end + close.len(),
@@ -138,7 +136,6 @@ fn next_formula(text: &str, mut at: usize, unclosed: &mut Vec<&'static str>) -> 
                 display,
             });
         }
-        at = inner;
     }
     None
 }
@@ -524,16 +521,20 @@ mod tests {
             .filter(|s| matches!(s, Segment::Math { .. }))
             .count();
         assert_eq!(drawn, MAX_FORMULAS);
+        let invalid = r"\(\nosuchcommand\)".repeat(MAX_FORMULAS) + r"\(x\)";
+        assert!(matches!(split(&invalid).as_slice(), [Segment::Text(t)] if *t == invalid));
     }
 
     #[test]
     fn unclosed_delimiters_are_searched_for_once() {
-        let start = Instant::now();
-        for open in [r"\(", r"\[", "$$ ", "$ "] {
-            let text = open.repeat(64 * 1024 / open.len());
-            assert_eq!(split(&text).len(), 1);
+        let text = r"\(".repeat(16 * 1024) + &r"\[".repeat(16 * 1024);
+        let mut unclosed = Vec::new();
+        assert_eq!(next_formula(&text, 0, &mut unclosed), None);
+        assert_eq!(unclosed, [r"\)", r"\]"]);
+        for empty in ["$$ ", "$ "] {
+            let text = empty.repeat(64 * 1024 / empty.len());
+            assert!(matches!(split(&text).as_slice(), [Segment::Text(t)] if *t == text));
         }
-        assert!(start.elapsed() < Duration::from_secs(2));
         // One missing pair does not hide the formulas of another kind.
         assert_eq!(sources(r"\(a \[b\] $c$"), ["b", "c"]);
     }
