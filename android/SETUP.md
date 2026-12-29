@@ -289,8 +289,8 @@ turn. Inspect just the new status events.
 
 ```bash
 freefall_adb logcat -d -v time -s FreefallController:I FreefallNetwork:I \
-  FreefallPeer:I FreefallVirtualDisplay:I FreefallHeadset:I |
-  grep -E -e 'Session [0-9]+|validated=|display ready|ICE |session.created' \
+  FreefallPeer:I FreefallSession:I FreefallVirtualDisplay:I FreefallHeadset:I |
+  grep -E -e 'Session [0-9]+|resized|validated=|display ready|ICE |session.created' \
     -e 'FreefallHeadset' |
   tail -30
 freefall_adb shell dumpsys activity services "$pkg/.service.FreefallService" |
@@ -317,6 +317,12 @@ freefall_adb shell dumpsys activity activities |
 
 - **No card** — Verify the default app and gesture separately. Test from the
   main screen, then with the gesture. Android must deliver the invocation.
+- **Skydive says it cannot act** — Open Freefall and read the action list. Each
+  skipped action gives its reason. The `Session … finished` log line counts them
+  as `refused={code=count}`. The log command above prints no typed text, screen
+  contents or credentials, so its output can go in a bug report.
+  `screen_control_paused` means Freefall is still open: switch to the app you
+  want controlled. For `screen_changed_look_again`, ask Skydive to look again.
 - **Screen control fails** — Confirm Shizuku is running and Freefall is
   authorized. A ROM may still reject the secondary display or input.
 - **Shizuku did not start Freefall's helper in time** — On some MediaTek

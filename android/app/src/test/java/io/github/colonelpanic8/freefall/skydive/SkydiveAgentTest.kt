@@ -24,7 +24,7 @@ import org.junit.Test
 
 class SkydiveAgentTest {
     private val peer = FakePeer()
-    private val agent = SkydiveAgent(peer, currentTimeMillis = { 1_000 })
+    private val agent = SkydiveAgent(peer, nanoTime = { peer.uptimeMillis * 1_000_000 })
     private val tap = ready("tap", """"type":"computer.click","button":"left"""")
     private val done = ready("done", """"type":"computer.hangup"""")
 
@@ -366,6 +366,84 @@ class SkydiveAgentTest {
         assertTrue(portalDefault.contains("Check the screen"))
     }
 
+    @Test
+    fun `a resize drops commands for the old screen and maps new ones to the new screen`() =
+        runTest {
+            val at = { x: Int, y: Int -> """"type":"computer.click","x":$x,"y":$y""" }
+            peer.batch(ready("hold", """"type":"computer.hold","key":"left""""))
+            val result = async { agent.run("Open the game") {} }
+            runCurrent()
+            peer.uptimeMillis = 5_000
+            peer.visibleSinceMillis = null
+            peer.batch(ready("during", at(100, 100)))
+            runCurrent()
+            peer.display = SkydiveDisplay(1000, 500, 2000, 1000)
+            peer.visibleSinceMillis = 5_000
+            peer.batch(ready("old", at(100, 100), NTP + 4_900))
+            peer.batch(ready("untimed", at(100, 100)))
+            runCurrent()
+            assertTrue(peer.inputs.isEmpty())
+            peer.uptimeMillis = 6_000
+            peer.batch(ready("release", """"type":"computer.release"""", NTP + 5_900))
+            peer.batch(ready("blind", """"type":"computer.click"""", NTP + 5_900))
+            peer.batch(ready("new", at(900, 400), NTP + 5_900))
+            peer.batch(done)
+            assertEquals(SessionOutcome.COMPLETED, result.await().outcome)
+            assertEquals(
+                listOf("succeeded", "failed", "failed", "failed", "succeeded", "failed", "succeeded", "succeeded"),
+                peer.statuses(),
+            )
+            assertEquals(List(4) { "screen_changed_look_again" }, peer.codes())
+            assertEquals(
+                """{"x":1800,"y":800}""",
+                peer.inputs
+                    .single()
+                    .params
+                    .toString(),
+            )
+        }
+
+    @Test
+    fun `a resize while an input is being previewed prevents dispatch`() =
+        runTest {
+            peer.onShowInput = { peer.visibleSinceMillis = 100 }
+            peer.batch(tap)
+            peer.batch(done)
+            assertEquals(SessionOutcome.COMPLETED, agent.run("Tap") {}.outcome)
+            assertTrue(peer.inputs.isEmpty())
+            assertEquals(listOf("screen_changed_look_again"), peer.codes())
+        }
+
+    @Test
+    fun `refused actions tell Skydive and the user why`() =
+        runTest {
+            val updates = mutableListOf<SessionProgress>()
+            peer.pausedByUser = true
+            peer.visibleSinceMillis = null
+            peer.batch(tap, ready("next", """"type":"computer.click""""))
+            peer.batch(ready("again", """"type":"computer.click""""))
+            val result = async { agent.run("Tap") { updates += it } }
+            runCurrent()
+            assertEquals(listOf("screen_control_paused", "screen_control_paused", "screen_control_paused"), peer.codes())
+            val step = updates.last().steps.single()
+            assertEquals("refused", step.status)
+            assertEquals("Skipped click: Freefall is open, so screen control is paused", step.detail)
+            agent.cancel()
+            assertEquals(mapOf("screen_control_paused" to 2), result.await().refusals)
+        }
+
+    @Test
+    fun `capture times stay comparable after the phone sleeps`() {
+        var wall = 1_000_000L
+        var uptime = 10_000L
+        val clock = MediaClock({ wall }, { uptime })
+        val webRtcOffset = clock.anchor()
+        uptime += 5_000
+        wall += 5_000 + 3_600_000
+        clock.anchor()
+        assertEquals(uptime, clock.uptimeMillis(webRtcOffset + uptime))
+    }
+
     private fun ready(
         id: String,
         command: String,
@@ -374,10 +452,16 @@ class SkydiveAgentTest {
 
     private class FakePeer : SkydiveSession {
         override val backend = "fixture"
+        override var display = SkydiveDisplay(500, 1000, 1000, 2000)
+        var uptimeMillis = 1_000L
+
+        override fun captureMillis(ntpMillis: Long) = ntpMillis - NTP
+
         override var supportsPinch = false
         override var streamProblem: String? = null
         override var visibleSinceMillis: Long? = 0L
         override var frameAfterInput = true
+        override var pausedByUser = false
         override var events = Channel<String>(Channel.UNLIMITED)
         var reconnections = 0
         var onShowInput: suspend () -> Unit = {}
@@ -434,7 +518,9 @@ class SkydiveAgentTest {
                     .jsonPrimitive.content
             }
 
-        override suspend fun connect(goal: String) = SkydiveDisplay(500, 1000, 1000, 2000)
+        fun codes() = sent.flatMap { it["results"]?.jsonArray.orEmpty() }.mapNotNull { it.jsonObject.str("code") }
+
+        override suspend fun connect(goal: String) = display
 
         override suspend fun stream(): Nothing = onStream()
 
@@ -458,5 +544,9 @@ class SkydiveAgentTest {
         override suspend fun close() {
             closed = true
         }
+    }
+
+    private companion object {
+        const val NTP = 2_208_988_800_000L
     }
 }

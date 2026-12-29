@@ -49,19 +49,27 @@ internal sealed interface ScreenCommand {
  * An [IllegalArgumentException] rejects one command and leaves the session running.
  */
 internal class SkydiveCommands(
-    private val display: SkydiveDisplay,
+    val display: SkydiveDisplay,
     private val supportsPinch: Boolean = false,
     private val television: Boolean = false,
+    start: ScreenPoint? = ScreenPoint(display.width / 2, display.height / 2),
 ) {
     private val ink = SkydiveInkDecoder(display)
-    private var cursor = ScreenPoint(display.width / 2, display.height / 2)
+
+    /** Null after the screen changes size, until Skydive chooses a point on the new image. */
+    var pointer: ScreenPoint? = start
+        private set
+    private var cursor: ScreenPoint
+        get() = pointer ?: unplaced()
+        set(value) {
+            pointer = value
+        }
     private var dragStart: ScreenPoint? = null
     private val held = linkedSetOf<String>()
 
     fun releaseModifiers() = held.clear()
 
-    val x get() = cursor.x
-    val y get() = cursor.y
+    fun resized(display: SkydiveDisplay) = SkydiveCommands(display, supportsPinch, television, start = null)
 
     val heldModifiers: List<String> get() = held.toList()
 
@@ -86,12 +94,12 @@ internal class SkydiveCommands(
             when (type) {
                 "computer.move" -> {
                     require("x" in this || "y" in this)
-                    cursor = point(this, cursor)
+                    cursor = point(this, pointer)
                     ScreenCommand.Move
                 }
 
                 "computer.click" -> {
-                    cursor = optionalPoint(this, cursor)
+                    cursor = if ("x" in this || "y" in this) explicitPoint(this, pointer) else cursor
                     val count = (this["count"] ?: this["clicks"])?.let { (it as? JsonPrimitive)?.intOrNull ?: invalid() } ?: 1
                     val button = if ("button" in this) str("button") ?: invalid() else "left"
                     if (held.isNotEmpty()) throw SkydiveRejected("a modifier key is held")
@@ -125,7 +133,7 @@ internal class SkydiveCommands(
 
                 "computer.drag" -> {
                     require("button" !in this || str("button") == "left")
-                    val start = if ("from" in this) explicitPoint(obj("from") ?: invalid(), cursor) else cursor
+                    val start = if ("from" in this) explicitPoint(obj("from") ?: invalid(), pointer) else cursor
                     if ("to" !in this && "x" !in this && "y" !in this) {
                         screen(start)
                         dragStart = start
@@ -165,8 +173,8 @@ internal class SkydiveCommands(
                     if (television) {
                         return ScreenCommand.Input(ScreenPrimitives.scroll(screen(cursor), wheel(dx), wheel(dy)), "Scroll")
                     }
-                    val (sx, ex) = scroll(x, dx, display.width)
-                    val (sy, ey) = scroll(y, dy, display.height)
+                    val (sx, ex) = scroll(cursor.x, dx, display.width)
+                    val (sy, ey) = scroll(cursor.y, dy, display.height)
                     val startPoint = screen(ScreenPoint(sx, sy))
                     val endPoint = screen(ScreenPoint(ex, ey))
                     ScreenCommand.Input(
@@ -473,14 +481,9 @@ internal class SkydiveCommands(
         return if (delta < 0) low + distance to low else low to low + distance
     }
 
-    private fun optionalPoint(
-        command: JsonObject,
-        base: ScreenPoint,
-    ): ScreenPoint = if ("x" in command || "y" in command) explicitPoint(command, base) else base
-
     private fun explicitPoint(
         command: JsonObject,
-        base: ScreenPoint,
+        base: ScreenPoint?,
     ): ScreenPoint {
         require("x" in command && "y" in command)
         return point(command, base)
@@ -488,22 +491,22 @@ internal class SkydiveCommands(
 
     private fun point(
         command: JsonObject,
-        base: ScreenPoint,
+        base: ScreenPoint?,
     ) = ScreenPoint(
-        axis(command["x"], base.x, display.width),
-        axis(command["y"], base.y, display.height),
+        axis(command["x"], base?.x, display.width),
+        axis(command["y"], base?.y, display.height),
     )
 
     private fun axis(
         value: JsonElement?,
-        previous: Int,
+        previous: Int?,
         size: Int,
     ): Int {
-        if (value == null) return previous
+        if (value == null) return previous ?: unplaced()
         val number =
             if (value is JsonObject) {
                 require(("absolute" in value) != ("relative" in value))
-                value["absolute"]?.number() ?: (previous + value.getValue("relative").number()).coerceIn(0.0, size - 1.0)
+                value["absolute"]?.number() ?: ((previous ?: unplaced()) + value.getValue("relative").number()).coerceIn(0.0, size - 1.0)
             } else {
                 value.number()
             }
@@ -512,6 +515,8 @@ internal class SkydiveCommands(
     }
 
     private fun JsonElement.number(): Double = (this as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() } ?: invalid()
+
+    private fun unplaced(): Nothing = throw SkydivePointerLost()
 
     private fun invalid(): Nothing = throw IllegalArgumentException("Unsupported or incomplete Skydive gesture")
 

@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.os.SystemClock
 import android.service.voice.VoiceInteractionService
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -236,7 +237,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         freefall.shizukuHost?.detach(this)
-        if (!dictating) freefall.backgroundSince.value = System.currentTimeMillis()
+        if (!dictating) freefall.backgroundSince.value = SystemClock.uptimeMillis()
         super.onStop()
     }
 

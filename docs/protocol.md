@@ -171,7 +171,20 @@ In all modes, consecutive single-command `computer.sleep` batches can overlap du
 }
 ```
 
-freefall logs failure details locally. The service rejected unsupported result fields in testing. The command loop waits for a fresh frame before allowing input and exits on repeated capture failure.
+freefall logs failure details locally. The service rejected unsupported result fields in testing, including `output` and `message` on a failed result. It accepts a custom `code` string, and Skydive repeats its meaning to the user. On Android, Freefall sends these codes for commands it refuses without touching the screen:
+
+- `screen_control_paused`: Freefall itself is open.
+- `screen_changed_look_again`: the command was chosen before the latest input, resize or app switch.
+- `new_user_message_pending`: a typed message has not been accepted yet.
+- `safety_check_pending`: a safety check has not finished.
+- `earlier_command_failed`: a previous command in the batch failed.
+- `unsupported_action`: Freefall has no equivalent input.
+
+The video size can change during a session. Skydive then reports coordinates in pixels of the latest frame, not the size declared at the start.
+
+`input_video_capture_ntp_ms` comes from the client's own RTP timestamps. Android WebRTC reads the wall clock once per process, at the first `setRemoteDescription`, and then follows a clock that stops during sleep. Compare capture times with that clock, never with the current wall clock.
+
+The command loop waits for a fresh frame before allowing input and exits on repeated capture failure.
 
 - `computer.move` uses absolute or relative image coordinates. `computer.drag` can start a held button followed by moves and a release. Negative vertical scroll moves down in the tested apps.
 - On Android, a drag can span several command batches. freefall stores its starting point, tracks moves locally and submits a single ADB swipe on release. A scroll command also becomes a swipe. A stale frame or disconnect discards unfinished gestures.

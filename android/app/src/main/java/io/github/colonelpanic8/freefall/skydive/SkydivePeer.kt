@@ -287,6 +287,7 @@ internal class SkydivePeer(
                 signaler.answer(sdp, goal, display, supportsPinch)
             }
         budget.run("Opening the secure connection", 9_000L) {
+            MediaClock.process.anchor()
             applyDescription { connection.setRemoteDescription(it, SessionDescription(SessionDescription.Type.ANSWER, answer)) }
             opened.await()
             created.await()
