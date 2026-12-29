@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.22.0" date="2026-12-28">
+      <description>
+        <p>Turn on Details in the log to see each command, whether it worked and how long it took. Typed text is never shown.</p>
+      </description>
+    </release>
     <release version="0.21.0" date="2026-12-28">
       <description>
         <p>A failed input now skips the rest of its batch, dropped connections end with a clear reason, and LG TV connections are checked against the paired TV.</p>

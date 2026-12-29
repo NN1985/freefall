@@ -2,7 +2,7 @@
 
 All notable changes to Freefall are documented in this file.
 
-## [Unreleased]
+## [0.22.0]
 
 ### Added
 - Android: **Settings → Log** shows connection steps, each action and any problems, with timings. You can filter, copy or share it, and error messages link to it. Typed text, replies and notifications are left out, and the log is kept only until Freefall closes.
