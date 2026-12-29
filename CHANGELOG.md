@@ -2,7 +2,7 @@
 
 All notable changes to Freefall are documented in this file.
 
-## [Unreleased]
+## [0.24.0]
 
 ### Added
 - On Linux and Windows, the tray icon shows when a session is running: white on green while connected, on orange while connecting, and the plain logo otherwise.

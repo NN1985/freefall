@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.24.0" date="2026-12-28">
+      <description>
+        <p>The tray icon turns green while a session is running and orange while connecting.</p>
+      </description>
+    </release>
     <release version="0.23.0" date="2026-12-28">
       <description>
         <p>Minimize the control bar to the system tray while wake word and any running session continue. Closing the bar now always quits.</p>
