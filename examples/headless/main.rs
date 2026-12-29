@@ -1097,6 +1097,34 @@ mod linux {
             check_box(&cyan(&desktop.capture()?), points)?;
             replay.perform(json!({"type": "annotations.clear"})).await?;
             sleep(Duration::from_millis(150)).await;
+
+            // Only the close button of an error status takes clicks.
+            let banner = |frame: &RgbImage| {
+                let diff = difference_rgb(frame, &before);
+                bbox_rgb(&crop_rgb(&diff, 0, 0, diff.width() as i32, 90))
+            };
+            replay
+                .perform(json!({"error_status":"Blocked: sample explanation"}))
+                .await?;
+            sleep(Duration::from_millis(150)).await;
+            let frame = desktop.capture()?;
+            frame.save(output.join("blocked.png"))?;
+            let (left, top, right, bottom) = banner(&frame).context("Missing error status")?;
+            for (x, closes) in [(left + 40, false), (right - 28, true)] {
+                let y = (top + bottom) / 2;
+                replay
+                    .perform(json!({"type": "computer.move", "x": {"absolute": x}, "y": {"absolute": y}}))
+                    .await?;
+                replay
+                    .perform(json!({"type": "computer.click", "button": "left"}))
+                    .await?;
+                sleep(Duration::from_millis(200)).await;
+                let frame = desktop.capture()?;
+                frame.save(output.join(format!("blocked-{closes}.png")))?;
+                let shown = banner(&frame).is_some_and(|b| b.2 - b.0 > (right - left) / 2);
+                ensure!(shown != closes, "Click at {x},{y}: status shown is {shown}");
+            }
+            println!("Verified closing an error status by its button only");
             replay.close().await?;
         }
         // Verify opt-in Wayland typewriter reveal, partial erasure during reveal, and hidden stability.

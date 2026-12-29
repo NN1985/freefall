@@ -959,6 +959,18 @@ pub struct Ink {
     positions: HashMap<String, Point>,
     shapes: Vec<Value>,
     status: Option<(String, Tone)>,
+    status_close: bool,
+}
+
+/// Space for the close button at the right end of an error status.
+const STATUS_CLOSE: i32 = 30;
+
+struct StatusPill {
+    block: TextBlock,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
 }
 
 /// The part of the video an overlay surface shows, in video pixels.
@@ -1033,6 +1045,7 @@ impl Ink {
             positions: HashMap::new(),
             shapes: vec![],
             status: None,
+            status_close: false,
         }
     }
 
@@ -1063,8 +1076,10 @@ impl Ink {
     pub fn reset(&mut self) {
         let typewriter = self.typewriter;
         let text_areas = std::mem::take(&mut self.text_areas);
+        let status_close = self.status_close;
         *self = Self::with_typewriter(self.width as u32, self.height as u32, typewriter);
         self.text_areas = text_areas;
+        self.status_close = status_close;
     }
 
     /// Keep each text card inside the view its anchor falls in. Without views, cards
@@ -1113,6 +1128,46 @@ impl Ink {
     pub fn set_status(&mut self, text: String, tone: Tone) {
         self.status = (!text.trim().is_empty() && !text.contains('\0'))
             .then(|| (text.chars().take(500).collect(), tone));
+    }
+
+    /// Draw a close button on error statuses, for surfaces that can receive the click.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn enable_status_close(&mut self) {
+        self.status_close = true;
+    }
+
+    fn status_closable(&self) -> bool {
+        self.status_close && matches!(self.status, Some((_, Tone::Error)))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn close_status(&mut self) -> bool {
+        let closable = self.status_closable();
+        if closable {
+            self.status = None;
+        }
+        closable
+    }
+
+    /// The close button's x, y, width and height on a surface `width` pixels wide.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn status_close_area(
+        &self,
+        width: i32,
+        view: Option<View>,
+    ) -> Result<Option<(i32, i32, i32, i32)>> {
+        if !self.status_closable() || view.is_some_and(|view| !view.status) {
+            return Ok(None);
+        }
+        Ok(self.status_pill(0, 0, width)?.map(|pill| {
+            let side = STATUS_CLOSE + 22;
+            (
+                (pill.x + pill.width).round() as i32 - side,
+                pill.y.round() as i32,
+                side,
+                pill.height.round() as i32,
+            )
+        }))
     }
 
     pub fn apply(&mut self, cmd: &Value) -> Result<bool> {
@@ -1540,13 +1595,36 @@ impl Ink {
         self.paint_status(pixmap, x, y, w)
     }
 
+    fn status_pill(&self, left: i32, top: i32, width: i32) -> Result<Option<StatusPill>> {
+        let Some((text, _)) = &self.status else {
+            return Ok(None);
+        };
+        let close = if self.status_closable() {
+            STATUS_CLOSE
+        } else {
+            0
+        };
+        let block = TextBlock::new(text, 20.0, width - 64 - close)?;
+        let w = (block.width + 44 + close) as f32;
+        Ok(Some(StatusPill {
+            x: left as f32 + (width as f32 - w) / 2.0,
+            y: top as f32 + 22.0,
+            width: w,
+            height: (block.height + 24) as f32,
+            block,
+        }))
+    }
+
     fn paint_status(&self, pixmap: &mut Pixmap, left: i32, top: i32, width: i32) -> Result<()> {
-        if let Some((text, tone)) = self.status.as_ref() {
-            let block = TextBlock::new(text, 20.0, width - 64)?;
-            let w = (block.width + 44) as f32;
-            let h = (block.height + 24) as f32;
-            let x = left as f32 + (width as f32 - w) / 2.0;
-            let y = top as f32 + 22.0;
+        if let Some((_, tone)) = self.status.as_ref()
+            && let Some(StatusPill {
+                block,
+                x,
+                y,
+                width: w,
+                height: h,
+            }) = self.status_pill(left, top, width)?
+        {
             if let Some(pill) = rounded_rect_path(x, y, w, h, (h / 2.0).min(24.0)) {
                 let fill = Color(0.08, 0.11, 0.16, 0.90).paint();
                 pixmap.fill_path(&pill, &fill, FillRule::Winding, Transform::identity(), None);
@@ -1568,6 +1646,28 @@ impl Ink {
                 (y + 12.0).round() as i32,
                 Color(0.96, 0.98, 1.0, 1.0),
             );
+            if self.status_closable() {
+                let (cx, cy) = (x + w - 27.0, y + h / 2.0);
+                if let Some(disc) = PathBuilder::from_circle(cx, cy, 14.0) {
+                    let fill = Color(1.0, 1.0, 1.0, 0.16).paint();
+                    pixmap.fill_path(&disc, &fill, FillRule::Winding, Transform::identity(), None);
+                }
+                let mut cross = PathBuilder::new();
+                cross.move_to(cx - 5.0, cy - 5.0);
+                cross.line_to(cx + 5.0, cy + 5.0);
+                cross.move_to(cx + 5.0, cy - 5.0);
+                cross.line_to(cx - 5.0, cy + 5.0);
+                if let Some(cross) = cross.finish() {
+                    let paint = Color(0.96, 0.98, 1.0, 1.0).paint();
+                    pixmap.stroke_path(
+                        &cross,
+                        &paint,
+                        &round_stroke(2.5),
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
         }
         Ok(())
     }

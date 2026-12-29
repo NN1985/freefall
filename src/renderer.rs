@@ -1,6 +1,6 @@
 //! Keep rendering and platform overlay handles on one dedicated thread.
 //! Each command is acknowledged after it has been applied to the sandbox or committed.
-use std::{thread, time::Duration};
+use std::{sync::Arc, thread, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use image::RgbImage;
@@ -8,7 +8,7 @@ use serde_json::Value;
 #[cfg(any(target_os = "linux", windows))]
 use tokio::runtime::Handle;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     time::timeout,
 };
 
@@ -20,8 +20,6 @@ use crate::{
     protocol::Screen,
     sandbox::Sandbox,
 };
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
 
 #[derive(Debug, Default)]
 pub struct Applied {
@@ -65,6 +63,7 @@ pub(crate) enum Request {
 #[derive(Clone)]
 pub struct Renderer {
     send: mpsc::Sender<Request>,
+    status_closed: Arc<Notify>,
     #[cfg(target_os = "linux")]
     pub(crate) x11_samples: Option<Arc<Vec<Value>>>,
     #[cfg(target_os = "linux")]
@@ -81,6 +80,7 @@ impl Renderer {
         (
             Self {
                 send,
+                status_closed: Arc::default(),
                 #[cfg(target_os = "linux")]
                 x11_samples: None,
                 #[cfg(target_os = "linux")]
@@ -212,11 +212,16 @@ impl Renderer {
         use futures_util::future::{select_all, try_join_all};
 
         let (renderer, mut requests) = Self::channel();
+        let status_closed = renderer.status_closed.clone();
         tokio::spawn(async move {
             loop {
                 let request = tokio::select! {
                     request = requests.recv() => request,
                     _ = select_all(children.iter().map(|c| Box::pin(c.send.closed()))) => None,
+                    _ = select_all(children.iter().map(|c| Box::pin(c.status_closed()))) => {
+                        status_closed.notify_one();
+                        continue;
+                    }
                 };
                 let Some(request) = request else { break };
                 match request {
@@ -276,6 +281,7 @@ impl Renderer {
         typewriter: bool,
     ) -> Result<Self> {
         let (renderer, requests) = Self::channel();
+        let status_closed = renderer.status_closed.clone();
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
         thread::Builder::new()
@@ -286,7 +292,8 @@ impl Renderer {
                     Ok(mut overlay) => {
                         overlay.set_text_areas(&views);
                         if started.send(Ok(())).is_ok()
-                            && let Err(e) = runtime.block_on(overlay.run(screen, requests))
+                            && let Err(e) =
+                                runtime.block_on(overlay.run(screen, requests, &status_closed))
                         {
                             eprintln!("[OVERLAY] {e:#}");
                         }
@@ -409,6 +416,17 @@ impl Renderer {
     pub async fn status(&self, text: &str, tone: Tone) -> Result<()> {
         self.display_status(text, StatusKind::Message(tone)).await
     }
+
+    /// Resolves each time the user closes the status on the overlay itself.
+    pub(crate) async fn status_closed(&self) {
+        self.status_closed.notified().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_status_for_tests(&self) {
+        self.status_closed.notify_one();
+    }
+
     pub(crate) async fn display_status(&self, text: &str, kind: StatusKind) -> Result<()> {
         self.request(|reply| Request::Status(text.to_owned(), kind, reply))
             .await
@@ -479,7 +497,10 @@ mod tests {
     async fn fan_out_reaches_every_output_and_closes_with_any_of_them() -> Result<()> {
         let (a, a_served) = child(true);
         let (b, b_served) = child(true);
+        let closed_on_b = b.status_closed.clone();
         let renderer = Renderer::fan_out(vec![a, b]);
+        closed_on_b.notify_one();
+        timeout(Duration::from_secs(1), renderer.status_closed()).await?;
         assert!(renderer.apply(&serde_json::json!({})).await?.cleared);
         renderer.set_typewriter(true).await?;
         renderer.reset().await?;

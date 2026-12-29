@@ -1,5 +1,6 @@
 //! Click-through transparent annotation overlays:
-//! - Linux Wayland: `wlr-layer-shell` surface with an empty input region.
+//! - Linux Wayland: `wlr-layer-shell` surface whose input region is empty, except
+//!   for the close button on an error status.
 //! - Windows: topmost `WS_EX_LAYERED | WS_EX_TRANSPARENT` Win32 window updated
 //!   via `UpdateLayeredWindow`.
 
@@ -110,10 +111,10 @@ mod linux {
     use tiny_skia::{Color as SkiaColor, Pixmap};
     use tokio::{
         io::unix::AsyncFd,
-        sync::{mpsc, oneshot},
+        sync::{Notify, mpsc, oneshot},
     };
     use wayland_client::{
-        Connection, Dispatch, EventQueue, QueueHandle,
+        Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
         backend::WaylandError,
         delegate_dispatch, delegate_noop,
         globals::{GlobalList, GlobalListContents, registry_queue_init},
@@ -121,8 +122,10 @@ mod linux {
             wl_buffer::{self, WlBuffer},
             wl_compositor::WlCompositor,
             wl_output::{self, WlOutput},
+            wl_pointer::{self, WlPointer},
             wl_region::WlRegion,
             wl_registry,
+            wl_seat::{self, WlSeat},
             wl_shm::{self, WlShm},
             wl_shm_pool::WlShmPool,
             wl_surface::WlSurface,
@@ -130,6 +133,10 @@ mod linux {
     };
     use wayland_protocols::{
         wp::{
+            cursor_shape::v1::client::{
+                wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
+                wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+            },
             fractional_scale::v1::client::{
                 wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
                 wp_fractional_scale_v1::{self, WpFractionalScaleV1},
@@ -173,6 +180,9 @@ mod linux {
         scale_120: u32,
         resized: bool,
         closed: bool,
+        pointer: Option<WlPointer>,
+        cursor_shapes: Option<WpCursorShapeManagerV1>,
+        close_clicked: bool,
     }
 
     impl Default for State {
@@ -183,6 +193,9 @@ mod linux {
                 scale_120: 120,
                 resized: false,
                 closed: false,
+                pointer: None,
+                cursor_shapes: None,
+                close_clicked: false,
             }
         }
     }
@@ -205,6 +218,62 @@ mod linux {
     delegate_noop!(State: ignore WpFractionalScaleManagerV1);
     delegate_noop!(State: ignore WpViewporter);
     delegate_noop!(State: ignore WpViewport);
+    delegate_noop!(State: ignore WpCursorShapeManagerV1);
+    delegate_noop!(State: ignore WpCursorShapeDeviceV1);
+
+    impl Dispatch<WlSeat, ()> for State {
+        fn event(
+            state: &mut Self,
+            seat: &WlSeat,
+            event: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            q: &QueueHandle<Self>,
+        ) {
+            if let wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(capabilities),
+            } = event
+            {
+                if !capabilities.contains(wl_seat::Capability::Pointer) {
+                    if let Some(pointer) = state.pointer.take()
+                        && pointer.version() >= 3
+                    {
+                        pointer.release();
+                    }
+                } else if state.pointer.is_none() {
+                    state.pointer = Some(seat.get_pointer(q, ()));
+                }
+            }
+        }
+    }
+
+    // The input region covers only the close button, so any press here is on it.
+    impl Dispatch<WlPointer, ()> for State {
+        fn event(
+            state: &mut Self,
+            pointer: &WlPointer,
+            event: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            q: &QueueHandle<Self>,
+        ) {
+            match event {
+                wl_pointer::Event::Enter { serial, .. } => {
+                    if let Some(shapes) = &state.cursor_shapes {
+                        let device = shapes.get_pointer(pointer, q, ());
+                        device.set_shape(serial, Shape::Pointer);
+                        device.destroy();
+                    }
+                }
+                wl_pointer::Event::Button {
+                    button: BTN_LEFT,
+                    state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                    ..
+                } => state.close_clicked = true,
+                _ => {}
+            }
+        }
+    }
 
     impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
         fn event(
@@ -339,6 +408,21 @@ mod linux {
         (w, h)
     }
 
+    /// Map an x, y, width and height from buffer pixels to surface coordinates.
+    fn logical_area(
+        (x, y, w, h): (i32, i32, i32, i32),
+        buffer: (u32, u32),
+        logical: (u32, u32),
+    ) -> (i32, i32, i32, i32) {
+        let sx = f64::from(logical.0) / f64::from(buffer.0);
+        let sy = f64::from(logical.1) / f64::from(buffer.1);
+        let left = (f64::from(x) * sx).floor() as i32;
+        let top = (f64::from(y) * sy).floor() as i32;
+        let right = (f64::from(x + w) * sx).ceil() as i32;
+        let bottom = (f64::from(y + h) * sy).ceil() as i32;
+        (left, top, right - left, bottom - top)
+    }
+
     type OutputSummary<'a> = (Option<&'a str>, Option<(i32, i32)>, Option<(u32, u32)>);
 
     fn select_output_index(outputs: &[OutputSummary<'_>], target: &OutputTarget) -> Option<usize> {
@@ -421,6 +505,7 @@ mod linux {
         }
     }
 
+    const BTN_LEFT: u32 = 0x110;
     const FRAME_INTERVAL: Duration = Duration::from_millis(25);
 
     pub struct Overlay {
@@ -429,6 +514,7 @@ mod linux {
         state: State,
         layer: ZwlrLayerSurfaceV1,
         surface: WlSurface,
+        compositor: WlCompositor,
         viewport: Option<WpViewport>,
         fractional: Option<WpFractionalScaleV1>,
         shm: WlShm,
@@ -576,6 +662,9 @@ mod linux {
                 None
             };
 
+            let _: Option<WlSeat> = globals.bind(&q, 1..=5, ()).ok();
+            state.cursor_shapes = globals.bind(&q, 1..=1, ()).ok();
+
             let surface = compositor.create_surface(&q, ());
             let region = compositor.create_region(&q, ());
             surface.set_input_region(Some(&region));
@@ -609,16 +698,19 @@ mod linux {
             while !state.resized && !state.closed {
                 queue.blocking_dispatch(&mut state)?;
             }
+            let mut ink = Ink::with_typewriter(screen.width, screen.height, typewriter);
+            ink.enable_status_close();
             let mut overlay = Self {
                 conn,
                 queue,
                 state,
                 layer,
                 surface,
+                compositor,
                 viewport,
                 fractional,
                 shm,
-                ink: Ink::with_typewriter(screen.width, screen.height, typewriter),
+                ink,
                 visible,
                 view,
                 next_frame: None,
@@ -672,6 +764,14 @@ mod linux {
             )?;
             let stride = w * 4;
             let q = self.queue.handle();
+            let region = self.compositor.create_region(&q, ());
+            if visible && let Some(area) = self.ink.status_close_area(w, self.view)? {
+                let (x, y, width, height) =
+                    logical_area(area, (buf_w, buf_h), (logical_w, logical_h));
+                region.add(x, y, width, height);
+            }
+            self.surface.set_input_region(Some(&region));
+            region.destroy();
             let pool = self.shm.create_pool(file.as_fd(), stride * h, &q, ());
             let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, &q, ());
             pool.destroy();
@@ -690,9 +790,10 @@ mod linux {
             mut self,
             screen: Screen,
             mut requests: mpsc::Receiver<Request>,
+            status_closed: &Notify,
         ) -> Result<()> {
             // Keep the command queue across surfaces so every renderer clone follows the switch.
-            while let Some((name, reply)) = self.serve(&mut requests).await? {
+            while let Some((name, reply)) = self.serve(&mut requests, status_closed).await? {
                 match Self::open(
                     screen,
                     Some(&OutputTarget::Name(name)),
@@ -716,6 +817,7 @@ mod linux {
         async fn serve(
             &mut self,
             requests: &mut mpsc::Receiver<Request>,
+            status_closed: &Notify,
         ) -> Result<Option<(String, oneshot::Sender<Result<()>>)>> {
             let fd = self.conn.as_fd().try_clone_to_owned()?;
             // SAFETY: AsyncFd exclusively owns this duplicate for the entire registration.
@@ -723,6 +825,10 @@ mod linux {
             let next = loop {
                 self.queue.dispatch_pending(&mut self.state)?;
                 ensure!(!self.state.closed, "Overlay closed by the compositor");
+                if std::mem::take(&mut self.state.close_clicked) && self.ink.close_status() {
+                    status_closed.notify_one();
+                    self.redraw_ink()?;
+                }
                 if self.state.resized {
                     self.redraw(self.visible)?;
                 }
@@ -865,6 +971,16 @@ mod linux {
             assert_eq!(scaled_buffer_size(1920, 1080, 150), (2400, 1350));
             assert_eq!(scaled_buffer_size(1920, 1080, 180), (2880, 1620));
             assert_eq!(scaled_buffer_size(1920, 1080, 240), (3840, 2160));
+        }
+
+        #[test]
+        fn input_region_maps_back_to_logical_coordinates_on_scaled_outputs() {
+            let area = (1000, 33, 52, 51);
+            assert_eq!(logical_area(area, (1920, 1080), (1920, 1080)), area);
+            assert_eq!(
+                logical_area(area, (2880, 1620), (1920, 1080)),
+                (666, 22, 36, 34)
+            );
         }
 
         #[test]
