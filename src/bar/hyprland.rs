@@ -13,6 +13,8 @@ use super::BAR_APP_ID as APP_ID;
 
 const MAPPED_RETRY_DELAYS_MS: &[u64] = &[0, 40, 80, 160, 320, 640, 1000];
 const COALESCE_DELAY: Duration = Duration::from_millis(45);
+/// Wayland clients cannot hide a mapped toplevel, so park the bar here while it is in the tray.
+const HIDDEN_WORKSPACE: &str = "special:freefall";
 
 trait Hyprctl {
     fn run(&mut self, args: &[&str]) -> impl Future<Output = Result<String>> + Send;
@@ -23,6 +25,24 @@ struct SystemHyprctl;
 impl Hyprctl for SystemHyprctl {
     async fn run(&mut self, args: &[&str]) -> Result<String> {
         run("hyprctl", args).await
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Workspace {
+    /// Omitted for named and special workspaces by recent Hyprland; negative in older ones.
+    #[serde(default)]
+    id: i64,
+    name: String,
+}
+
+impl Workspace {
+    fn selector(&self) -> String {
+        if self.id > 0 {
+            self.id.to_string()
+        } else {
+            format!("name:{}", self.name)
+        }
     }
 }
 
@@ -37,6 +57,8 @@ struct Client {
     floating: bool,
     pinned: bool,
     monitor: i64,
+    #[serde(default)]
+    workspace: Workspace,
     at: [i32; 2],
     size: [i32; 2],
 }
@@ -131,10 +153,6 @@ impl Placement {
             last_address: None,
             last_width: None,
         }
-    }
-
-    fn on_hidden(&mut self) {
-        self.configured_address = None;
     }
 
     async fn dispatch<H: Hyprctl>(
@@ -232,6 +250,51 @@ impl Placement {
         }
     }
 
+    async fn conceal<H: Hyprctl>(&mut self, hyprctl: &mut H) -> Result<()> {
+        self.configured_address = None;
+        let Some(bar) = self
+            .clients(hyprctl)
+            .await?
+            .into_iter()
+            .find(|c| c.is_bar(self.pid))
+        else {
+            return Ok(());
+        };
+        let target = format!("address:{}", bar.address);
+        // A pinned window follows the active workspace.
+        if bar.pinned {
+            self.dispatch(hyprctl, &target, "pin", "action='disable'", "pin", &target)
+                .await?;
+        }
+        self.move_to_workspace(hyprctl, &target, HIDDEN_WORKSPACE)
+            .await
+    }
+
+    async fn move_to_workspace<H: Hyprctl>(
+        &mut self,
+        hyprctl: &mut H,
+        target: &str,
+        selector: &str,
+    ) -> Result<()> {
+        let quoted = selector.replace('\\', r"\\").replace('\'', r"\'");
+        self.dispatch(
+            hyprctl,
+            target,
+            "move",
+            &format!("workspace='{quoted}',follow=false"),
+            "movetoworkspacesilent",
+            &format!("{selector},{target}"),
+        )
+        .await
+    }
+
+    async fn reveal<H: Hyprctl>(&mut self, hyprctl: &mut H, target: &str) -> Result<()> {
+        let active: Workspace =
+            serde_json::from_str(&hyprctl.run(&["-j", "activeworkspace"]).await?)?;
+        self.move_to_workspace(hyprctl, target, &active.selector())
+            .await
+    }
+
     async fn apply<H: Hyprctl>(&mut self, hyprctl: &mut H, force_configure: bool) -> Result<()> {
         let mut bar = self.mapped_bar(hyprctl).await?;
         let target = format!("address:{}", bar.address);
@@ -239,6 +302,13 @@ impl Placement {
             force_configure || self.configured_address.as_deref() != Some(bar.address.as_str());
 
         if needs_configure {
+            if bar.workspace.name == HIDDEN_WORKSPACE {
+                self.reveal(hyprctl, &target).await?;
+                bar = self
+                    .find_client_by_address(hyprctl, &bar.address)
+                    .await?
+                    .context("Freefall bar unmapped while leaving the tray")?;
+            }
             if !bar.floating {
                 self.dispatch(
                     hyprctl,
@@ -330,6 +400,15 @@ impl PlacementHandle {
         }
     }
 
+    /// A parked bar gets no frames, so bring it back without waiting for `observe_ui`.
+    pub(super) fn show(&mut self) {
+        if !self.visible {
+            self.visible = true;
+            self.seq = self.seq.wrapping_add(1);
+            self.tx.send_replace(Signal::Configure(self.seq));
+        }
+    }
+
     pub(super) fn observe_ui(&mut self, bar_visible: bool, size: Vec2) {
         if !bar_visible {
             self.hide();
@@ -360,15 +439,21 @@ async fn worker_loop<H: Hyprctl>(
 ) {
     let mut pending_configure = false;
     let mut pending_run = false;
+    let mut pending_hide = false;
 
     loop {
+        if std::mem::take(&mut pending_hide)
+            && let Err(err) = placement.conceal(&mut hyprctl).await
+        {
+            eprintln!("[BAR] Could not hide the Hyprland bar: {err:#}");
+        }
         if !pending_run {
             if rx.changed().await.is_err() {
                 return;
             }
             match *rx.borrow_and_update() {
                 Signal::Hidden => {
-                    placement.on_hidden();
+                    pending_hide = true;
                     pending_configure = false;
                     continue;
                 }
@@ -395,7 +480,7 @@ async fn worker_loop<H: Hyprctl>(
                     }
                     match *rx.borrow_and_update() {
                         Signal::Hidden => {
-                            placement.on_hidden();
+                            pending_hide = true;
                             pending_configure = false;
                             pending_run = false;
                             cancelled = true;
@@ -448,7 +533,7 @@ async fn worker_loop<H: Hyprctl>(
         };
 
         if hide_or_close {
-            placement.on_hidden();
+            pending_hide = true;
             pending_configure = false;
             pending_run = false;
             continue;
@@ -491,6 +576,10 @@ mod tests {
             floating: true,
             pinned: false,
             monitor: 0,
+            workspace: Workspace {
+                id: 1,
+                name: "1".into(),
+            },
             at: [0, 0],
             size: [320, 60],
         }
@@ -506,6 +595,11 @@ mod tests {
             "floating": c.floating,
             "pinned": c.pinned,
             "monitor": c.monitor,
+            "workspace": if c.workspace.id > 0 {
+                json!({ "id": c.workspace.id, "name": c.workspace.name })
+            } else {
+                json!({ "name": c.workspace.name })
+            },
             "at": c.at,
             "size": c.size,
         })
@@ -839,7 +933,7 @@ mod tests {
             size: [960, 1050],
             ..bar()
         };
-        // After hide-to-tray and re-show, bar remaps with a new address.
+        // A remapped bar has a new address.
         let remapped = Client {
             address: "0xdef456".into(),
             floating: true,
@@ -861,7 +955,7 @@ mod tests {
             Ok("ok".into()),
             // 3. Resize while manually tiled: does NOT re-float, pin, or move
             Ok(json!([client_json(&manually_tiled)]).to_string()),
-            // 4. Show after hide with new address: re-pins, clears props, moves to top-center
+            // 4. Show with new address: re-pins, clears props, moves to top-center
             Ok(json!([client_json(&remapped)]).to_string()),
             Ok("ok".into()),
             Ok("ok\nok\nok\nok".into()),
@@ -891,7 +985,6 @@ mod tests {
         placement.apply(&mut mock, false).await?;
         assert_eq!(&mock.calls[calls_before_tiled..], &[vec!["-j", "clients"]]);
 
-        placement.on_hidden();
         let calls_before_show = mock.calls.len();
         placement.apply(&mut mock, true).await?;
         assert_eq!(
@@ -1054,7 +1147,65 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(500), worker2)
             .await
             .context("worker should cancel backoff immediately on hide/drop")??;
-        assert_eq!(cancel_calls.lock().unwrap().len(), 1);
+        // Only the hide's own window lookup follows; the backoff never retries.
+        assert_eq!(cancel_calls.lock().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hide_parks_the_bar_and_show_returns_it_to_the_active_workspace() -> Result<()> {
+        let shown = Client {
+            pinned: true,
+            at: [500, 200],
+            size: [360, 48],
+            ..bar()
+        };
+        let parked = Client {
+            pinned: false,
+            workspace: Workspace {
+                id: 0,
+                name: HIDDEN_WORKSPACE.into(),
+            },
+            ..shown.clone()
+        };
+        let returned = Client {
+            pinned: false,
+            ..shown.clone()
+        };
+        let mut mock = MockHyprctl::new(vec![
+            Ok(json!([client_json(&shown)]).to_string()),
+            Ok("ok".into()),
+            Ok("ok".into()),
+            Ok(json!([client_json(&parked)]).to_string()),
+            Ok(json!({"name": "it's"}).to_string()),
+            Ok("ok".into()),
+            Ok(json!([client_json(&returned)]).to_string()),
+            Ok("ok".into()),
+            Ok("ok\nok\nok\nok".into()),
+            Ok(json!([monitor_json(&standard_monitor())]).to_string()),
+        ]);
+        let mut placement = Placement::new(42, &[0]);
+        placement.last_address = Some(shown.address.clone());
+        placement.last_width = Some(360);
+        placement.conceal(&mut mock).await?;
+        placement.apply(&mut mock, true).await?;
+
+        let dispatched: Vec<_> = mock
+            .calls
+            .iter()
+            .filter(|c| c[0] == "dispatch")
+            .map(|c| c[1].as_str())
+            .collect();
+        // No final x/y move: the bar keeps the position it was hidden at.
+        assert_eq!(
+            dispatched,
+            [
+                "hl.dsp.window.pin({window='address:0xabc123',action='disable'})",
+                "hl.dsp.window.move({window='address:0xabc123',workspace='special:freefall',follow=false})",
+                r"hl.dsp.window.move({window='address:0xabc123',workspace='name:it\'s',follow=false})",
+                "hl.dsp.window.pin({window='address:0xabc123',action='set'})",
+            ]
+        );
         Ok(())
     }
 }

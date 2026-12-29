@@ -842,7 +842,6 @@ pub struct SettingsEditor {
     base_config: ConfigFile,
     pub tab: SettingsTab,
     pub bar_theme: BarTheme,
-    pub close_to_tray: bool,
     pub log_details: bool,
     windows_show_hotkey: Option<String>,
     windows_stop_hotkey: Option<String>,
@@ -914,7 +913,6 @@ impl SettingsEditor {
             loaded_from: source,
             base_config: cfg.clone(),
             bar_theme: cfg.bar_theme.unwrap_or_default(),
-            close_to_tray: cfg.close_to_tray.unwrap_or(false),
             log_details: cfg.log_details.unwrap_or(false),
             windows_show_hotkey: cfg.windows_show_hotkey.clone(),
             windows_stop_hotkey: cfg.windows_stop_hotkey.clone(),
@@ -1067,7 +1065,7 @@ impl SettingsEditor {
             bar_corner_radius: base.bar_corner_radius,
             windows_show_hotkey: self.windows_show_hotkey.clone(),
             windows_stop_hotkey: self.windows_stop_hotkey.clone(),
-            close_to_tray: merge_setting(base.close_to_tray, self.close_to_tray, false),
+            close_to_tray: None,
             log_details: merge_setting(base.log_details, self.log_details, false),
             auto_update: merge_setting(
                 base.auto_update,
@@ -1434,12 +1432,6 @@ fn monitor_selection_matches(monitors: &Monitors, info: &WindowsMonitorInfo) -> 
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloseBehavior {
-    HideToTray,
-    Quit,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrayCommandEffect {
     pub visibility: Option<bool>,
@@ -1560,7 +1552,6 @@ pub struct BarState {
     history: history::Browser,
     pub sign_in: SignInUiState,
     pub bar_visible: bool,
-    pub close_to_tray: bool,
     pub log_details: bool,
     pub prompt_draft: String,
     live_planner: Option<bool>,
@@ -1622,7 +1613,6 @@ impl BarState {
         let hyprland_bindings = opts.share_hyprland_bindings();
         let monitors = opts.monitors();
         let prompt_draft = opts.prompt().to_owned();
-        let close_to_tray = opts.close_to_tray();
         let log_details = opts.log_details();
         let layer_shell_available = typewriter_supported_for(opts.mode, compositor);
         let settings = SettingsEditor::from_options(&opts);
@@ -1657,7 +1647,6 @@ impl BarState {
             history: history::Browser::default(),
             sign_in: SignInUiState::Idle,
             bar_visible: true,
-            close_to_tray,
             log_details,
             prompt_draft,
             live_planner: None,
@@ -1867,7 +1856,6 @@ impl BarState {
             self.usage.dismiss_notice();
         }
         self.base_opts.apply_config(cfg);
-        self.close_to_tray = self.base_opts.close_to_tray();
         self.log_details = self.base_opts.log_details();
 
         let new_mic = self.base_opts.mic();
@@ -2712,14 +2700,6 @@ impl BarState {
         }
     }
 
-    pub fn close_behavior(&self, tray_available: bool) -> CloseBehavior {
-        if self.close_to_tray && tray_available {
-            CloseBehavior::HideToTray
-        } else {
-            CloseBehavior::Quit
-        }
-    }
-
     pub fn tray_state(&self) -> TrayState {
         TrayState {
             bar_visible: self.bar_visible,
@@ -2843,6 +2823,7 @@ impl BarState {
                     quit: false,
                 }
             }
+            TrayCommand::AvailabilityChanged => TrayCommandEffect::none(),
             TrayCommand::Quit => TrayCommandEffect {
                 action: Some(BarAction::Shutdown),
                 quit: true,
@@ -5234,12 +5215,45 @@ impl BarApp {
         self.flush_settings(ctx);
         self.state.history.close();
         self.state.bar_visible = false;
+        self.set_window_visible(ctx, false);
+        self.sync_tray();
+    }
+
+    fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
         #[cfg(target_os = "linux")]
         if let Some(placement) = &mut self.hyprland_placement {
-            placement.hide();
+            if visible {
+                placement.show();
+            } else {
+                placement.hide();
+            }
         }
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        self.sync_tray();
+        ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
+    }
+
+    /// Wayland has no request to hide a window, so only Hyprland's dispatchers can.
+    fn can_hide_window(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.hyprland_placement.is_some() || !is_wayland_window_session()
+        }
+        #[cfg(not(target_os = "linux"))]
+        true
+    }
+
+    fn can_minimize_to_tray(&self) -> bool {
+        self.tray.is_available() && self.can_hide_window()
+    }
+
+    /// A session keeps running in the tray, but a pending approval needs its buttons on screen.
+    fn show_for_confirm(&mut self, ctx: &egui::Context) {
+        if !self.state.bar_visible
+            && let Some(req) = &self.state.pending_confirm
+            && self.last_confirm_id.as_ref() != Some(&req.command_id)
+        {
+            let effect = self.state.handle_activate();
+            self.apply_effect(ctx, effect);
+        }
     }
 
     fn apply_effect(&mut self, ctx: &egui::Context, effect: TrayCommandEffect) {
@@ -5250,15 +5264,13 @@ impl BarApp {
         if let Some(action) = effect.action {
             self.dispatch(action);
         }
-        if let Some(visible) = effect.visibility {
+        if effect.visibility == Some(false) && !self.can_hide_window() {
+            self.state.bar_visible = true;
+        } else if let Some(visible) = effect.visibility {
             if !visible {
                 self.flush_settings(ctx);
-                #[cfg(target_os = "linux")]
-                if let Some(placement) = &mut self.hyprland_placement {
-                    placement.hide();
-                }
             }
-            ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
+            self.set_window_visible(ctx, visible);
             if visible {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 if self.keep_on_top == Some(true) {
@@ -5350,27 +5362,23 @@ impl BarApp {
         }
     }
 
-    /// Close, expand/collapse, session and mic buttons, laid out right to left.
+    /// Quit, minimize to tray, expand/collapse, session and mic buttons, laid out right to left.
     /// Returns the left edge of the mic button.
     fn window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> f32 {
         let p = self.palette;
         ui.spacing_mut().item_spacing.x = 6.0;
-        let hide_on_close =
-            self.state.close_behavior(self.tray.is_available()) == CloseBehavior::HideToTray;
-        let close = round_button(ui, p.ghost_tint(), Lead::Cross, "Close");
-        if close
-            .on_hover_text(if hide_on_close {
-                "Hide to system tray"
-            } else {
-                "Close control bar"
-            })
+        if round_button(ui, p.ghost_tint(), Lead::Cross, "Quit")
+            .on_hover_text("Quit Freefall")
             .clicked()
         {
-            if hide_on_close {
-                self.hide_to_tray(ctx);
-            } else {
-                self.quit_app(ctx);
-            }
+            self.quit_app(ctx);
+        }
+        if self.can_minimize_to_tray()
+            && round_button(ui, p.ghost_tint(), Lead::Minimize, "Minimize to tray")
+                .on_hover_text("Minimize to tray")
+                .clicked()
+        {
+            self.hide_to_tray(ctx);
         }
 
         let expanded = self.state.expanded;
@@ -7550,14 +7558,6 @@ impl BarApp {
             {
                 *save_immediate = true;
             }
-            if toggle_chip(ui, p, &mut s.close_to_tray, "Close to tray", true, false)
-                .on_hover_text(
-                    "Hide the bar to the system tray instead of quitting when closing (useful with wake-word listening)",
-                )
-                .clicked()
-            {
-                *save_immediate = true;
-            }
             if toggle_chip(
                 ui,
                 p,
@@ -9080,8 +9080,14 @@ impl BarApp {
 
     fn target_bar_width(&self) -> f32 {
         if self.state.expanded {
-            expanded_bar_width(self.state.base_opts.mode)
-        } else if self.state.pending_confirm.is_some()
+            return expanded_bar_width(self.state.base_opts.mode);
+        }
+        let minimize = if self.can_minimize_to_tray() {
+            ButtonSpec::CLOSE.min_width + 6.0
+        } else {
+            0.0
+        };
+        if self.state.pending_confirm.is_some()
             || self
                 .state
                 .planner_status
@@ -9089,9 +9095,9 @@ impl BarApp {
                 .is_some_and(|s| s.awaiting_reply)
             || self.state.sign_in.is_visible()
         {
-            BAR_WIDTH_COLLAPSED
+            BAR_WIDTH_COLLAPSED + minimize
         } else {
-            let mut compact = BAR_WIDTH_COMPACT;
+            let mut compact = BAR_WIDTH_COMPACT + minimize;
             if self.state.live_overlay.is_some() {
                 compact += ButtonSpec::CLOSE.min_width + 6.0;
             }
@@ -9382,6 +9388,7 @@ enum Lead {
         progress: f32,
     },
     Cross,
+    Minimize,
     Mic {
         on: bool,
     },
@@ -9634,6 +9641,12 @@ fn button_raw(
                         stroke,
                     );
                 }
+            }
+            Lead::Minimize => {
+                painter.line_segment(
+                    [center + Vec2::new(-4.0, 0.0), center + Vec2::new(4.0, 0.0)],
+                    Stroke::new(1.5, tint.text),
+                );
             }
             Lead::Mic { on } => paint_mic(painter, rect.center(), tint.text, on),
             Lead::Wave { level } => paint_wave(painter, rect.center(), tint.text, level),
@@ -10306,6 +10319,7 @@ impl eframe::App for BarApp {
             }
         }
         self.drain_events(ctx);
+        self.show_for_confirm(ctx);
         self.poll_usage(ctx);
 
         if self.state.base_opts.idle_timeout.is_some()
@@ -10333,17 +10347,9 @@ impl eframe::App for BarApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            match self.state.close_behavior(self.tray.is_available()) {
-                CloseBehavior::HideToTray => {
-                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                    self.hide_to_tray(ctx);
-                }
-                CloseBehavior::Quit => {
-                    self.quitting = true;
-                    self.flush_settings(ctx);
-                    self.dispatch(BarAction::Shutdown);
-                }
-            }
+            self.quitting = true;
+            self.flush_settings(ctx);
+            self.dispatch(BarAction::Shutdown);
         }
         self.sync_tray();
     }
@@ -13606,27 +13612,11 @@ mod tests {
     }
 
     #[test]
-    fn tray_commands_activate_and_close_to_tray_behavior() -> Result<()> {
+    fn tray_commands_drive_visibility_session_and_quit() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut opts = Options::parse_from(["freefall", "--mode", "sandbox", "--bar"]);
         opts.load_session_config_in(Some(dir.path()))?;
         let mut state = BarState::new(opts);
-
-        // Close-to-tray defaults to off, so closing quits even with a tray host.
-        assert!(!state.close_to_tray);
-        assert_eq!(state.close_behavior(true), CloseBehavior::Quit);
-        assert_eq!(state.close_behavior(false), CloseBehavior::Quit);
-
-        // Enabling close_to_tray in Settings persists to config.toml and updates BarState.
-        state.settings.close_to_tray = true;
-        let saved = state.settings.save_now().expect("save close_to_tray");
-        assert_eq!(saved.close_to_tray, Some(true));
-        state.apply_saved_config(&saved);
-        assert!(state.close_to_tray);
-
-        // Close-to-tray hides ONLY when a tray host is available; otherwise quits safely.
-        assert_eq!(state.close_behavior(true), CloseBehavior::HideToTray);
-        assert_eq!(state.close_behavior(false), CloseBehavior::Quit);
 
         // Tray ToggleVisible hides a visible bar and shows+focuses a hidden bar.
         assert!(state.bar_visible);
@@ -13668,7 +13658,6 @@ mod tests {
         assert_eq!(wake_off.action, Some(BarAction::SetWakeWord(false)));
         assert!(!state.wake_word);
 
-        // Tray Quit always quits regardless of close_to_tray.
         let quit = state.handle_tray_command(TrayCommand::Quit);
         assert!(quit.quit);
         assert_eq!(quit.action, Some(BarAction::Shutdown));
@@ -13782,6 +13771,29 @@ mod tests {
             TrayHandle::disabled(),
         );
         (app, actions)
+    }
+
+    #[test]
+    fn pending_approval_brings_a_hidden_bar_back_once() {
+        let ctx = egui::Context::default();
+        let (mut app, _actions) = test_bar_app(&ctx, Options::parse_from(["freefall", "--bar"]));
+        app.state.bar_visible = false;
+        app.show_for_confirm(&ctx);
+        assert!(!app.state.bar_visible);
+
+        app.state.pending_confirm = Some(ConfirmRequest {
+            command_id: "cmd_1".into(),
+            title: "Delete file?".into(),
+            detail: None,
+        });
+        app.show_for_confirm(&ctx);
+        assert!(app.state.bar_visible);
+
+        // Minimizing again with the same request still open keeps the bar hidden.
+        app.last_confirm_id = Some("cmd_1".into());
+        app.state.bar_visible = false;
+        app.show_for_confirm(&ctx);
+        assert!(!app.state.bar_visible);
     }
 
     #[test]

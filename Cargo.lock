@@ -1804,7 +1804,7 @@ dependencies = [
 
 [[package]]
 name = "freefall"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -1871,6 +1871,7 @@ dependencies = [
  "x11rb",
  "xcap",
  "xkbcommon",
+ "zbus 5.19.1",
 ]
 
 [[package]]
