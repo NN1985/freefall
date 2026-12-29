@@ -1443,8 +1443,8 @@ impl Session<'_> {
                         let finished = kind == "computer.stop";
                         stop |= kind == "computer.hangup"
                             || finished && !self.opts.accepts_follow_ups();
-                        if finished {
-                            // Ending the session used to release anything still held.
+                        if finished && !stop {
+                            // Ending a session releases anything still held.
                             backend.release_inputs().await?;
                         }
                         let reply = ink::is_reply(cmd);
@@ -2248,6 +2248,8 @@ mod tests {
             (&["--bar", "--no-mic"], "computer.stop", true),
             (&["--interactive", "--no-mic"], "computer.stop", true),
             (&["--ui", "--no-mic"], "computer.stop", true),
+            (&["--prompt", "x", "--mic"], "computer.stop", true),
+            (&["--prompt", "x"], "computer.stop", false),
             (&["--prompt", "x", "--no-mic"], "computer.stop", false),
             (&["--interactive", "--planner"], "computer.stop", false),
             (&["--mic"], "computer.hangup", false),
@@ -2256,10 +2258,15 @@ mod tests {
             let opts = Options::parse_from([&["freefall"], args].concat());
             let trace = Trace::default();
             let mut backend = Backend::open(&opts).await?;
+            backend.use_desktop_input_for_tests();
+            backend
+                .execute(&json!({"type":"computer.hold","character":"w"}))
+                .await?;
+            assert!(backend.has_holds());
             let (session, _, mut peer) = pair(&opts, &trace, &backend.capture);
             session.freshness.record_delivery(0);
             let (tx, rx) = mpsc::channel(2);
-            for (seq, kind) in [(1, first), (2, "computer.release")] {
+            for (seq, kind) in [(1, first), (2, "computer.wait")] {
                 tx.send(Command::RemoteBatch {
                     received: Instant::now(),
                     actions: ActionState::default(),
@@ -2267,7 +2274,7 @@ mod tests {
                     seq,
                     ingress: Some(0),
                     event: json!({"type":"computer.commands","updates":[
-                        {"op":"ready","command_id":kind,"command":{"type":kind}}
+                        {"op":"ready","command_id":kind,"command":{"type":kind,"ms":1}}
                     ]}),
                 })
                 .await?;
@@ -2286,7 +2293,8 @@ mod tests {
             }
             let mut expected = vec![first];
             if stays_open {
-                expected.push("computer.release");
+                expected.push("computer.wait");
+                assert!(!backend.has_holds(), "{args:?} left input held");
             }
             assert_eq!(acknowledged, expected, "{args:?} after {first}");
         }

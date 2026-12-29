@@ -647,7 +647,11 @@ impl Options {
     /// Whether the user can give another request after Skydive finishes one.
     /// Planner sessions still end, since `computer.stop` pauses the planner.
     pub(crate) fn accepts_follow_ups(&self) -> bool {
-        !self.planner_enabled() && (self.mic() || self.bar || self.interactive || self.ui)
+        // The microphone defaults to on, so with a prompt it only counts when requested.
+        let mic = self.mic()
+            && (self.prompt().trim().is_empty()
+                || self.session_mic.or(self.configured_mic()) == Some(true));
+        !self.planner_enabled() && (mic || self.bar || self.interactive || self.ui)
     }
 
     pub fn set_mic(&mut self, enabled: bool) {

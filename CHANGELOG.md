@@ -5,7 +5,7 @@ All notable changes to Freefall are documented in this file.
 ## [Unreleased]
 
 ### Fixed
-- Voice, `--bar`, `--interactive` and `--ui` sessions stay connected when Skydive finishes a request, instead of disconnecting and losing the conversation. Asking Skydive to hang up still ends the session.
+- Voice, `--bar`, `--interactive` and `--ui` sessions stay connected when Skydive finishes a request, instead of disconnecting and losing the conversation. Asking Skydive to hang up still ends the session. Headless `--wake-word` sessions stay live until the stop phrase, a hangup or `--timeout`.
 
 ## [0.20.2]
 
