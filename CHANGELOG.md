@@ -2,7 +2,7 @@
 
 All notable changes to Freefall are documented in this file.
 
-## [Unreleased]
+## [0.21.0]
 
 ### Fixed
 - Android: a service error no longer ends the session unless it interrupts a message you just sent. A temporary sign-in server failure no longer asks you to sign in again, and connection failures show the service's reason.

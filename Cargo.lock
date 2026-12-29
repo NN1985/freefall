@@ -1804,7 +1804,7 @@ dependencies = [
 
 [[package]]
 name = "freefall"
-version = "0.20.4"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "ashpd",

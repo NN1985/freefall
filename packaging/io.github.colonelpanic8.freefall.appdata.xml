@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.21.0" date="2026-12-28">
+      <description>
+        <p>A failed input now skips the rest of its batch, dropped connections end with a clear reason, and LG TV connections are checked against the paired TV.</p>
+      </description>
+    </release>
     <release version="0.20.4" date="2026-12-28">
       <description>
         <p>On Android, sessions now continue when the screen rotates or unfolds, and actions no longer all fail after the phone has slept.</p>
