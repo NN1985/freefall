@@ -889,6 +889,10 @@ impl Options {
             .unwrap_or(crate::config::MAX_BAR_CORNER_RADIUS)
     }
 
+    pub fn log_details(&self) -> bool {
+        self.loaded_config.log_details.unwrap_or(false)
+    }
+
     pub fn close_to_tray(&self) -> bool {
         self.loaded_config.close_to_tray.unwrap_or(false)
     }
@@ -2416,6 +2420,7 @@ argv = ["uname", "-sm"]
             bar_theme: Some(BarTheme::Dark),
             bar_corner_radius: Some(8),
             close_to_tray: Some(true),
+            log_details: Some(true),
             windows_show_hotkey: Some("Ctrl+Alt+F".into()),
             windows_stop_hotkey: Some("Ctrl+Alt+S".into()),
             auto_update: Some(false),

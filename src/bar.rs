@@ -87,6 +87,7 @@ fn disclosure_id() -> egui::Id {
     egui::Id::unique("bar_disclosure")
 }
 const ROW_LABEL_WIDTH: f32 = 104.0;
+const MAX_DEBUG_LOGS: usize = 1000;
 const LOG_HEIGHT: f32 = 132.0;
 const CONTEXT_HEIGHT: f32 = 112.0;
 const SETTINGS_HEIGHT: f32 = 300.0;
@@ -538,6 +539,7 @@ pub enum LogKind {
     Warning,
     Error,
     User,
+    Debug,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -560,6 +562,7 @@ impl LogEntry {
             LogKind::Status => format!("[Status] {}", self.text),
             LogKind::Warning => format!("[Warn] {}", self.text),
             LogKind::Error => format!("[Error] {}", self.text),
+            LogKind::Debug => format!("[Debug] {}", self.text),
         }
     }
 }
@@ -840,6 +843,7 @@ pub struct SettingsEditor {
     pub tab: SettingsTab,
     pub bar_theme: BarTheme,
     pub close_to_tray: bool,
+    pub log_details: bool,
     windows_show_hotkey: Option<String>,
     windows_stop_hotkey: Option<String>,
     pub auto_update: bool,
@@ -911,6 +915,7 @@ impl SettingsEditor {
             base_config: cfg.clone(),
             bar_theme: cfg.bar_theme.unwrap_or_default(),
             close_to_tray: cfg.close_to_tray.unwrap_or(false),
+            log_details: cfg.log_details.unwrap_or(false),
             windows_show_hotkey: cfg.windows_show_hotkey.clone(),
             windows_stop_hotkey: cfg.windows_stop_hotkey.clone(),
             auto_update: cfg
@@ -1063,6 +1068,7 @@ impl SettingsEditor {
             windows_show_hotkey: self.windows_show_hotkey.clone(),
             windows_stop_hotkey: self.windows_stop_hotkey.clone(),
             close_to_tray: merge_setting(base.close_to_tray, self.close_to_tray, false),
+            log_details: merge_setting(base.log_details, self.log_details, false),
             auto_update: merge_setting(
                 base.auto_update,
                 self.auto_update,
@@ -1555,6 +1561,7 @@ pub struct BarState {
     pub sign_in: SignInUiState,
     pub bar_visible: bool,
     pub close_to_tray: bool,
+    pub log_details: bool,
     pub prompt_draft: String,
     live_planner: Option<bool>,
     planner_status: Option<PlannerStatus>,
@@ -1616,6 +1623,7 @@ impl BarState {
         let monitors = opts.monitors();
         let prompt_draft = opts.prompt().to_owned();
         let close_to_tray = opts.close_to_tray();
+        let log_details = opts.log_details();
         let layer_shell_available = typewriter_supported_for(opts.mode, compositor);
         let settings = SettingsEditor::from_options(&opts);
         let webos_paired_tvs = if cfg!(test) {
@@ -1650,6 +1658,7 @@ impl BarState {
             sign_in: SignInUiState::Idle,
             bar_visible: true,
             close_to_tray,
+            log_details,
             prompt_draft,
             live_planner: None,
             planner_status: None,
@@ -1859,6 +1868,7 @@ impl BarState {
         }
         self.base_opts.apply_config(cfg);
         self.close_to_tray = self.base_opts.close_to_tray();
+        self.log_details = self.base_opts.log_details();
 
         let new_mic = self.base_opts.mic();
         let new_system_audio = self.base_opts.system_audio();
@@ -2025,6 +2035,12 @@ impl BarState {
     }
 
     pub fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {
+        if kind == LogKind::Debug
+            && self.logs.iter().filter(|e| e.kind == kind).count() >= MAX_DEBUG_LOGS
+            && let Some(oldest) = self.logs.iter().position(|e| e.kind == kind)
+        {
+            self.logs.remove(oldest);
+        }
         self.logs.push_back(LogEntry {
             kind,
             text: text.into(),
@@ -2036,10 +2052,17 @@ impl BarState {
         self.log_copy_feedback = None;
     }
 
-    pub fn format_logs_for_copy(&self) -> String {
+    /// Entries shown in the drawer, with their positions in the full log.
+    pub fn visible_logs(&self) -> impl Iterator<Item = (usize, &LogEntry)> {
         self.logs
             .iter()
-            .map(LogEntry::format_line)
+            .enumerate()
+            .filter(|(_, entry)| self.log_details || entry.kind != LogKind::Debug)
+    }
+
+    pub fn format_logs_for_copy(&self) -> String {
+        self.visible_logs()
+            .map(|(_, entry)| entry.format_line())
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -2051,9 +2074,7 @@ impl BarState {
     }
 
     pub fn copy_all_logs(&mut self, now: Instant) -> Option<String> {
-        if self.logs.is_empty() {
-            return None;
-        }
+        self.visible_logs().next()?;
         self.log_copy_feedback = Some((LogCopyFeedback::All, now));
         Some(self.format_logs_for_copy())
     }
@@ -2654,6 +2675,7 @@ impl BarState {
                 };
                 self.push_log(kind, line);
             }
+            SessionEvent::Debug(line) => self.push_log(LogKind::Debug, line),
             SessionEvent::OverlayVisible(visible) => {
                 if self.connection != ConnectionState::Disconnected {
                     self.live_overlay = Some(visible);
@@ -6670,7 +6692,7 @@ impl BarApp {
                 self.toggle_pane(ctx, BarPane::Context);
             }
 
-            let log_label = format!("Log ({})", self.state.logs.len());
+            let log_label = format!("Log ({})", self.state.visible_logs().count());
             for (pane, label, hint) in [
                 (
                     BarPane::Planner,
@@ -6947,7 +6969,8 @@ impl BarApp {
 
     fn log_drawer_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
         let p = self.palette;
-        let has_logs = !self.state.logs.is_empty();
+        let has_logs = self.state.visible_logs().next().is_some();
+        let mut details = self.state.log_details;
         let copy_feedback = self.state.active_log_copy_feedback(now);
         let mut copy_entry: Option<usize> = None;
         let mut copy_all = false;
@@ -7005,6 +7028,8 @@ impl BarApp {
                         {
                             copy_all = true;
                         }
+                        toggle_chip(ui, &p, &mut details, "Details", true, false)
+                            .on_hover_text("Show each command, its result and connection events");
                     });
                 });
 
@@ -7019,18 +7044,18 @@ impl BarApp {
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        if self.state.logs.is_empty() {
+                        if !has_logs {
                             ui.label(
                                 RichText::new("No Skydive replies or events yet.")
                                     .size(12.0)
                                     .color(p.muted),
                             );
                         }
-                        for (idx, entry) in self.state.logs.iter().enumerate() {
+                        for (idx, entry) in self.state.visible_logs() {
                             let color = match entry.kind {
                                 LogKind::Reply => p.accent,
                                 LogKind::User => p.text,
-                                LogKind::Status => p.muted,
+                                LogKind::Status | LogKind::Debug => p.muted,
                                 LogKind::Warning => p.amber,
                                 LogKind::Error => p.red_text,
                             };
@@ -7069,6 +7094,11 @@ impl BarApp {
                     });
             });
 
+        if details != self.state.log_details {
+            self.state.log_details = details;
+            self.state.settings.log_details = details;
+            self.save_settings_now(ctx);
+        }
         if clear_all {
             self.state.clear_logs();
         } else if copy_all && let Some(text) = self.state.copy_all_logs(now) {
@@ -12900,6 +12930,33 @@ mod tests {
         // Refresh is allowed once the previous run finishes.
         assert_eq!(state.request_diagnostics(), Some(BarAction::RunDiagnostics));
         assert!(state.diagnostics.running);
+    }
+
+    #[test]
+    fn debug_entries_stay_hidden_until_details_are_on() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+        let now = Instant::now();
+        state.apply_event(SessionEvent::Debug("[0.10s] click failed in 3 ms".into()));
+        assert!(matches!(state.status_tone, Tone::Info));
+        assert_eq!(state.visible_logs().count(), 0);
+        assert_eq!(state.copy_all_logs(now), None);
+
+        state.push_log(LogKind::Status, "Connected to Skydive");
+        for i in 0..MAX_DEBUG_LOGS {
+            state.apply_event(SessionEvent::Debug(format!("event {i}")));
+        }
+        assert_eq!(state.visible_logs().count(), 1);
+
+        state.log_details = true;
+        assert_eq!(state.visible_logs().count(), MAX_DEBUG_LOGS + 1);
+        let (_, first) = state.visible_logs().next().unwrap();
+        assert_eq!(first.text, "Connected to Skydive");
+        assert!(
+            state
+                .copy_all_logs(now)
+                .unwrap()
+                .contains("[Debug] event 0")
+        );
     }
 
     #[test]

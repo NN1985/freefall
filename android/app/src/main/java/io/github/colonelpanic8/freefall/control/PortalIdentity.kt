@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
-import android.util.Log
+import io.github.colonelpanic8.freefall.data.AppLog
 import moe.shizuku.server.IShizukuService
 import okhttp3.Interceptor
 import okhttp3.Response
@@ -134,7 +134,7 @@ class PortalIdentity internal constructor(
             return try {
                 lookup.get(LOOKUP_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
             } catch (error: ExecutionException) {
-                Log.w(TAG, "Could not read the socket table", error.cause)
+                AppLog.w(TAG, "Could not read the socket table", error.cause)
                 throw PortalIdentityException(UNCONFIRMED)
             } catch (_: TimeoutException) {
                 throw PortalIdentityException(UNCONFIRMED)

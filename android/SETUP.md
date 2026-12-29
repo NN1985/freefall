@@ -287,6 +287,9 @@ use `freefall_adb shell input -d 0 keyevent --longpress KEYCODE_POWER` once.
 Check the card before repeating the gesture because it can interrupt an active
 turn. Inspect just the new status events.
 
+The same events are in the app under **Settings → Log**, where they can be copied
+or shared without ADB.
+
 ```bash
 freefall_adb logcat -d -v time -s FreefallController:I FreefallNetwork:I \
   FreefallPeer:I FreefallSession:I FreefallVirtualDisplay:I FreefallHeadset:I |

@@ -114,9 +114,10 @@ internal fun Context.openBatteryOptimizationSettings() {
     }
 }
 
-private enum class SettingsPage {
+internal enum class SettingsPage {
     MAIN,
     VOICE_ASSISTANT,
+    LOG,
 }
 
 @Composable
@@ -157,10 +158,11 @@ internal fun SettingsSheet(
     tvs: List<PairedTv>,
     tvSetup: TvSetupState,
     tvActions: TvActions,
+    initialPage: SettingsPage = SettingsPage.MAIN,
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var page by remember { mutableStateOf(SettingsPage.MAIN) }
+    var page by remember { mutableStateOf(initialPage) }
     var portalPortText by remember(settings.portalPort) { mutableStateOf(settings.portalPort.toString()) }
     var portalTokenText by remember { mutableStateOf("") }
     var showPortalEditor by remember { mutableStateOf(false) }
@@ -171,6 +173,10 @@ internal fun SettingsSheet(
         containerColor = MaterialTheme.colorScheme.surface,
         tonalElevation = 0.dp,
     ) {
+        if (page == SettingsPage.LOG) {
+            LogPage(onBack = { page = SettingsPage.MAIN }, onDone = onDismiss)
+            return@ModalBottomSheet
+        }
         if (page == SettingsPage.VOICE_ASSISTANT) {
             VoiceAssistantSettingsPage(
                 settings = settings,
@@ -455,6 +461,25 @@ internal fun SettingsSheet(
                 selected = settings.themeMode.name,
                 onSelect = { onThemeModeChange(ThemeMode.valueOf(it)) },
             )
+
+            SectionLabel("TROUBLESHOOTING")
+            BorderedCard(modifier = Modifier.clickable { page = SettingsPage.LOG }) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Log", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Connection steps, actions and problems",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text("View ›", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                }
+            }
 
             // 5. Account
             if (account != null) {

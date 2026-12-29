@@ -14,7 +14,6 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.DisplayMetrics
-import android.util.Log
 import android.view.Display
 import android.widget.Toast
 import androidx.core.graphics.createBitmap
@@ -26,6 +25,7 @@ import io.github.colonelpanic8.freefall.control.ScreenPoint
 import io.github.colonelpanic8.freefall.control.ScreenTransport
 import io.github.colonelpanic8.freefall.control.ShizukuControlHost
 import io.github.colonelpanic8.freefall.control.ShizukuUnavailableException
+import io.github.colonelpanic8.freefall.data.AppLog
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.TtsMode
@@ -510,7 +510,7 @@ internal class AndroidSkydiveSession(
 
     /** Refuses commands from here until [updateStream] sees a frame of the new size reach Skydive. */
     private suspend fun resize(size: SkydiveDisplay) {
-        Log.i("FreefallSession", "Screen resized to ${size.screenWidth}x${size.screenHeight}, video ${size.width}x${size.height}")
+        AppLog.i("FreefallSession", "Screen resized to ${size.screenWidth}x${size.screenHeight}, video ${size.width}x${size.height}")
         frameFor = null
         inputs.withLock {
             display = size
@@ -528,6 +528,7 @@ internal class AndroidSkydiveSession(
 
     private var sampleAt = 0L
     private var warnAfter = 0L
+    private var statsLoggedAt = 0L
     private var microphoneIssue: String? = null
 
     private suspend fun updateStream(
@@ -546,7 +547,12 @@ internal class AndroidSkydiveSession(
         if (changed) warnAfter = now + 5_000
         val stats = peer.mediaStats?.takeIf { now >= warnAfter }
         val warning = stats?.problem(problem == null, screenLevel.hasSignal)
+        if (now >= statsLoggedAt + 30_000 && stats != null) {
+            statsLoggedAt = now
+            AppLog.d("FreefallSession", "Sent ${stats.sentFrames ?: 0} video frames and ${stats.sentAudioPackets ?: 0} audio packets")
+        }
         if (!changed && streamProblem == warning) return
+        (problem ?: warning)?.let { AppLog.w("FreefallSession", it) }
         withContext(Dispatchers.Main.immediate) {
             val currentToken = if (isDetached) detachedSince else backgroundSince.value
             if (currentToken != background) return@withContext
@@ -806,7 +812,7 @@ internal class AndroidSkydiveSession(
             try {
                 route.release()
             } catch (error: Exception) {
-                Log.w("FreefallSession", "Could not release screen control", error)
+                AppLog.w("FreefallSession", "Could not release screen control", error)
             }
         }
         withContext(Dispatchers.IO) {

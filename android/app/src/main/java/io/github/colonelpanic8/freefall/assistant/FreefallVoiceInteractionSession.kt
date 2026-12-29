@@ -11,7 +11,6 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.service.voice.VoiceInteractionSession
 import android.text.TextUtils
-import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -27,6 +26,7 @@ import io.github.colonelpanic8.freefall.AssistantLaunchResult
 import io.github.colonelpanic8.freefall.FreefallApplication
 import io.github.colonelpanic8.freefall.MainActivity
 import io.github.colonelpanic8.freefall.SessionUiState
+import io.github.colonelpanic8.freefall.data.AppLog
 import io.github.colonelpanic8.freefall.data.TtsMode
 import io.github.colonelpanic8.freefall.skydive.FreefallTts
 import io.github.colonelpanic8.freefall.skydive.SessionPhase
@@ -381,7 +381,7 @@ internal class AssistantCard(
                 }
             context.startActivity(intent)
         } catch (error: RuntimeException) {
-            Log.w("FreefallAssistant", "Could not open Freefall", error)
+            AppLog.w("FreefallAssistant", "Could not open Freefall", error)
         }
     }
 }

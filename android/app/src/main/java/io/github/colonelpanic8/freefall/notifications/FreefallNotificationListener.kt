@@ -11,8 +11,8 @@ import android.os.Build
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
-import android.util.Log
 import androidx.core.app.NotificationManagerCompat
+import io.github.colonelpanic8.freefall.data.AppLog
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -172,7 +172,7 @@ class FreefallNotificationListener : NotificationListenerService() {
             return runCatching {
                 listener.cancelNotification(item.key)
                 true
-            }.onFailure { Log.w(TAG, "Failed to dismiss notification", it) }.getOrDefault(false)
+            }.onFailure { AppLog.w(TAG, "Failed to dismiss notification", it) }.getOrDefault(false)
         }
 
         fun dismissAll(): Boolean {
@@ -181,7 +181,7 @@ class FreefallNotificationListener : NotificationListenerService() {
                 if (!isPermissionGranted(listener)) return false
                 listener.cancelAllNotifications()
                 true
-            }.onFailure { Log.w(TAG, "Failed to clear notifications", it) }.getOrDefault(false)
+            }.onFailure { AppLog.w(TAG, "Failed to clear notifications", it) }.getOrDefault(false)
         }
 
         fun triggerAction(
@@ -198,7 +198,7 @@ class FreefallNotificationListener : NotificationListenerService() {
             return runCatching {
                 sendPendingIntent(pending, displayId)
                 true
-            }.onFailure { Log.w(TAG, "Failed to run notification action", it) }.getOrDefault(false)
+            }.onFailure { AppLog.w(TAG, "Failed to run notification action", it) }.getOrDefault(false)
         }
 
         fun openNotification(
@@ -218,7 +218,7 @@ class FreefallNotificationListener : NotificationListenerService() {
                     runCatching {
                         sendPendingIntent(pending, displayId = displayId)
                         true
-                    }.onFailure { Log.w(TAG, "ContentIntent send failed; falling back to app launch", it) }.getOrDefault(false)
+                    }.onFailure { AppLog.w(TAG, "ContentIntent send failed; falling back to app launch", it) }.getOrDefault(false)
                 if (sent) return true
             }
             val launch = activity.packageManager.getLaunchIntentForPackage(item.packageName) ?: return false
@@ -232,7 +232,7 @@ class FreefallNotificationListener : NotificationListenerService() {
                     }
                 activity.startActivity(launch, options)
                 true
-            }.onFailure { Log.w(TAG, "Failed to launch app ${item.packageName}", it) }.getOrDefault(false)
+            }.onFailure { AppLog.w(TAG, "Failed to launch the notification's app", it) }.getOrDefault(false)
         }
 
         fun formatPromptSummary(
