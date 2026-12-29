@@ -1320,7 +1320,15 @@ internal class FreefallHudOverlay(
             invalidate()
         }
 
+        private val tick = Runnable { invalidate() }
+
+        override fun onDetachedFromWindow() {
+            removeCallbacks(tick)
+            super.onDetachedFromWindow()
+        }
+
         override fun onDraw(canvas: Canvas) {
+            removeCallbacks(tick)
             val cx = width / 2f
             val cy = height / 2f
             val source = levelSource
@@ -1331,19 +1339,23 @@ internal class FreefallHudOverlay(
                 canvas.drawCircle(cx, cy, r, pen)
                 return
             }
+            val raw = source()
+            val sample = if (raw < 0.01f) 0f else raw
             samples.copyInto(samples, 0, 1, samples.size)
-            samples[samples.lastIndex] = source()
+            samples[samples.lastIndex] = sample
             val barAreaW = width * 0.54f
             val startX = (width - barAreaW) / 2f
             pen.style = Paint.Style.STROKE
             pen.strokeWidth = width * 0.075f
             pen.color = if (currentTone == HudTone.ACTING) OverlayPalette.ORANGE else OverlayPalette.BLUE
+            var active = false
             for (i in samples.indices) {
+                if (samples[i] >= 0.01f) active = true
                 val x = startX + barAreaW * (i + 0.5f) / samples.size
                 val half = height * (0.05f + samples[i] * 0.22f)
                 canvas.drawLine(x, cy - half, x, cy + half, pen)
             }
-            postInvalidateDelayed(80L)
+            postDelayed(tick, if (active) 80L else 250L)
         }
     }
 

@@ -35,6 +35,9 @@ class ChatGptSignIn(
             } catch (error: IllegalStateException) {
                 mutable.value = SignInState.Failed(error.message ?: "ChatGPT sign-in failed.")
                 return false
+            } catch (error: IllegalArgumentException) {
+                mutable.value = SignInState.Failed(error.message ?: "ChatGPT sign-in failed.")
+                return false
             } catch (_: IOException) {
                 mutable.value = SignInState.Failed("ChatGPT sign-in could not reach the network.")
                 return false
@@ -45,6 +48,9 @@ class ChatGptSignIn(
             mutable.value = SignInState.Idle
             true
         } catch (error: IllegalStateException) {
+            mutable.value = SignInState.Failed(error.message ?: "ChatGPT sign-in failed.")
+            false
+        } catch (error: IllegalArgumentException) {
             mutable.value = SignInState.Failed(error.message ?: "ChatGPT sign-in failed.")
             false
         } catch (_: IOException) {

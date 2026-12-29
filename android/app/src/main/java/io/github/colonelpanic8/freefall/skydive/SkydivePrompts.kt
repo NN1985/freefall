@@ -110,11 +110,19 @@ object SkydivePrompts {
         notificationsSummary: String? = null,
         customInstructions: String = "",
         television: Boolean = false,
+        hasInitialPrompt: Boolean = false,
+        tvToasts: Boolean = true,
     ): String {
-        val base =
+        var base =
             (if (television) LIVE_TELEVISION else LIVE_BASE)
                 .replace("{width}", display.width.toString())
                 .replace("{height}", display.height.toString())
+        if (hasInitialPrompt) {
+            base = base.replace("Wait for a spoken or typed request before taking any action. ", "")
+        }
+        if (television && !tvToasts) {
+            base = base.replace("Your replies can appear briefly as a notification on the TV; ignore it. ", "")
+        }
         val replyInstruction =
             if (supportsPinch) {
                 replies.instruction

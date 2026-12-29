@@ -39,6 +39,7 @@ internal class LgTvControl(
     private var pointer: ScreenPoint? = null
     private var pointerMovedAt = 0L
     private var lastToast: String? = null
+    private var lastToastAt = 0L
 
     suspend fun open() = client.connect()
 
@@ -79,9 +80,16 @@ internal class LgTvControl(
 
     /** Shows a reply on the TV without holding up the session. */
     fun toast(text: String) {
-        val message = text.filterNot(Char::isISOControl).trim().let { if (it.length > TOAST_LIMIT) it.take(TOAST_LIMIT - 1) + "…" else it }
-        if (!toasts() || message.isEmpty() || message == lastToast) return
+        val message =
+            text
+                .filterNot(Char::isISOControl)
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .let { if (it.length > TOAST_LIMIT) it.take(TOAST_LIMIT - 1) + "…" else it }
+        val now = nanoTime()
+        if (!toasts() || message.isEmpty() || (message == lastToast && now - lastToastAt < TOAST_DEDUP_NANOS)) return
         lastToast = message
+        lastToastAt = now
         background.launch {
             runCatching { client.request("ssap://system.notifications/createToast", buildJsonObject { put("message", message) }) }
         }
@@ -235,6 +243,7 @@ internal class LgTvControl(
         private const val HOVER_MILLIS = 60L
         private const val STEP_MILLIS = 5L
         private const val TOAST_LIMIT = 160
+        private const val TOAST_DEDUP_NANOS = 3_000_000_000L
         private const val LAST_TOAST_MILLIS = 1_000L
         private const val KEYCODE_BACKSPACE = 67
         private const val IME = "ssap://com.webos.service.ime"

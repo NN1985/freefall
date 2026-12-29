@@ -139,7 +139,11 @@ internal class SsapClient(
 
     suspend fun pointer(frame: String) {
         repeat(2) {
-            if (pointerSocket().send(frame)) return
+            val socket = pointerSocket()
+            if (socket.send(frame)) return
+            // Drop the stale handle immediately so the retry opens a fresh pointer socket.
+            if (pointer === socket) pointer = null
+            socket.close()
         }
         throw TvConnectionLost("The TV closed its pointer connection.")
     }

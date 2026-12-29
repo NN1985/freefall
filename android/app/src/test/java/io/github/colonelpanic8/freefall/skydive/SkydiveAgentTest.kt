@@ -136,6 +136,23 @@ class SkydiveAgentTest {
         }
 
     @Test
+    fun `a service error ends the session only while a message is unconfirmed`() =
+        runTest {
+            val error = """{"type":"error","error":{"code":"invalid_event"}}"""
+            peer.event(error)
+            peer.batch(tap)
+            val result = async { agent.run("One task") {} }
+            runCurrent()
+            assertEquals(listOf("succeeded"), peer.statuses())
+            assertFalse(result.isCompleted)
+            agent.sendFollowUp("Use the bottom option")
+            runCurrent()
+            peer.event(error)
+            assertEquals(SessionOutcome.FAILED, result.await().outcome)
+            assertTrue(result.await().summary.contains("invalid_event"))
+        }
+
+    @Test
     fun `stop waits for accepted input and skips subsequent inputs`() =
         runTest {
             val writing = CompletableDeferred<Unit>()
