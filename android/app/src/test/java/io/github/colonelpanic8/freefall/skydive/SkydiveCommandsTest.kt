@@ -266,4 +266,27 @@ class SkydiveCommandsTest {
         assertEquals(ScreenPrimitives.global(ScreenPrimitives.GLOBAL_NOTIFICATIONS), parsed.command)
         assertEquals("notifications", parsed.kind)
     }
+
+    @Test
+    fun `horizontal scroll with pointer coordinates does not treat y as vertical delta`() {
+        val swipe = input("""{"type":"computer.scroll","x":200,"y":500,"dx":100}""")
+        assertEquals(ScreenPoint(200, 500), commands.pointer)
+        val startY =
+            swipe.params
+                .getValue("startY")
+                .jsonPrimitive.int
+        val endY =
+            swipe.params
+                .getValue("endY")
+                .jsonPrimitive.int
+        assertEquals(startY, endY)
+    }
+
+    @Test
+    fun `wait duration is clamped and non-modifier holds do not pollute held_modifiers`() {
+        val wait = parse("""{"type":"computer.sleep","ms":120000}""") as ScreenCommand.Wait
+        assertEquals(2_000L, wait.millis)
+        assertEquals(ScreenCommand.Move, parse("""{"type":"computer.hold","key":"w"}"""))
+        assertTrue(commands.heldModifiers.isEmpty())
+    }
 }

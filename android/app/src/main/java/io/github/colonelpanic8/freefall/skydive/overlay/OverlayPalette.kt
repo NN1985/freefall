@@ -45,6 +45,7 @@ internal object OverlayPalette {
     val INK_PALETTE =
         mapOf(
             "primary" to BLUE,
+            "secondary" to ORANGE,
             "cyan" to Color.CYAN,
             "blue" to 0xFF4094FF.toInt(),
             "green" to 0xFF33D973.toInt(),
@@ -57,6 +58,7 @@ internal object OverlayPalette {
             "white" to Color.WHITE,
             "black" to Color.BLACK,
             "gray" to Color.GRAY,
+            "grey" to Color.GRAY,
         )
 }
 

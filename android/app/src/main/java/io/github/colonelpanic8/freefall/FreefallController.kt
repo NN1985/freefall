@@ -826,6 +826,7 @@ class FreefallController(
                 },
                 customInstructions = current.customInstructions,
                 television = tv != null,
+                tvToasts = current.tvToasts,
             )
         return AndroidSkydiveSession(
             context = app,

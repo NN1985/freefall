@@ -42,6 +42,7 @@ class SkydiveSignaling(
     private val notificationsSummary: () -> String? = { null },
     private val customInstructions: String = "",
     private val television: Boolean = false,
+    private val tvToasts: Boolean = true,
     private val endpointUrl: String = "https://chatgpt.com/realtime/sd",
 ) : SkydiveSignaler {
     enum class Replies(
@@ -77,10 +78,12 @@ class SkydiveSignaling(
         beforeSend: () -> Unit,
     ): String =
         withContext(Dispatchers.IO) {
+            val currentTokens = access.current()
             val request =
                 access
-                    .authorize(Request.Builder().url(endpointUrl))
+                    .authorize(Request.Builder().url(endpointUrl), currentTokens)
                     .header("User-Agent", USER_AGENT)
+                    .header("Accept", "application/json")
                     .post(payload(offer, goal, display, supportsPinch).toString().toRequestBody("application/json".toMediaType()))
                     .build()
             val submitted = AtomicBoolean()
@@ -98,14 +101,7 @@ class SkydiveSignaling(
             try {
                 client.newCall(request).awaitResponse { response ->
                     if (!response.isSuccessful) {
-                        val reason =
-                            when (response.code) {
-                                401 -> "Sign in to ChatGPT again."
-                                403 -> "This ChatGPT account may not have Skydive access."
-                                429 -> "The account has reached a Skydive usage limit."
-                                else -> "The experimental service rejected the screen session."
-                            }
-                        throw SkydiveFailure("Skydive HTTP ${response.code}. $reason")
+                        throw SkydiveFailure(offerFailure(response, currentTokens.accessToken, currentTokens.accountId))
                     }
                     val answer =
                         Json
@@ -159,6 +155,8 @@ class SkydiveSignaling(
                         notificationsSummary = notificationsSummary(),
                         customInstructions = customInstructions,
                         television = television,
+                        hasInitialPrompt = goal.isNotBlank(),
+                        tvToasts = tvToasts,
                     ),
                 )
                 if (goal.isNotBlank()) {
@@ -186,5 +184,74 @@ class SkydiveSignaling(
     internal companion object {
         // No pinned `OAI-Client-Version`: the service rejects values below a moving minimum.
         const val USER_AGENT = "Freefall/${BuildConfig.VERSION_NAME} (android) SkydiveEvents/1"
+        private const val MAX_ERROR_BODY_BYTES = 16 * 1024L
+        private const val MAX_ERROR_SNIPPET = 200
+
+        internal fun offerFailure(
+            response: Response,
+            accessToken: String,
+            accountId: String?,
+        ): String {
+            val code = response.code
+            if (response.header("cf-mitigated")?.equals("challenge", ignoreCase = true) == true) {
+                return "Skydive HTTP $code: Cloudflare requested a browser challenge."
+            }
+            val detail = readBoundedErrorDetail(response, accessToken, accountId)
+            if (detail != null) {
+                return "Skydive HTTP $code: $detail" + if (code == 401) " Sign in to ChatGPT again." else ""
+            }
+            val reason =
+                when (code) {
+                    401 -> "Sign in to ChatGPT again."
+                    403 -> "This ChatGPT account may not have Skydive access."
+                    429 -> "The account has reached a Skydive usage limit."
+                    else -> "The experimental service rejected the screen session."
+                }
+            return "Skydive HTTP $code. $reason"
+        }
+
+        private fun readBoundedErrorDetail(
+            response: Response,
+            accessToken: String,
+            accountId: String?,
+        ): String? {
+            val raw =
+                runCatching {
+                    val source = response.body.source()
+                    if (source.request(MAX_ERROR_BODY_BYTES + 1)) return null
+                    source.buffer.readUtf8()
+                }.getOrNull() ?: return null
+            val parsed = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return null
+            val detailObj = parsed.obj("detail")
+            val errorObj = parsed.obj("error")
+            val message =
+                parsed.str("detail")
+                    ?: detailObj?.str("message")
+                    ?: errorObj?.str("message")
+                    ?: parsed.str("message")
+                    ?: parsed.str("error")
+            val errCode =
+                detailObj?.str("code")
+                    ?: errorObj?.str("code")
+                    ?: parsed.str("code")
+            val combined =
+                when {
+                    !message.isNullOrBlank() && !errCode.isNullOrBlank() && errCode !in message -> "$message ($errCode)"
+                    !message.isNullOrBlank() -> message
+                    !errCode.isNullOrBlank() -> errCode
+                    else -> return null
+                }
+            val redacted =
+                listOfNotNull(accessToken, accountId)
+                    .filter { it.length >= 4 }
+                    .fold(combined) { acc, secret -> acc.replace(secret, "<redacted>") }
+            val cleaned =
+                redacted
+                    .replace(Regex("[\\p{Cc}\\p{Cf}]"), " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+            if (cleaned.isEmpty()) return null
+            return if (cleaned.length > MAX_ERROR_SNIPPET) cleaned.take(MAX_ERROR_SNIPPET) + "..." else cleaned
+        }
     }
 }

@@ -153,7 +153,7 @@ internal class SkydiveInkOverlay(
 
     private class Label(
         val anchor: InkPoint,
-        val color: Int,
+        var color: Int,
         val view: TextView,
     ) {
         val box = Rect()
@@ -661,6 +661,7 @@ internal class SkydiveInkOverlay(
             color: Int,
         ) {
             val existing = labels.firstOrNull { it.anchor == at }
+            existing?.color = color
             val labelView =
                 existing?.view ?: TextView(context).also {
                     it.includeFontPadding = false
@@ -722,7 +723,18 @@ internal class SkydiveInkOverlay(
         private fun color(name: String): Int {
             val value = name.trim().lowercase()
             return OverlayPalette.INK_PALETTE[value]
-                ?: if (value.matches(HEX_COLOR)) value.take(7).toColorInt() else OverlayPalette.BLUE
+                ?: if (value.matches(HEX_COLOR)) {
+                    val argb =
+                        if (value.length == 9) {
+                            // Input is CSS #RRGGBBAA; Android toColorInt expects #AARRGGBB.
+                            "#${value.substring(7, 9)}${value.substring(1, 7)}"
+                        } else {
+                            value
+                        }
+                    argb.toColorInt()
+                } else {
+                    OverlayPalette.BLUE
+                }
         }
     }
 

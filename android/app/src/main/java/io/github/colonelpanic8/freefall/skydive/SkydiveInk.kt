@@ -127,8 +127,8 @@ internal class SkydiveInkDecoder(
                 number(value["absolute"] ?: reject("a coordinate without a value"))
             }
 
-            value is JsonPrimitive && value.isString && value.content.firstOrNull() in setOf('+', '-') -> {
-                relative(previous) + number(value)
+            value is JsonPrimitive && value.isString && value.content.trim().firstOrNull() in setOf('+', '-') -> {
+                relative(previous) + number(JsonPrimitive(value.content.trim()))
             }
 
             else -> {

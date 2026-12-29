@@ -136,4 +136,33 @@ class ChatGptLoginTest {
             val error = runCatching { login.awaitApproval(code) }.exceptionOrNull()
             assertTrue(error is IOException)
         }
+
+    @Test
+    fun `refresh falls back to access_token claims, expires_in, and previous metadata and treats 5xx as transient`() =
+        runTest {
+            val opaqueAccess = "opaque-access-token"
+            val login =
+                login(
+                    client("/oauth/token" to (200 to """{"access_token":"$opaqueAccess","expires_in":3600}""")),
+                    testScheduler,
+                )
+            val previous =
+                ChatGptTokens("", "old", "refresh-1", "acct-prev", "prev@example.test", "plus", 1000L)
+            val refreshed = login.refresh(previous)
+            assertEquals(opaqueAccess, refreshed.accessToken)
+            assertEquals("acct-prev", refreshed.accountId)
+            assertEquals("prev@example.test", refreshed.email)
+            assertEquals("plus", refreshed.plan)
+            assertTrue(refreshed.expiresAt > System.currentTimeMillis())
+
+            val outageLogin =
+                login(
+                    client("/oauth/token" to (503 to """{"error":{"message":"backend outage for refresh-1"}}""")),
+                    testScheduler,
+                )
+            val err = runCatching { outageLogin.refresh(previous) }.exceptionOrNull()
+            assertTrue(err is IOException)
+            assertTrue(err!!.message.orEmpty().contains("<redacted>"))
+            assertTrue(!err.message.orEmpty().contains("refresh-1"))
+        }
 }

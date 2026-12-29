@@ -152,7 +152,7 @@ internal class SkydiveCommands(
                     if (key == "left") {
                         screen(cursor)
                         dragStart = cursor
-                    } else {
+                    } else if (key in MODIFIERS) {
                         held += key
                     }
                     ScreenCommand.Move
@@ -167,8 +167,14 @@ internal class SkydiveCommands(
                 }
 
                 "computer.scroll" -> {
+                    val hasExplicitDelta = "dx" in this || "delta_x" in this || "dy" in this || "delta_y" in this
+                    if (hasExplicitDelta && "x" in this && "y" in this) {
+                        cursor = explicitPoint(this, cursor)
+                    }
                     val dx = (this["dx"] ?: this["delta_x"])?.number() ?: 0.0
-                    val dy = (this["dy"] ?: this["delta_y"] ?: this["y"])?.number() ?: 0.0
+                    val dy =
+                        (this["dy"] ?: this["delta_y"] ?: if (!hasExplicitDelta) this["y"] else null)?.number()
+                            ?: 0.0
                     require(dx != 0.0 || dy != 0.0)
                     if (television) {
                         return ScreenCommand.Input(ScreenPrimitives.scroll(screen(cursor), wheel(dx), wheel(dy)), "Scroll")
@@ -207,7 +213,7 @@ internal class SkydiveCommands(
                 "computer.sleep", "computer.wait" -> {
                     val duration = this["ms"]?.number() ?: (this["duration"] ?: this["seconds"])?.number()?.times(1000) ?: 250.0
                     require(duration >= 0.0 && duration.isFinite())
-                    ScreenCommand.Wait(duration.toLong())
+                    ScreenCommand.Wait(duration.toLong().coerceAtMost(MAX_WAIT_MILLIS))
                 }
 
                 "computer.inspect" -> {
@@ -554,6 +560,8 @@ internal class SkydiveCommands(
                 "page_down" to "CHANNELDOWN",
             )
         val OTHER_BUTTONS = setOf("right", "middle")
+        val MODIFIERS = setOf("cmd", "command", "meta", "super", "ctrl", "control", "alt", "option", "shift")
         val CHORDED = setOf("computer.drag", "computer.scroll", "computer.text", "computer.press", "computer.hotkey")
+        const val MAX_WAIT_MILLIS = 2_000L
     }
 }

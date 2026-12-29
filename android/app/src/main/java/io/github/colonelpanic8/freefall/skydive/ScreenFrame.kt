@@ -52,8 +52,13 @@ internal class ScreenFrame(
             screenWidth: Int,
             screenHeight: Int,
         ): ScreenFrame {
-            val resized = source.scale(width, height)
+            var resized = source.scale(width, height)
             if (resized !== source) source.recycle()
+            if (Build.VERSION.SDK_INT >= 26 && resized.config == Bitmap.Config.HARDWARE) {
+                val hardware = resized
+                resized = hardware.copy(Bitmap.Config.ARGB_8888, false)
+                hardware.recycle()
+            }
             return ScreenFrame(resized, screenWidth, screenHeight)
         }
     }

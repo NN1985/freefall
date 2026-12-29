@@ -216,4 +216,62 @@ class SkydiveSignalingTest {
             assertEquals("0", request.obj("transport")?.get("dcid").toString())
             assertFalse(bodies.last().contains("Open Clock"))
         }
+
+    @Test
+    fun `offer failures surface bounded redacted JSON details and Cloudflare challenges`() =
+        runTest {
+            val secretToken = "eyJhbGciOiJSUzI1NiJ9.supersecret"
+            val tokens = ChatGptTokenSource { ChatGptTokens("id", secretToken, "refresh", "acct-secret", null, null, 0) }
+            val cases =
+                listOf(
+                    Triple(403, """{"error":{"message":"Quota exceeded for $secretToken","code":"rate_limit_exceeded"}}""", null),
+                    Triple(403, "<html>challenge</html>", "challenge"),
+                    Triple(403, """{"detail":"private","padding":"${"x".repeat(16 * 1024)}"}""", null),
+                )
+            var idx = 0
+            val client =
+                OkHttpClient
+                    .Builder()
+                    .addInterceptor { chain ->
+                        val (code, body, cf) = cases[idx++]
+                        Response
+                            .Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(code)
+                            .message("fail")
+                            .apply { if (cf != null) header("cf-mitigated", cf) }
+                            .body(body.toResponseBody())
+                            .build()
+                    }.build()
+            val signaling = SkydiveSignaling(SubscriptionAccess(tokens), "low", client)
+            val display = SkydiveDisplay(640, 1152, 1080, 1920)
+
+            val first = runCatching { signaling.answer("offer", "", display, false) }.exceptionOrNull()
+            assertTrue(first is SkydiveFailure)
+            assertTrue(first!!.message.orEmpty().contains("Quota exceeded for <redacted> (rate_limit_exceeded)"))
+            assertFalse(first.message.orEmpty().contains(secretToken))
+
+            val second = runCatching { signaling.answer("offer", "", display, false) }.exceptionOrNull()
+            assertTrue(second!!.message.orEmpty().contains("Cloudflare requested a browser challenge"))
+
+            val third = runCatching { signaling.answer("offer", "", display, false) }.exceptionOrNull()
+            assertFalse(third!!.message.orEmpty().contains("private"))
+            assertTrue(third.message.orEmpty().contains("may not have Skydive access"))
+        }
+
+    @Test
+    fun `initial prompt omits wait-for-request guidance and tvToasts controls TV toast hint`() {
+        val access = SubscriptionAccess { error("No network") }
+        val display = SkydiveDisplay(960, 544, 1920, 1080)
+        val withGoal =
+            SkydiveSignaling(access, "low", television = true, tvToasts = false)
+                .payload("offer", "Open YouTube", display)
+                .getValue("session")
+                .jsonObject
+                .str("context")
+                .orEmpty()
+        assertFalse(withGoal.contains("Wait for a spoken or typed request"))
+        assertFalse(withGoal.contains("appear briefly as a notification on the TV"))
+    }
 }

@@ -12,6 +12,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
@@ -410,7 +411,10 @@ class SkydiveAgent(
 
             "error" -> {
                 val code = event.code("code", "type", "reason")
-                return failure("Skydive reported a session error${code?.let { " ($it)" }.orEmpty()}.")
+                val notice = "Skydive reported an error${code?.let { " ($it)" }.orEmpty()}."
+                // An unconfirmed message blocks every later command, so the session cannot continue.
+                if (pending.isNotEmpty()) return failure(notice)
+                progress(SessionPhase.LISTENING, notice)
             }
 
             "session.closed" -> {
@@ -427,6 +431,7 @@ class SkydiveAgent(
         val previousEffects = effects
         val fresh = session.frameAfterInput
         var broken = false
+        var hangup = false
         for (update in updates) {
             currentCoroutineContext().ensureActive()
             val item = update.jsonObject
@@ -509,6 +514,7 @@ class SkydiveAgent(
                         }
 
                         ScreenCommand.Hangup -> {
+                            hangup = true
                             terminal = result(SessionOutcome.COMPLETED, "Skydive ended the session after $inputSummary.")
                         }
                     }
@@ -565,6 +571,7 @@ class SkydiveAgent(
                 put("results", JsonArray(results))
                 put("held_modifiers", JsonArray(commands.heldModifiers.map(::JsonPrimitive)))
             }
+            if (hangup) delay(HANGUP_FLUSH_MILLIS)
         }
         return terminal
     }
@@ -682,6 +689,7 @@ class SkydiveAgent(
         const val UNSUPPORTED_LIMIT = 20
         const val SPOKEN_LIMIT = 160
         const val SHUTDOWN_TIMEOUT_MILLIS = 3_000L
+        const val HANGUP_FLUSH_MILLIS = 250L
         val POINTER_COMMANDS = setOf("computer.click", "computer.scroll", "computer.drag", "computer.release")
         val CODE = Regex("[A-Za-z0-9_.:-]{1,64}")
     }
