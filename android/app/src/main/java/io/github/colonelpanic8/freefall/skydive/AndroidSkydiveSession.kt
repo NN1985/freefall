@@ -666,7 +666,6 @@ internal class AndroidSkydiveSession(
     override suspend fun showInput(visual: InputVisual) {
         withContext(Dispatchers.Main.immediate) {
             if (Build.VERSION.SDK_INT < 26 || overlayProblem != null) return@withContext
-            hudOverlay?.stepAsideFor(visual)
             if (visual is InputVisual.Swipe) {
                 val distPx = hypot((visual.end.x - visual.start.x).toDouble(), (visual.end.y - visual.start.y).toDouble())
                 if (distPx > 24.0 * density) {
@@ -706,6 +705,7 @@ internal class AndroidSkydiveSession(
                         is InputVisual.Pinch -> if (visual.zoomIn) "Zooming in" else "Zooming out"
                     },
             )
+            hudOverlay?.stepAsideFor(visual)
         }
     }
 
