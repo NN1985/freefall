@@ -450,7 +450,10 @@ class FreefallController(
                                     )
                             }
                         }
-                    Log.i(TAG, "Session ${attempt.id} finished outcome=${result.outcome} effects=${result.effects}")
+                    Log.i(
+                        TAG,
+                        "Session ${attempt.id} finished outcome=${result.outcome} effects=${result.effects} refused=${result.refusals}",
+                    )
                     if (current === attempt && mutableSession.value.errorBanner == null) {
                         mutableSession.value =
                             SessionUiState(

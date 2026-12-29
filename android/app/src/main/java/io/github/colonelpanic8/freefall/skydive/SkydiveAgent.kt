@@ -65,7 +65,23 @@ data class SessionResult(
     val effects: Int,
     val steps: List<PhoneActionStep>,
     val latestReply: String? = null,
+    val refusals: Map<String, Int> = emptyMap(),
 )
+
+/** Why a command never reached the screen. Skydive receives [code] and can explain it to the user. */
+internal enum class Refusal(
+    val message: String,
+) {
+    SCREEN_CONTROL_PAUSED("Freefall is open, so screen control is paused"),
+    SCREEN_CHANGED_LOOK_AGAIN("the screen changed after Skydive chose it"),
+    NEW_USER_MESSAGE_PENDING("Skydive has not received your latest message yet"),
+    SAFETY_CHECK_PENDING("Skydive has not finished its safety check"),
+    EARLIER_COMMAND_FAILED("an earlier action failed"),
+    UNSUPPORTED_ACTION("Freefall cannot perform it"),
+    ;
+
+    val code = name.lowercase()
+}
 
 /**
  * Runs one live Skydive session: stays open for spoken and typed follow-ups until the user,
@@ -74,7 +90,6 @@ data class SessionResult(
 class SkydiveAgent(
     private val session: SkydiveSession,
     private val nanoTime: () -> Long = System::nanoTime,
-    private val currentTimeMillis: () -> Long = System::currentTimeMillis,
 ) {
     private val control = Any()
 
@@ -116,7 +131,10 @@ class SkydiveAgent(
     private var skippedDrawings = 0
     private var latestReply: String? = null
     private var startNanos = 0L
-    private var lastInputNtpMillis = 0L
+    private var lastInputMillis = 0L
+    private val refusals = sortedMapOf<String, Int>()
+    private var lastPhase = SessionPhase.CONNECTING
+    private var lastMessage = ""
     private var lastVisibleSince: Long? = null
 
     @Volatile private var connected = false
@@ -228,7 +246,7 @@ class SkydiveAgent(
             answers = 0
             unsupported = 0
             lastVisibleSince = null
-            lastInputNtpMillis = 0
+            lastInputMillis = 0
             progress(SessionPhase.CONNECTING, "Interrupted. Reconnecting before the next request…")
             display = session.reconnect()
         }
@@ -276,13 +294,14 @@ class SkydiveAgent(
             effects,
             steps.toList(),
             latestReply,
+            refusals.toMap(),
         )
     } else if (outcome == SessionOutcome.COMPLETED && effects == 0 && answers == 0 && serviceLabels == 0 && drawings == 0) {
         val detail =
             session.streamProblem?.let { "$it." } ?: if (skippedDrawings > 0) "No drawings could be shown." else "No reply received."
-        SessionResult(outcome, "$summary $detail", effects, steps.toList(), latestReply)
+        SessionResult(outcome, "$summary $detail", effects, steps.toList(), latestReply, refusals.toMap())
     } else {
-        SessionResult(outcome, summary, effects, steps.toList(), latestReply)
+        SessionResult(outcome, summary, effects, steps.toList(), latestReply, refusals.toMap())
     }
 
     private fun failure(reason: String) =
@@ -308,7 +327,13 @@ class SkydiveAgent(
     private fun progress(
         phase: SessionPhase,
         message: String,
-    ) = report(SessionProgress(phase, message, latestReply, steps.toList(), effects))
+    ) {
+        lastPhase = phase
+        lastMessage = message
+        report(SessionProgress(phase, message, latestReply, steps.toList(), effects))
+    }
+
+    private fun uptimeMillis() = nanoTime() / 1_000_000
 
     private fun send(
         type: String,
@@ -398,7 +423,7 @@ class SkydiveAgent(
     private suspend fun batch(updates: JsonArray): SessionResult? {
         val results = mutableListOf<JsonObject>()
         var terminal: SessionResult? = null
-        val precedingBatch = lastInputNtpMillis
+        val precedingBatch = lastInputMillis
         val previousEffects = effects
         val fresh = session.frameAfterInput
         var broken = false
@@ -420,7 +445,15 @@ class SkydiveAgent(
                 commands.discardDrag()
                 lastVisibleSince = visibleSince
             }
-            val stale = visibleSince == null || (capture > 0 && capture < maxOf(precedingBatch, visibleSince + NTP_EPOCH_MILLIS))
+            if (commands.display != session.display) commands = commands.resized(session.display)
+            val stale =
+                visibleSince == null ||
+                    if (capture > 0) {
+                        session.captureMillis(capture) < maxOf(precedingBatch, visibleSince)
+                    } else {
+                        uptimeMillis() < visibleSince + UNTIMED_COMMAND_MILLIS
+                    }
+            var refusal: Refusal? = null
             var output: String? = null
             var succeeded = false
             val type = command.str("type").orEmpty()
@@ -443,10 +476,11 @@ class SkydiveAgent(
                         }
 
                         is ScreenCommand.Input -> {
-                            session.moveCursor(commands.x, commands.y)
+                            commands.pointer?.let { session.moveCursor(it.x, it.y) }
                             repeat(action.count) {
-                                if (succeeded) succeeded = perform(action, type)
+                                if (succeeded) succeeded = perform(action, type, visibleSince)
                             }
+                            if (!succeeded) refusal = refusal(stale = true)
                         }
 
                         is ScreenCommand.Wait -> {
@@ -455,17 +489,18 @@ class SkydiveAgent(
                             if (correction != null) {
                                 steer(correction)
                                 succeeded = false
+                                refusal = Refusal.NEW_USER_MESSAGE_PENDING
                             } else {
                                 progress(SessionPhase.LISTENING, idle)
                             }
                         }
 
                         ScreenCommand.Move -> {
-                            session.moveCursor(commands.x, commands.y)
+                            commands.pointer?.let { session.moveCursor(it.x, it.y) }
                         }
 
                         ScreenCommand.Inspect -> {
-                            output = "Android (${commands.x}, ${commands.y})"
+                            output = commands.pointer?.let { "Android (${it.x}, ${it.y})" } ?: "Android"
                         }
 
                         ScreenCommand.Finished -> {
@@ -488,6 +523,12 @@ class SkydiveAgent(
                     val kind = type.removePrefix("computer.").takeIf(CODE::matches) ?: "unrecognized"
                     val skipped = "Skipped $kind" + (error as? SkydiveRejected)?.let { ": ${it.reason}" }.orEmpty()
                     if (drawing) skippedDrawings++
+                    refusal =
+                        when (error) {
+                            is SkydivePointerLost -> Refusal.SCREEN_CHANGED_LOOK_AGAIN
+                            is SkydiveRejected -> null
+                            else -> Refusal.UNSUPPORTED_ACTION
+                        }
                     steps += PhoneActionStep(steps.size + 1, kind, skipped, "unsupported")
                     if (++unsupported >= UNSUPPORTED_LIMIT) {
                         terminal = failure("Skydive sent $UNSUPPORTED_LIMIT inputs in a row that this $device cannot perform.")
@@ -499,6 +540,8 @@ class SkydiveAgent(
             } else {
                 commands.discardDrag()
                 if (drawing) skippedDrawings++
+                refusal = refusal(stale || !ready)
+                if (!broken) refused(type, refusal)
             }
             if (!succeeded) broken = true
             val receipt =
@@ -509,7 +552,7 @@ class SkydiveAgent(
                     if (succeeded) {
                         output?.let { put("output", it) }
                     } else {
-                        put("code", "execution_failed")
+                        put("code", refusal?.code ?: "execution_failed")
                     }
                 }
             acknowledged[id] = receipt
@@ -524,6 +567,27 @@ class SkydiveAgent(
             }
         }
         return terminal
+    }
+
+    private fun refusal(stale: Boolean): Refusal =
+        when {
+            session.pausedByUser -> Refusal.SCREEN_CONTROL_PAUSED
+            checking -> Refusal.SAFETY_CHECK_PENDING
+            pending.isNotEmpty() || sentRevision != revision -> Refusal.NEW_USER_MESSAGE_PENDING
+            stale -> Refusal.SCREEN_CHANGED_LOOK_AGAIN
+            else -> Refusal.EARLIER_COMMAND_FAILED
+        }
+
+    private fun refused(
+        type: String,
+        refusal: Refusal,
+    ) {
+        refusals.merge(refusal.code, 1, Int::plus)
+        val kind = type.removePrefix("computer.").takeIf(CODE::matches) ?: "unrecognized"
+        val detail = "Skipped $kind: ${refusal.message}"
+        if (steps.lastOrNull()?.detail == detail) return
+        steps += PhoneActionStep(steps.size + 1, kind, detail, "refused")
+        progress(lastPhase, lastMessage)
     }
 
     private suspend fun deliver(ink: SkydiveInk) {
@@ -548,6 +612,7 @@ class SkydiveAgent(
     private suspend fun perform(
         action: ScreenCommand.Input,
         type: String,
+        visibleSince: Long?,
     ): Boolean {
         currentCoroutineContext().ensureActive()
         val rev = sentRevision
@@ -555,7 +620,8 @@ class SkydiveAgent(
         val before = nanoTime()
         var status = "outcome_unknown"
         try {
-            fun current() = !isStopped && !interrupted && rev == revision && session.visibleSinceMillis != null
+            fun current() =
+                !isStopped && !interrupted && rev == revision && visibleSince != null && session.visibleSinceMillis == visibleSince
             if (!current()) {
                 status = "not_dispatched"
                 return false
@@ -575,7 +641,7 @@ class SkydiveAgent(
                     status = "not_dispatched"
                     return@withContext
                 }
-                lastInputNtpMillis = currentTimeMillis() + NTP_EPOCH_MILLIS
+                lastInputMillis = uptimeMillis()
                 effects++
                 status = "ok"
             }
@@ -589,7 +655,7 @@ class SkydiveAgent(
             uncertain = false
             status = "not_dispatched"
             // Commands chosen before Skydive could see this refusal must not run, such as Enter after refused text.
-            lastInputNtpMillis = currentTimeMillis() + NTP_EPOCH_MILLIS
+            lastInputMillis = uptimeMillis()
             throw error
         } finally {
             steps +=
@@ -611,7 +677,8 @@ class SkydiveAgent(
     }
 
     private companion object {
-        const val NTP_EPOCH_MILLIS = 2_208_988_800_000L
+        /** Skydive omits capture times early in a session. Until this passes, such a command predates the current screen. */
+        const val UNTIMED_COMMAND_MILLIS = 500L
         const val UNSUPPORTED_LIMIT = 20
         const val SPOKEN_LIMIT = 160
         const val SHUTDOWN_TIMEOUT_MILLIS = 3_000L

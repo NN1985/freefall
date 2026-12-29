@@ -55,6 +55,10 @@ object SkydivePrompts {
             "@ff zoom out x,y = pinch to zoom out centered at image pixels x,y\n" +
             "Optionally append small or large for a smaller or larger zoom (for example: @ff zoom in 320,540 large)."
 
+    const val LIVE_PHONE_SCREEN =
+        "Swipe up on the launcher to see apps. The screen can rotate or unfold while you work, which " +
+            "changes the image size. Coordinates are always pixels of the latest image."
+
     const val LIVE_VIRTUAL_DISPLAY =
         "You are operating an offscreen virtual display on the user's Android phone with access to " +
             "their apps. Press Home or send @ff apps in one computer.text action to open Freefall's " +
@@ -128,7 +132,7 @@ object SkydivePrompts {
             add(base)
             when {
                 virtualDisplay -> add(LIVE_VIRTUAL_DISPLAY)
-                !television -> add("Swipe up on the launcher to see apps.")
+                !television -> add(LIVE_PHONE_SCREEN)
             }
             if (!notificationsSummary.isNullOrBlank()) add(notificationsSummary)
             add(if (ttsReplies) LIVE_TTS_REPLIES else "The user cannot hear you. Only on-screen replies are available.")

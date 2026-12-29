@@ -2,6 +2,13 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Android: rotating or unfolding the phone, or opening a landscape game, no longer ends the session. Freefall drops actions chosen for the old screen and continues once Skydive has seen the new one.
+- Android: actions no longer all fail after the phone has slept or its clock has changed while Freefall stayed running.
+- Android: when Freefall skips an action, the action list shows why and Skydive can explain it, instead of reporting an unknown failure.
+
 ## [0.20.3]
 
 ### Fixed

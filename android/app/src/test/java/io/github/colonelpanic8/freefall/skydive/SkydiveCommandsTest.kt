@@ -193,8 +193,8 @@ class SkydiveCommandsTest {
         val zoomOut = parsePinch("""{"type":"computer.text","text":"@ff zoom out 160,288 large"}""")
         val outVisual = zoomOut.visual as InputVisual.Pinch
         assertFalse(outVisual.zoomIn)
-        assertEquals(160, pinchCommands.x)
-        assertEquals(288, pinchCommands.y)
+        assertEquals(160, pinchCommands.pointer?.x)
+        assertEquals(288, pinchCommands.pointer?.y)
         val outStartSpan = hypot((outVisual.startB.x - outVisual.startA.x).toDouble(), (outVisual.startB.y - outVisual.startA.y).toDouble())
         val outEndSpan = hypot((outVisual.endB.x - outVisual.endA.x).toDouble(), (outVisual.endB.y - outVisual.endA.y).toDouble())
         assertTrue("zoom out should bring fingers together", outStartSpan > outEndSpan * 4.0)

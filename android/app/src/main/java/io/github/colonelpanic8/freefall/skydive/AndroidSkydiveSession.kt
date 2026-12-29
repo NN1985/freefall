@@ -7,11 +7,15 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Point
+import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Display
 import android.widget.Toast
 import androidx.core.graphics.createBitmap
 import io.github.colonelpanic8.freefall.assistant.HeadsetRequest
@@ -98,6 +102,7 @@ internal class AndroidSkydiveSession(
     private val keyguard = checkNotNull(context.getSystemService(KeyguardManager::class.java))
     private val power = checkNotNull(context.getSystemService(PowerManager::class.java))
     private val app = context.applicationContext
+    private val mainDisplay = checkNotNull(context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY))
     private val density = app.resources.displayMetrics.density
 
     private var inkOverlay: SkydiveInkOverlay? = null
@@ -106,7 +111,9 @@ internal class AndroidSkydiveSession(
 
     @Volatile private var detail: ScreenDetail? = null
     private lateinit var route: ScreenRoute
-    private lateinit var display: SkydiveDisplay
+
+    @Volatile override lateinit var display: SkydiveDisplay
+        private set
 
     @Volatile private lateinit var peer: SkydivePeer
 
@@ -134,7 +141,7 @@ internal class AndroidSkydiveSession(
     override val supportsPinch get() = ::route.isInitialized && route.supportsPinch
     override val television get() = routes.any { it.television }
     private val isDetached get() = ::route.isInitialized && route.detached
-    private val detachedSince = System.currentTimeMillis()
+    private val detachedSince = SystemClock.uptimeMillis()
 
     @Volatile private var silent: String? = null
     override val microphoneProblem
@@ -148,8 +155,20 @@ internal class AndroidSkydiveSession(
     @Volatile private var cursor: ScreenPoint? = null
 
     @Volatile private var frameFor: Long? = null
+
+    @Volatile private var resizedAt = 0L
+
+    /** Size of the phone's screen when the last frame was captured. */
+    @Volatile private var frameScreen: Point? = null
     override val visibleSinceMillis: Long?
-        get() = if (isDetached) detachedSince.takeIf { it == frameFor } else backgroundSince.value?.takeIf { it == frameFor }
+        get() {
+            val since = if (isDetached) detachedSince else backgroundSince.value
+            return since?.takeIf { it == frameFor }?.let { maxOf(it, resizedAt) }
+        }
+    override val pausedByUser get() = !isDetached && backgroundSince.value == null
+
+    override fun captureMillis(ntpMillis: Long) = MediaClock.process.uptimeMillis(ntpMillis)
+
     override val overlayProblem: String?
         get() =
             when {
@@ -374,7 +393,8 @@ internal class AndroidSkydiveSession(
 
     override suspend fun stream(): Unit =
         withContext(Dispatchers.Default) {
-            val video = ScreenVideo(display, !isDetached && overlayPermissionGranted(app))
+            val placeText = !isDetached && overlayPermissionGranted(app)
+            var video = ScreenVideo(display, placeText)
             val pauses =
                 if (isDetached) {
                     null
@@ -403,6 +423,7 @@ internal class AndroidSkydiveSession(
                     val generation = inputGeneration
                     val started = SystemClock.elapsedRealtime()
                     checkScreen()
+                    val screen = screenSize()
                     val frame =
                         try {
                             route.capture()
@@ -425,10 +446,18 @@ internal class AndroidSkydiveSession(
                             throw SkydiveFailure("${route.name} stopped providing screen frames." + if (television) " $detail" else "")
                         }
                     missedFrame = false
+                    if (screen != screenSize()) {
+                        frame.close()
+                        continue
+                    }
                     frame.use {
                         currentCoroutineContext().ensureActive()
                         checkScreen()
-                        if (it.display != display) throw SkydiveFailure("The display size changed. Start a new Freefall session.")
+                        if (it.display != display) {
+                            resize(it.display)
+                            video.close()
+                            video = ScreenVideo(display, placeText)
+                        }
                         val currentToken = if (isDetached) detachedSince else backgroundSince.value
                         if (currentToken == background && inputGeneration == generation && generation % 2L == 0L) {
                             val stamp = it.stamp
@@ -440,6 +469,7 @@ internal class AndroidSkydiveSession(
                             }
                             detail = video.send(it.bitmap, cursor, peer)
                             sentGeneration = generation
+                            frameScreen = screen
                             if (isDetached) {
                                 if (backgroundSince.value == null) {
                                     if (started - lastPreviewAt >= PREVIEW_INTERVAL_MS) {
@@ -469,6 +499,30 @@ internal class AndroidSkydiveSession(
                 video.close()
             }
         }
+
+    private fun screenSize(): Point? {
+        if (isDetached) return null
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION") // WindowMetrics needs API 30 and a window context.
+        mainDisplay.getRealMetrics(metrics)
+        return Point(metrics.widthPixels, metrics.heightPixels)
+    }
+
+    /** Refuses commands from here until [updateStream] sees a frame of the new size reach Skydive. */
+    private suspend fun resize(size: SkydiveDisplay) {
+        Log.i("FreefallSession", "Screen resized to ${size.screenWidth}x${size.screenHeight}, video ${size.width}x${size.height}")
+        frameFor = null
+        inputs.withLock {
+            display = size
+            cursor = null
+            resizedAt = SystemClock.uptimeMillis()
+        }
+        withContext(Dispatchers.Main.immediate) {
+            if (Build.VERSION.SDK_INT >= 26) inkOverlay?.close()
+            inkOverlay = null
+            detail = null
+        }
+    }
 
     override fun send(event: String) = peer.send(event)
 
@@ -688,7 +742,7 @@ internal class AndroidSkydiveSession(
         try {
             return inputs.withLock {
                 checkScreen()
-                if (!current() || connecting) return@withLock false
+                if (!current() || connecting || screenSize() != frameScreen) return@withLock false
                 if (!peer.connected) throw SkydiveDisconnected()
                 inputGeneration++
                 try {
@@ -698,7 +752,8 @@ internal class AndroidSkydiveSession(
                             (isDetached || (!keyguard.isKeyguardLocked && power.isInteractive)) &&
                             current() &&
                             !connecting &&
-                            peer.connected
+                            peer.connected &&
+                            screenSize() == frameScreen
                     }
                     route.transport.command(command, canRetry = canStillDispatch)
                 } catch (error: ShizukuUnavailableException) {

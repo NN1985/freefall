@@ -16,7 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class FreefallApplication :
     Application(),
     FreefallServiceHost {
-    /** Null while Freefall's MainActivity is visible; epoch ms once user leaves Freefall. */
+    /** Null while Freefall's MainActivity is visible; [android.os.SystemClock.uptimeMillis] once the user leaves Freefall. */
     val backgroundSince = MutableStateFlow<Long?>(0L)
 
     val settings by lazy { FreefallSettings(this) }
