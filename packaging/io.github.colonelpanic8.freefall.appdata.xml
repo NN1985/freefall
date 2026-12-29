@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.24.1" date="2026-12-29">
+      <description>
+        <p>The notice shown when a safety check blocks an action can now be dismissed.</p>
+      </description>
+    </release>
     <release version="0.24.0" date="2026-12-28">
       <description>
         <p>The tray icon turns green while a session is running and orange while connecting.</p>
