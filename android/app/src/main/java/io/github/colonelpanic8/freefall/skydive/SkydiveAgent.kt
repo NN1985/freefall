@@ -5,6 +5,7 @@ import io.github.colonelpanic8.freefall.auth.str
 import io.github.colonelpanic8.freefall.data.LogLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -30,11 +31,16 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.util.UUID
 
-enum class SessionPhase {
+enum class SessionPhase(
+    val notice: String? = null,
+) {
     CONNECTING,
     LISTENING,
     ACTING,
     THINKING,
+    NEW_CONVERSATION("New conversation"),
+    TURN_ENDED("Turn ended"),
+    SERVICE_ERROR("Skydive error"),
 }
 
 enum class SessionOutcome {
@@ -195,28 +201,19 @@ class SkydiveAgent(
                 if (isStopped) work.cancel()
             }
             try {
-                work.await()
-            } catch (_: CancellationException) {
-                currentCoroutineContext().ensureActive()
-                when {
-                    !isStopped -> failure("The Skydive connection timed out.")
-                    connected -> result(SessionOutcome.COMPLETED, "Session ended after $inputSummary.")
-                    else -> result(SessionOutcome.CANCELLED, "Stopped Freefall.")
-                }
-            } catch (_: SkydiveDisconnected) {
-                disconnected()
-            } catch (_: ClosedReceiveChannelException) {
-                disconnected()
-            } catch (error: SkydiveFailure) {
-                val failed = failure(checkNotNull(error.message))
-                if (connected) {
-                    withContext(NonCancellable) {
-                        withTimeoutOrNull(SHUTDOWN_TIMEOUT_MILLIS) { session.showStopReason(failed.summary) }
+                val result = awaitResult(work)
+                if (connected && !isStopped) {
+                    withTimeoutOrNull(SHUTDOWN_TIMEOUT_MILLIS) {
+                        try {
+                            session.showStopReason(result.summary, isError = result.outcome != SessionOutcome.COMPLETED)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            log(LogLevel.WARNING, "Could not display the session end notice")
+                        }
                     }
                 }
-                failed
-            } catch (_: Exception) {
-                failure("The Skydive screen connection failed. Check the network and screen control setup.")
+                result
             } finally {
                 corrections.close()
                 withContext(NonCancellable) {
@@ -226,13 +223,33 @@ class SkydiveAgent(
             }
         }
 
+    private suspend fun awaitResult(work: Deferred<SessionResult>): SessionResult =
+        try {
+            work.await()
+        } catch (_: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            when {
+                !isStopped -> failure("The Skydive connection timed out.")
+                connected -> result(SessionOutcome.COMPLETED, "Session ended after $inputSummary.")
+                else -> result(SessionOutcome.CANCELLED, "Stopped Freefall.")
+            }
+        } catch (_: SkydiveDisconnected) {
+            disconnected()
+        } catch (_: ClosedReceiveChannelException) {
+            disconnected()
+        } catch (error: SkydiveFailure) {
+            failure(checkNotNull(error.message))
+        } catch (_: Exception) {
+            failure("The Skydive screen connection failed. Check the network and screen control setup.")
+        }
+
     private suspend fun runExchanges(goal: String): SessionResult {
         var display = session.connect(goal)
         while (true) {
             commands = SkydiveCommands(display, session.supportsPinch, session.television)
             connected = true
             try {
-                return receiveCommands()
+                return receiveCommands(afterInterrupt = interrupted)
             } catch (cancelled: CancellationException) {
                 currentCoroutineContext().ensureActive()
                 if (!interrupted) throw cancelled
@@ -250,19 +267,23 @@ class SkydiveAgent(
             unsupported = 0
             lastVisibleSince = null
             lastInputMillis = 0
-            progress(SessionPhase.CONNECTING, "Interrupted. Reconnecting before the next request…")
+            progress(SessionPhase.CONNECTING, "Interrupted. Starting a new conversation…")
             display = session.reconnect()
         }
     }
 
-    private suspend fun receiveCommands(): SessionResult =
+    private suspend fun receiveCommands(afterInterrupt: Boolean): SessionResult =
         coroutineScope {
             val job = checkNotNull(coroutineContext[Job])
             synchronized(control) {
                 interrupted = false
                 exchange = job
             }
-            progress(SessionPhase.LISTENING, idle)
+            if (afterInterrupt) {
+                progress(SessionPhase.NEW_CONVERSATION, "Started a new conversation. Repeat any instructions you still need.")
+            } else {
+                progress(SessionPhase.LISTENING, idle)
+            }
             val video =
                 launch {
                     session.stream()
@@ -314,17 +335,21 @@ class SkydiveAgent(
         )
 
     private fun disconnected(event: JsonObject? = null): SessionResult {
-        val reason = event?.code("reason")
+        if (event == null) return failure("Lost the connection to Skydive. Start a new session to continue.")
+        val reason = event.code("reason")
+        val summary = "Skydive closed the session" + reason?.let { " ($it)" }.orEmpty()
         return when {
-            event == null -> failure("Skydive disconnected.")
-            reason?.endsWith("_error") == true -> failure("Skydive closed the session ($reason).")
-            else -> result(SessionOutcome.COMPLETED, "Skydive closed the session${reason?.let { " ($it)" }.orEmpty()} after $inputSummary.")
+            reason == "idle_timeout" -> failure("The idle session timed out. Start a new session to continue.")
+            reason == "timeout" || reason?.endsWith("_timeout") == true -> failure("The Skydive session timed out ($reason).")
+            reason?.removeSuffix("_exceeded")?.endsWith("_limit") == true -> failure("Skydive reached a limit ($reason).")
+            reason == "error" || reason?.endsWith("_error") == true -> failure("$summary.")
+            else -> result(SessionOutcome.COMPLETED, "$summary after $inputSummary.")
         }
     }
 
     private fun JsonObject.code(vararg keys: String): String? {
         val source = obj("error") ?: this
-        return keys.firstNotNullOfOrNull { key -> source.str(key)?.takeIf { it != "error" && CODE.matches(it) } }
+        return keys.firstNotNullOfOrNull { key -> source.str(key)?.takeIf { (key != "type" || it != "error") && CODE.matches(it) } }
     }
 
     private fun progress(
@@ -388,9 +413,7 @@ class SkydiveAgent(
 
             "computer.safety.finished" -> {
                 if (event.str("outcome") == "blocked") {
-                    val reason = "Freefall stopped. OpenAI blocked an action."
-                    session.showStopReason(reason)
-                    return failure(reason)
+                    return failure("Freefall stopped. OpenAI blocked an action.")
                 }
                 checking = false
             }
@@ -420,7 +443,7 @@ class SkydiveAgent(
                 // An unconfirmed message blocks every later command, so the session cannot continue.
                 log(LogLevel.WARNING, notice)
                 if (pending.isNotEmpty()) return failure(notice)
-                progress(SessionPhase.LISTENING, notice)
+                progress(SessionPhase.SERVICE_ERROR, notice)
             }
 
             "session.closed" -> {
@@ -475,10 +498,10 @@ class SkydiveAgent(
             val ready = !needsFrame || (fresh && previousEffects == effects)
             val drawing = type.isSkydiveDrawing()
             val current =
-                if (drawing) {
-                    visibleSince != null || command.displayText() != null || session.overlayProblem == null
-                } else {
-                    !broken && ready && !stale
+                when {
+                    type == "computer.stop" || type == "computer.hangup" -> true
+                    drawing -> visibleSince != null || command.displayText() != null || session.overlayProblem == null
+                    else -> !broken && ready && !stale
                 }
             if (current && !checking && pending.isEmpty() && sentRevision == revision && !interrupted) {
                 try {
@@ -499,13 +522,14 @@ class SkydiveAgent(
 
                         is ScreenCommand.Wait -> {
                             waited = true
-                            progress(SessionPhase.ACTING, "Waiting…")
+                            val polling = type == "computer.sleep" && lastPhase.notice != null
+                            if (!polling) progress(SessionPhase.ACTING, "Waiting…")
                             val correction = withTimeoutOrNull(action.millis) { corrections.receive() }
                             if (correction != null) {
                                 steer(correction)
                                 succeeded = false
                                 refusal = Refusal.NEW_USER_MESSAGE_PENDING
-                            } else {
+                            } else if (!polling) {
                                 progress(SessionPhase.LISTENING, idle)
                             }
                         }
@@ -521,6 +545,7 @@ class SkydiveAgent(
                         ScreenCommand.Finished -> {
                             commands.releaseModifiers()
                             commands.discardDrag()
+                            progress(SessionPhase.TURN_ENDED, "Skydive ended its turn. You can send a follow-up in this session.")
                         }
 
                         ScreenCommand.Hangup -> {
@@ -531,9 +556,7 @@ class SkydiveAgent(
                 } catch (error: SkydiveFailure) {
                     succeeded = false
                     rejection = error.message
-                    val failed = failure(checkNotNull(error.message))
-                    if (connected) session.showStopReason(failed.summary)
-                    terminal = failed
+                    terminal = failure(checkNotNull(error.message))
                 } catch (error: IllegalArgumentException) {
                     succeeded = false
                     commands.discardDrag()
@@ -585,9 +608,13 @@ class SkydiveAgent(
         }
         currentCoroutineContext().ensureActive()
         if (results.isNotEmpty()) {
-            send("computer.command.results") {
-                put("results", JsonArray(results))
-                put("held_modifiers", JsonArray(commands.heldModifiers.map(::JsonPrimitive)))
+            try {
+                send("computer.command.results") {
+                    put("results", JsonArray(results))
+                    put("held_modifiers", JsonArray(commands.heldModifiers.map(::JsonPrimitive)))
+                }
+            } catch (error: SkydiveDisconnected) {
+                return terminal ?: throw error
             }
             if (hangup) delay(HANGUP_FLUSH_MILLIS)
         }

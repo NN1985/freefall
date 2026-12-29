@@ -912,6 +912,10 @@ private fun ActiveSessionContent(
                             session.micIssue
                         }
 
+                        session.phase.notice != null -> {
+                            if (session.detached) session.statusLine else "${session.statusLine} Tap Resume to share your screen again."
+                        }
+
                         session.assistantMode -> {
                             session.statusLine.ifBlank {
                                 "Operating your apps on a virtual display with spoken replies. You can watch below or switch apps."

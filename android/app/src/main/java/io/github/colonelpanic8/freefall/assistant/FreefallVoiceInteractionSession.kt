@@ -381,7 +381,8 @@ internal class AssistantCard(
             return
         }
         if (state.active && state.assistantMode && state.phase == SessionPhase.CONNECTING) awaitingReady = true
-        if (awaitingReady && state.active && state.phase == SessionPhase.LISTENING && !state.micMuted && state.micIssue == null) {
+        val ready = state.phase == SessionPhase.LISTENING || state.phase == SessionPhase.NEW_CONVERSATION
+        if (awaitingReady && state.active && ready && !state.micMuted && state.micIssue == null) {
             awaitingReady = false
             titleView?.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         }
@@ -393,6 +394,7 @@ internal class AssistantCard(
                 state.phase == SessionPhase.ACTING -> "Acting"
                 state.micIssue != null -> "Microphone unavailable"
                 state.phase == SessionPhase.THINKING -> "Thinking"
+                state.phase.notice != null -> state.phase.notice
                 state.micMuted -> "Mic muted"
                 else -> "Listening"
             }
@@ -417,13 +419,13 @@ internal class AssistantCard(
                 state.micMuted || state.micIssue != null -> MarkDot.HOLLOW
                 else -> MarkDot.SOLID
             },
-            warning = state.active && state.micIssue != null,
+            warning = state.active && (state.micIssue != null || state.phase == SessionPhase.SERVICE_ERROR),
         )
         val detail =
             when {
                 !state.active -> state.errorBanner ?: state.latestReply ?: state.lastResult?.summary ?: "Session ended."
                 state.micIssue != null -> state.micIssue
-                state.phase == SessionPhase.CONNECTING -> state.statusLine
+                state.phase == SessionPhase.CONNECTING || state.phase == SessionPhase.SERVICE_ERROR -> state.statusLine
                 !state.latestReply.isNullOrBlank() -> state.latestReply
                 state.phase == SessionPhase.LISTENING -> null
                 else -> state.statusLine

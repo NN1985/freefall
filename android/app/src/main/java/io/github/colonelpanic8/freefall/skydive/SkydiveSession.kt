@@ -92,8 +92,11 @@ interface SkydiveSession {
     /** A direct answer to the user, as opposed to a progress label. */
     suspend fun showAnswer(text: String) {}
 
-    /** Brief local notice shown over the target app when a session stops unexpectedly. */
-    suspend fun showStopReason(reason: String) {}
+    /** A remote hangup is informational. Failures stay visible until dismissed. */
+    suspend fun showStopReason(
+        reason: String,
+        isError: Boolean,
+    ) {}
 
     /** Optional visual touch feedback on the click-through layer. */
     suspend fun showInput(visual: InputVisual) {}
