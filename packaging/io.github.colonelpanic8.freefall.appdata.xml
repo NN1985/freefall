@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.20.3" date="2026-12-28">
+      <description>
+        <p>Voice, control bar and interactive sessions now stay connected when Skydive finishes a request.</p>
+      </description>
+    </release>
     <release version="0.20.2" date="2026-12-28">
       <description>
         <p>The usage display now warns when a Plus trial has reached its limit. On Android, a session continues when text can't be typed.</p>
