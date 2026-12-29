@@ -5252,7 +5252,7 @@ exec "$CAT" tile.jpg
 
     #[tokio::test]
     async fn ios_text_view_reports_command_results_and_forwards_replies() -> Result<()> {
-        let opts = Options::parse_from(["freefall", "--mode", "ios", "--ios-view", "text"]);
+        let opts = crate::backend::mock_ios_options(&["--ios-view", "text"]).await;
         let trace = Trace::default();
         let mut backend = Backend::open(&opts).await?;
         let (observer_tx, mut observer_rx) = mpsc::unbounded_channel();
