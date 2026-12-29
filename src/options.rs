@@ -644,6 +644,16 @@ impl Options {
         }
     }
 
+    /// Whether the user can give another request after Skydive finishes one.
+    /// Planner sessions still end, since `computer.stop` pauses the planner.
+    pub(crate) fn accepts_follow_ups(&self) -> bool {
+        // The microphone is on by default and in saved settings, so with a prompt
+        // it only counts when requested for this run.
+        let mic = self.mic()
+            && (self.prompt().trim().is_empty() || self.mic || self.session_mic == Some(true));
+        !self.planner_enabled() && (mic || self.bar || self.interactive || self.ui)
+    }
+
     pub fn set_mic(&mut self, enabled: bool) {
         self.session_mic = Some(enabled);
     }
@@ -1623,6 +1633,24 @@ mod tests {
         let mut opts = Options::parse_from(["freefall", "--mode", "linux"]);
         opts.loaded_config.mic = Some(false);
         assert!(!opts.mic());
+    }
+
+    #[test]
+    fn prompt_runs_stay_open_only_for_a_microphone_requested_for_this_run() {
+        let saved_mic = |args: &[&str]| {
+            let mut opts = Options::parse_from([&["freefall", "--mode", "linux"], args].concat());
+            opts.loaded_config.mic = Some(true);
+            assert!(opts.mic());
+            opts
+        };
+        assert!(saved_mic(&[]).accepts_follow_ups());
+        assert!(!saved_mic(&["--prompt", "x"]).accepts_follow_ups());
+        assert!(saved_mic(&["--prompt", "x", "--mic"]).accepts_follow_ups());
+
+        // Headless wake-word sessions turn the microphone on themselves.
+        let mut wake = saved_mic(&["--prompt", "x"]);
+        wake.set_mic(true);
+        assert!(wake.accepts_follow_ups());
     }
 
     #[test]

@@ -1439,7 +1439,14 @@ impl Session<'_> {
                         if working {
                             self.set_working(true);
                         }
-                        stop |= matches!(kind, "computer.stop" | "computer.hangup");
+                        // `stop` finishes a request, `hangup` ends the session.
+                        let finished = kind == "computer.stop";
+                        stop |= kind == "computer.hangup"
+                            || finished && !self.opts.accepts_follow_ups();
+                        if finished && !stop {
+                            // Ending a session releases anything still held.
+                            backend.release_inputs().await?;
+                        }
                         let reply = ink::is_reply(cmd);
                         let planner_reply =
                             self.planner.is_some() && planner_reply_text(cmd).is_some();
@@ -2235,6 +2242,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_keeps_sessions_open_only_when_the_user_can_follow_up() -> Result<()> {
+        for (args, first, stays_open) in [
+            (&["--mic"][..], "computer.stop", true),
+            (&["--bar", "--no-mic"], "computer.stop", true),
+            (&["--interactive", "--no-mic"], "computer.stop", true),
+            (&["--ui", "--no-mic"], "computer.stop", true),
+            (&["--prompt", "x", "--mic"], "computer.stop", true),
+            (&["--prompt", "x"], "computer.stop", false),
+            (&["--prompt", "x", "--no-mic"], "computer.stop", false),
+            (&["--interactive", "--planner"], "computer.stop", false),
+            (&["--mic"], "computer.hangup", false),
+            (&["--bar", "--no-mic"], "computer.hangup", false),
+        ] {
+            let opts = Options::parse_from([&["freefall"], args].concat());
+            let trace = Trace::default();
+            let mut backend = Backend::open(&opts).await?;
+            backend.use_desktop_input_for_tests();
+            backend
+                .execute(&json!({"type":"computer.hold","character":"w"}))
+                .await?;
+            assert!(backend.has_holds());
+            let (session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+            session.freshness.record_delivery(0);
+            let (tx, rx) = mpsc::channel(2);
+            for (seq, kind) in [(1, first), (2, "computer.wait")] {
+                tx.send(Command::RemoteBatch {
+                    received: Instant::now(),
+                    actions: ActionState::default(),
+                    directive: None,
+                    seq,
+                    ingress: Some(0),
+                    event: json!({"type":"computer.commands","updates":[
+                        {"op":"ready","command_id":kind,"command":{"type":kind,"ms":1}}
+                    ]}),
+                })
+                .await?;
+            }
+            drop(tx);
+            session.commands(&mut backend, rx, false).await?;
+            let mut acknowledged = Vec::new();
+            while let Ok(packet) = peer.outgoing.try_recv() {
+                if let Packet::Json(msg) = packet
+                    && msg["event"]["type"] == "computer.command.results"
+                {
+                    let result = &msg["event"]["results"][0];
+                    assert_eq!(result["status"], "succeeded", "{args:?}");
+                    acknowledged.push(result["command_id"].as_str().unwrap().to_owned());
+                }
+            }
+            let mut expected = vec![first];
+            if stays_open {
+                expected.push("computer.wait");
+                assert!(!backend.has_holds(), "{args:?} left input held");
+            }
+            assert_eq!(acknowledged, expected, "{args:?} after {first}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn terminal_toggles_overlay_locally_with_or_without_a_renderer() -> Result<()> {
         use crate::renderer::Request;
         let opts = Options::parse_from(["freefall", "--interactive"]);
@@ -2348,7 +2415,6 @@ mod tests {
                     "[DISCONNECTED] Session closed (idle_timeout)",
                     "[DISCONNECTED] Session closed",
                     "[DISCONNECTED] Session closed (server_error)",
-                    "[DISCONNECTED] Remote hangup",
                     "[DISCONNECTED] Remote hangup",
                     "[DISCONNECTED] Remote hangup",
                 ],
