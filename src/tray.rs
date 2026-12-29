@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use tokio::runtime::Handle;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 use crate::brand;
 use crate::session::ConnectionState;
 
@@ -125,20 +125,74 @@ pub(crate) fn rgba_to_argb32(rgba: &[u8]) -> Vec<u8> {
     argb
 }
 
-/// Decode `brand::ICON` into crisp ARGB32 pixmaps suitable for SNI tray hosts.
+/// Icon variants. A session swaps the plain mark for a solid tile, since a small
+/// badge disappears at tray sizes.
+#[cfg(any(target_os = "linux", windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrayIcon {
+    Idle,
+    Connecting,
+    Live,
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+impl TrayIcon {
+    pub(crate) const ALL: [Self; 3] = [Self::Idle, Self::Connecting, Self::Live];
+
+    pub(crate) fn for_connection(connection: ConnectionState) -> Self {
+        match connection {
+            ConnectionState::Disconnected | ConnectionState::Demo => Self::Idle,
+            ConnectionState::Connecting => Self::Connecting,
+            ConnectionState::Connected => Self::Live,
+        }
+    }
+
+    fn tile(self) -> Option<[u8; 3]> {
+        match self {
+            Self::Idle => None,
+            Self::Connecting => Some([0xd9, 0x77, 0x06]),
+            Self::Live => Some([0x16, 0xa3, 0x4a]),
+        }
+    }
+
+    pub(crate) fn render(self, size: u32) -> Option<image::RgbaImage> {
+        let mark = image::load_from_memory(brand::ICON).ok()?;
+        let resize = |size| {
+            mark.resize_exact(size, size, image::imageops::FilterType::Lanczos3)
+                .into_rgba8()
+        };
+        let Some(tile) = self.tile() else {
+            return Some(resize(size));
+        };
+        let glyph = resize(size * 13 / 16);
+        let inset = (size - glyph.width()) / 2;
+        let half = size as f32 / 2.0;
+        let radius = size as f32 * 0.24;
+        Some(image::RgbaImage::from_fn(size, size, |x, y| {
+            let corner = |v: u32| ((v as f32 + 0.5 - half).abs() - (half - radius)).max(0.0);
+            let coverage = (radius - corner(x).hypot(corner(y)) + 0.5).clamp(0.0, 1.0);
+            let white = x
+                .checked_sub(inset)
+                .zip(y.checked_sub(inset))
+                .and_then(|(x, y)| glyph.get_pixel_checked(x, y))
+                .map_or(0.0, |p| f32::from(p[3]) / 255.0);
+            let [r, g, b] = tile.map(|c| {
+                let c = f32::from(c);
+                (c + (255.0 - c) * white).round() as u8
+            });
+            image::Rgba([r, g, b, (coverage * 255.0).round() as u8])
+        }))
+    }
+}
+
+/// Render an icon into the ARGB32 pixmaps that SNI tray hosts expect.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn decode_brand_argb_icons() -> Vec<(i32, i32, Vec<u8>)> {
-    let Ok(img) = image::load_from_memory(brand::ICON) else {
-        return Vec::new();
-    };
+pub(crate) fn argb_pixmaps(icon: TrayIcon) -> Vec<(i32, i32, Vec<u8>)> {
     [32u32, 64u32]
         .into_iter()
-        .map(|size| {
-            let resized = img
-                .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
-                .into_rgba8();
-            let argb = rgba_to_argb32(resized.as_raw());
-            (size as i32, size as i32, argb)
+        .filter_map(|size| {
+            let rgba = icon.render(size)?;
+            Some((size as i32, size as i32, rgba_to_argb32(rgba.as_raw())))
         })
         .collect()
 }
@@ -258,13 +312,14 @@ mod linux_impl {
     use zbus::MessageStream;
 
     use super::{
-        TrayCommand, TrayState, decode_brand_argb_icons, session_label, tooltip_text, update_label,
+        TrayCommand, TrayIcon, TrayState, argb_pixmaps, session_label, tooltip_text, update_label,
         visibility_label, wake_label,
     };
 
     struct LinuxTrayItem {
         state: TrayState,
-        icons: Vec<Icon>,
+        /// Indexed by `TrayIcon`.
+        icons: [Vec<Icon>; 3],
         on_command: Arc<dyn Fn(TrayCommand) + Send + Sync>,
     }
 
@@ -286,7 +341,7 @@ mod linux_impl {
         }
 
         fn icon_pixmap(&self) -> Vec<Icon> {
-            self.icons.clone()
+            self.icons[TrayIcon::for_connection(self.state.connection) as usize].clone()
         }
 
         fn tool_tip(&self) -> ToolTip {
@@ -374,7 +429,7 @@ mod linux_impl {
     pub(super) fn menu_has_wake_item(state: TrayState) -> bool {
         let item = LinuxTrayItem {
             state,
-            icons: Vec::new(),
+            icons: Default::default(),
             on_command: Arc::new(|_| {}),
         };
         item.menu()
@@ -441,14 +496,16 @@ mod linux_impl {
             initial: TrayState,
             on_command: Arc<dyn Fn(TrayCommand) + Send + Sync>,
         ) -> Self {
-            let icons = decode_brand_argb_icons()
-                .into_iter()
-                .map(|(width, height, data)| Icon {
-                    width,
-                    height,
-                    data,
-                })
-                .collect();
+            let icons = TrayIcon::ALL.map(|icon| {
+                argb_pixmaps(icon)
+                    .into_iter()
+                    .map(|(width, height, data)| Icon {
+                        width,
+                        height,
+                        data,
+                    })
+                    .collect()
+            });
 
             let online = Arc::new(AtomicBool::new(false));
             let shutdown_requested = Arc::new(AtomicBool::new(false));
@@ -556,8 +613,8 @@ mod windows_impl {
         Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-        DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
+        AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+        DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
         GetSystemMetrics, GetWindowLongPtrW, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
         LoadIconW, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
         PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
@@ -567,8 +624,8 @@ mod windows_impl {
     };
 
     use super::{
-        TrayCommand, TrayState, session_label, tooltip_text, update_label, visibility_label,
-        wake_label,
+        TrayCommand, TrayIcon, TrayState, session_label, tooltip_text, update_label,
+        visibility_label, wake_label,
     };
 
     const TRAY_ICON_ID: u32 = 1;
@@ -592,8 +649,7 @@ mod windows_impl {
     struct WinTrayContext {
         state: Arc<Mutex<TrayState>>,
         on_command: Arc<dyn Fn(TrayCommand) + Send + Sync>,
-        hicon: HICON,
-        owns_icon: bool,
+        icons: TrayIcons,
         taskbar_created_msg: u32,
         icon_added: bool,
     }
@@ -673,24 +729,86 @@ mod windows_impl {
         nid
     }
 
-    fn load_tray_icon(hinstance: *mut core::ffi::c_void) -> (HICON, bool) {
-        unsafe {
-            let cx = GetSystemMetrics(SM_CXSMICON).max(16);
-            let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+    /// Indexed by `TrayIcon`; `owned` lists the handles to destroy.
+    struct TrayIcons {
+        handles: [HICON; 3],
+        owned: Vec<HICON>,
+    }
+
+    impl TrayIcons {
+        fn load(hinstance: *mut core::ffi::c_void) -> Self {
+            let (cx, cy) = unsafe {
+                (
+                    GetSystemMetrics(SM_CXSMICON).max(16),
+                    GetSystemMetrics(SM_CYSMICON).max(16),
+                )
+            };
+            let mut owned = Vec::new();
             // Resource ID 1 is embedded by build.rs from packaging/freefall.rc (MAKEINTRESOURCEW(1)).
-            let icon = LoadImageW(
-                hinstance,
-                std::ptr::without_provenance(1),
-                IMAGE_ICON,
-                cx,
-                cy,
-                LR_DEFAULTCOLOR,
-            );
-            if !icon.is_null() {
-                return (icon as HICON, true);
+            let mut idle = unsafe {
+                LoadImageW(
+                    hinstance,
+                    std::ptr::without_provenance(1),
+                    IMAGE_ICON,
+                    cx,
+                    cy,
+                    LR_DEFAULTCOLOR,
+                )
+            } as HICON;
+            if idle.is_null() {
+                idle = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+            } else {
+                owned.push(idle);
             }
-            (LoadIconW(null_mut(), IDI_APPLICATION), false)
+            let handles = TrayIcon::ALL.map(|icon| {
+                if icon == TrayIcon::Idle {
+                    return idle;
+                }
+                match create_icon(hinstance, icon, cx as u32) {
+                    Some(handle) => {
+                        owned.push(handle);
+                        handle
+                    }
+                    None => idle,
+                }
+            });
+            Self { handles, owned }
         }
+
+        fn get(&self, state: TrayState) -> HICON {
+            self.handles[TrayIcon::for_connection(state.connection) as usize]
+        }
+    }
+
+    impl Drop for TrayIcons {
+        fn drop(&mut self) {
+            for &icon in &self.owned {
+                unsafe {
+                    let _ = DestroyIcon(icon);
+                }
+            }
+        }
+    }
+
+    fn create_icon(hinstance: *mut core::ffi::c_void, icon: TrayIcon, size: u32) -> Option<HICON> {
+        let mut pixels = icon.render(size)?.into_raw();
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        // The alpha channel sets transparency, so the word-aligned 1-bpp AND mask stays clear.
+        let mask = vec![0u8; (size.div_ceil(16) * 2 * size) as usize];
+        let handle = unsafe {
+            CreateIcon(
+                hinstance,
+                size as i32,
+                size as i32,
+                1,
+                32,
+                mask.as_ptr(),
+                pixels.as_ptr(),
+            )
+        };
+        (!handle.is_null()).then_some(handle)
     }
 
     fn run_tray_thread(
@@ -734,18 +852,15 @@ mod windows_impl {
                 return;
             }
 
-            let (hicon, owns_icon) = load_tray_icon(hinstance);
+            let icons = TrayIcons::load(hinstance);
             let taskbar_created = to_wide("TaskbarCreated");
             let taskbar_created_msg = RegisterWindowMessageW(taskbar_created.as_ptr());
 
             let initial_state = *state.lock().unwrap();
             let tip = tooltip_text(initial_state);
-            let nid = build_notify_icon_data(hwnd, hicon, &tip);
+            let nid = build_notify_icon_data(hwnd, icons.get(initial_state), &tip);
             let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
             if !added {
-                if owns_icon && !hicon.is_null() {
-                    let _ = DestroyIcon(hicon);
-                }
                 let _ = DestroyWindow(hwnd);
                 let _ = ready_tx.send(None);
                 return;
@@ -754,8 +869,7 @@ mod windows_impl {
             let mut ctx = Box::new(WinTrayContext {
                 state,
                 on_command,
-                hicon,
-                owns_icon,
+                icons,
                 taskbar_created_msg,
                 icon_added: true,
             });
@@ -775,13 +889,9 @@ mod windows_impl {
 
             // Clean up any remaining icon/resources after the message loop ends.
             if ctx.icon_added {
-                let nid = build_notify_icon_data(hwnd, ctx.hicon, "");
+                let nid = build_notify_icon_data(hwnd, null_mut(), "");
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                 ctx.icon_added = false;
-            }
-            if ctx.owns_icon && !ctx.hicon.is_null() {
-                let _ = DestroyIcon(ctx.hicon);
-                ctx.hicon = null_mut();
             }
         }
     }
@@ -862,7 +972,7 @@ mod windows_impl {
             if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
                 let state = *ctx.state.lock().unwrap();
                 let tip = tooltip_text(state);
-                let nid = build_notify_icon_data(hwnd, ctx.hicon, &tip);
+                let nid = build_notify_icon_data(hwnd, ctx.icons.get(state), &tip);
                 ctx.icon_added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 };
                 return 0;
             }
@@ -884,7 +994,7 @@ mod windows_impl {
                     if ctx.icon_added {
                         let state = *ctx.state.lock().unwrap();
                         let tip = tooltip_text(state);
-                        let nid = build_notify_icon_data(hwnd, ctx.hicon, &tip);
+                        let nid = build_notify_icon_data(hwnd, ctx.icons.get(state), &tip);
                         unsafe {
                             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
                         }
@@ -893,7 +1003,7 @@ mod windows_impl {
                 }
                 WM_TRAY_SHUTDOWN => {
                     if ctx.icon_added {
-                        let nid = build_notify_icon_data(hwnd, ctx.hicon, "");
+                        let nid = build_notify_icon_data(hwnd, null_mut(), "");
                         unsafe {
                             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                         }
@@ -906,7 +1016,7 @@ mod windows_impl {
                 }
                 WM_DESTROY => {
                     if ctx.icon_added {
-                        let nid = build_notify_icon_data(hwnd, ctx.hicon, "");
+                        let nid = build_notify_icon_data(hwnd, null_mut(), "");
                         unsafe {
                             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                         }
@@ -992,15 +1102,30 @@ mod tests {
     }
 
     #[test]
-    fn brand_icon_decodes_into_argb_pixmaps() {
-        let icons = decode_brand_argb_icons();
-        assert_eq!(icons.len(), 2);
-        assert_eq!(icons[0].0, 32);
-        assert_eq!(icons[0].1, 32);
-        assert_eq!(icons[0].2.len(), 32 * 32 * 4);
-        assert_eq!(icons[1].0, 64);
-        assert_eq!(icons[1].1, 64);
-        assert_eq!(icons[1].2.len(), 64 * 64 * 4);
+    fn session_state_changes_the_tray_icon() {
+        let opaque = |icon| {
+            let pixmaps = argb_pixmaps(icon);
+            assert_eq!(
+                pixmaps.iter().map(|p| (p.0, p.1)).collect::<Vec<_>>(),
+                [(32, 32), (64, 64)]
+            );
+            let (_, _, argb) = &pixmaps[0];
+            assert_eq!(argb.len(), 32 * 32 * 4);
+            // Transparent corners, and a tile edge that the plain mark lacks.
+            assert_eq!(argb[0], 0);
+            let edge = &argb[16 * 4..][..4];
+            (edge[0] == 255).then(|| [edge[1], edge[2], edge[3]])
+        };
+        let icon = TrayIcon::for_connection;
+        assert_eq!(opaque(icon(ConnectionState::Disconnected)), None);
+        assert_eq!(
+            opaque(icon(ConnectionState::Connecting)),
+            Some([0xd9, 0x77, 0x06])
+        );
+        assert_eq!(
+            opaque(icon(ConnectionState::Connected)),
+            Some([0x16, 0xa3, 0x4a])
+        );
     }
 
     #[test]
