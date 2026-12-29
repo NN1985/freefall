@@ -437,6 +437,7 @@ class FreefallController(
                     val result =
                         agent.run(cleanPrompt) { progress ->
                             if (owns(attempt)) {
+                                session.onPhaseChanged(progress.phase)
                                 val starting = progress.phase == SessionPhase.CONNECTING
                                 if (starting && mutableSession.value.lifecycle == SessionLifecycle.RUNNING) {
                                     budget.restart()
@@ -683,6 +684,7 @@ class FreefallController(
                 state.phase == SessionPhase.ACTING -> "Acting · $suffix"
                 state.micIssue != null -> "Microphone unavailable · $suffix"
                 state.phase == SessionPhase.THINKING -> "Thinking · $suffix"
+                state.phase.notice != null -> "${state.phase.notice} · $suffix"
                 state.micMuted -> "Mic off · $suffix"
                 else -> "Listening · $suffix"
             }
@@ -692,7 +694,7 @@ class FreefallController(
                     state.micIssue
                 }
 
-                state.phase == SessionPhase.CONNECTING -> {
+                state.phase == SessionPhase.CONNECTING || state.phase == SessionPhase.SERVICE_ERROR -> {
                     state.statusLine
                 }
 

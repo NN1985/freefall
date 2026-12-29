@@ -10,6 +10,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -19,6 +20,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -26,6 +28,7 @@ class SkydiveAgentTest {
     private val peer = FakePeer()
     private val agent = SkydiveAgent(peer, nanoTime = { peer.uptimeMillis * 1_000_000 })
     private val tap = ready("tap", """"type":"computer.click","button":"left"""")
+    private val stop = ready("stop", """"type":"computer.stop"""")
     private val done = ready("done", """"type":"computer.hangup"""")
 
     @Test
@@ -151,13 +154,125 @@ class SkydiveAgentTest {
         }
 
     @Test
+    fun `stop reports one finished turn and waits for an explicit follow-up on the same peer`() =
+        runTest {
+            val updates = mutableListOf<SessionProgress>()
+            peer.batch(ready("reply", """"type":"computer.ink","tool":"text1","text":"Half time","points":["40,90"]"""))
+            peer.batch(ready("hold", """"type":"computer.hold","key":"shift""""), stop)
+            peer.batch(stop)
+            peer.batch(ready("idle", """"type":"computer.sleep","ms":250"""))
+            val result = async { agent.run("Watch the match") { updates += it } }
+            advanceUntilIdle()
+
+            assertFalse(result.isCompleted)
+            assertTrue(peer.stopReasons.isEmpty())
+            assertEquals(1, updates.count { it.phase == SessionPhase.TURN_ENDED })
+            assertEquals(SessionPhase.TURN_ENDED, updates.last().phase)
+            assertEquals("Half time", updates.last().latestReply)
+            assertTrue(updates.last().statusLine.contains("follow-up"))
+            assertTrue(peer.sent.all { it.str("type") == "computer.command.results" })
+            val held = peer.sent[1].getValue("held_modifiers").jsonArray
+            assertTrue(held.isEmpty())
+            assertEquals(List(5) { "succeeded" }, peer.statuses())
+
+            agent.sendFollowUp("Continue")
+            runCurrent()
+            assertEquals(SessionPhase.THINKING, updates.last().phase)
+            val request = peer.sent.single { it.str("type") == "input.text.append" }
+            peer.event("""{"type":"input.accepted","client_event_id":${request["event_id"]}}""")
+            peer.batch(tap)
+            runCurrent()
+            assertEquals(SessionPhase.LISTENING, updates.last().phase)
+            assertEquals(1, peer.inputs.size)
+            assertEquals(0, peer.reconnections)
+            peer.batch(done)
+            val ended = result.await()
+            assertEquals(SessionOutcome.COMPLETED, ended.outcome)
+            assertEquals(listOf(ended.summary), peer.stopReasons)
+            assertEquals(listOf(false), peer.stopErrors)
+        }
+
+    @Test
+    fun `a paused screen blocks input but does not hide a turn ending or a hangup`() =
+        runTest {
+            peer.visibleSinceMillis = null
+            peer.pausedByUser = true
+            val updates = mutableListOf<SessionProgress>()
+            peer.batch(tap, stop)
+            peer.batch(done)
+            val result = agent.run("Tap") { updates += it }
+            assertEquals(SessionOutcome.COMPLETED, result.outcome)
+            assertTrue(peer.inputs.isEmpty())
+            assertEquals(listOf("failed", "succeeded", "succeeded"), peer.statuses())
+            assertEquals(SessionPhase.TURN_ENDED, updates.last().phase)
+        }
+
+    @Test
+    fun `connection loss ends the session and shows one actionable notice`() =
+        runTest {
+            peer.batch(tap)
+            peer.events.close(SkydiveDisconnected())
+            val result = agent.run("Tap") {}
+            assertEquals(SessionOutcome.FAILED, result.outcome)
+            assertTrue(result.summary.contains("new session"))
+            assertTrue(result.summary.contains("Earlier inputs"))
+            assertEquals(listOf(result.summary), peer.stopReasons)
+            assertEquals(listOf(true), peer.stopErrors)
+            assertTrue(peer.closed)
+        }
+
+    @Test
+    fun `server timeouts and limits are distinguished from a clean close`() =
+        runTest {
+            val reasons =
+                listOf("idle_timeout", "session_timeout", "action_limit", "rate_limit_exceeded", "error", "server_error", "hangup")
+            for (reason in reasons) {
+                val remote = FakePeer()
+                remote.event("""{"type":"session.closed","reason":"$reason"}""")
+                val ended = SkydiveAgent(remote).run("Watch the match") {}
+                val failure = reason != "hangup"
+                assertEquals(reason, if (failure) SessionOutcome.FAILED else SessionOutcome.COMPLETED, ended.outcome)
+                assertTrue(reason, ended.summary.contains(if (reason == "idle_timeout") "idle" else reason))
+                assertEquals(reason, listOf(ended.summary), remote.stopReasons)
+                assertEquals(reason, listOf(failure), remote.stopErrors)
+            }
+        }
+
+    @Test
+    fun `session notices omit untrusted free form close reasons`() =
+        runTest {
+            peer.event("""{"type":"session.closed","reason":"sensitive text from screen"}""")
+            val result = agent.run("Watch the match") {}
+            assertFalse(result.summary.contains("sensitive"))
+            assertEquals(listOf(result.summary), peer.stopReasons)
+        }
+
+    @Test
+    fun `a failed final acknowledgment preserves the reason screen control stopped`() =
+        runTest {
+            peer.execute = { throw SkydiveFailure(ShizukuControlHost.SERVER_STOPPED) }
+            peer.canSend = false
+            peer.batch(tap)
+            val result = agent.run("Tap") {}
+            assertEquals(SessionOutcome.FAILED, result.outcome)
+            assertEquals(ShizukuControlHost.SERVER_STOPPED, result.summary)
+            assertEquals(listOf(result.summary), peer.stopReasons)
+        }
+
+    @Test
     fun `a service error ends the session only while a message is unconfirmed`() =
         runTest {
             val error = """{"type":"error","error":{"code":"invalid_event"}}"""
+            val updates = mutableListOf<SessionProgress>()
             peer.event(error)
-            peer.batch(tap)
-            val result = async { agent.run("One task") {} }
+            val result = async { agent.run("One task") { updates += it } }
             runCurrent()
+            assertEquals(SessionPhase.SERVICE_ERROR, updates.last().phase)
+            assertTrue(updates.last().statusLine.contains("invalid_event"))
+            assertTrue(peer.stopReasons.isEmpty())
+            peer.batch(tap)
+            runCurrent()
+            assertEquals(SessionPhase.LISTENING, updates.last().phase)
             assertEquals(listOf("succeeded"), peer.statuses())
             assertFalse(result.isCompleted)
             agent.sendFollowUp("Use the bottom option")
@@ -165,6 +280,7 @@ class SkydiveAgentTest {
             peer.event(error)
             assertEquals(SessionOutcome.FAILED, result.await().outcome)
             assertTrue(result.await().summary.contains("invalid_event"))
+            assertEquals(listOf(result.await().summary), peer.stopReasons)
         }
 
     @Test
@@ -183,6 +299,7 @@ class SkydiveAgentTest {
             val ended = result.await()
             assertEquals(SessionOutcome.COMPLETED, ended.outcome)
             assertTrue(peer.closed)
+            assertTrue(peer.stopReasons.isEmpty())
             assertEquals(1, agent.effects)
             assertEquals(1, peer.inputs.size)
         }
@@ -273,10 +390,11 @@ class SkydiveAgentTest {
     @Test
     fun `interrupt while previewing an input prevents dispatch and drops late acknowledgments`() =
         runTest {
-            val phases = mutableListOf<SessionPhase>()
+            val updates = mutableListOf<SessionProgress>()
             peer.onShowInput = { awaitCancellation() }
+            peer.event("""{"type":"computer.label.updated","text":"Previous task"}""")
             peer.batch(tap)
-            val result = async { agent.run("Tap") { phases += it.phase } }
+            val result = async { agent.run("Tap") { updates += it } }
             runCurrent()
             assertEquals(1, peer.visuals.size)
             val old = peer.events
@@ -285,9 +403,12 @@ class SkydiveAgentTest {
             old.trySend("""{"type":"input.accepted","client_event_id":"late"}""")
             old.trySend("""{"type":"computer.label.updated","text":"Stale reply"}""")
             runCurrent()
-            assertEquals(SessionPhase.LISTENING, phases.last())
+            assertEquals(SessionPhase.NEW_CONVERSATION, updates.last().phase)
+            assertTrue(updates.last().statusLine.contains("Repeat"))
+            assertNull(updates.last().latestReply)
+            assertTrue(peer.sent.isEmpty())
             assertTrue(peer.inputs.isEmpty())
-            assertTrue(peer.replies.isEmpty())
+            assertEquals(listOf("Previous task"), peer.replies)
             peer.batch(done)
             assertEquals(SessionOutcome.COMPLETED, result.await().outcome)
         }
@@ -516,9 +637,14 @@ class SkydiveAgentTest {
         val labels = mutableListOf<String?>()
         val replies = mutableListOf<String?>()
         val stopReasons = mutableListOf<String>()
+        val stopErrors = mutableListOf<Boolean>()
 
-        override suspend fun showStopReason(reason: String) {
+        override suspend fun showStopReason(
+            reason: String,
+            isError: Boolean,
+        ) {
             stopReasons += reason
+            stopErrors += isError
         }
 
         override suspend fun showLabel(text: String?) {
@@ -556,7 +682,9 @@ class SkydiveAgentTest {
 
         override suspend fun stream(): Nothing = onStream()
 
-        override fun send(event: String) = sent.add(Json.parseToJsonElement(event).jsonObject)
+        var canSend = true
+
+        override fun send(event: String) = canSend && sent.add(Json.parseToJsonElement(event).jsonObject)
 
         override fun moveCursor(
             x: Int,

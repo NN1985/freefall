@@ -68,12 +68,13 @@ internal enum class HudMode {
         style: OverlayRestMode,
         tone: HudTone,
         warning: Boolean,
+        reveal: Boolean = false,
     ): HudMode =
         when {
             this == CARD -> CARD
             style == OverlayRestMode.MINIMAL -> if (warning) PILL else BEAD
             this == BANNER -> PILL
-            this == BEAD && (tone == HudTone.ACTING || warning || style == OverlayRestMode.PILL) -> PILL
+            this == BEAD && (reveal || tone == HudTone.ACTING || warning || style == OverlayRestMode.PILL) -> PILL
             else -> this
         }
 }
@@ -195,6 +196,7 @@ internal class FreefallHudOverlay(
         micActive: Boolean,
         level: (() -> Float)?,
         hasWarning: Boolean = false,
+        reveal: Boolean = false,
         lastAction: String? = this.lastActionText,
         detail: ScreenDetail? = null,
     ): Boolean {
@@ -215,7 +217,7 @@ internal class FreefallHudOverlay(
             }
             if (!open()) return false
         }
-        mode = mode.forStatus(settings().restMode, tone, hasWarning)
+        mode = mode.forStatus(settings().restMode, tone, hasWarning, reveal)
         if (mode == HudMode.CARD && cardPage == HudCardPage.CONTROLS && !warningChanged) return true
         render()
         if (mode != HudMode.CARD) scheduleAutoCollapse()

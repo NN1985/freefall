@@ -18,6 +18,13 @@ class HudModeTest {
     }
 
     @Test
+    fun `a turn notice reveals a resting bead unless the user chose minimal`() {
+        val bead = HudMode.BEAD
+        assertEquals(HudMode.PILL, bead.forStatus(OverlayRestMode.BEAD, HudTone.LISTENING, warning = false, reveal = true))
+        assertEquals(bead, bead.forStatus(OverlayRestMode.MINIMAL, HudTone.LISTENING, warning = false, reveal = true))
+    }
+
+    @Test
     fun `updates leave an open card alone and ordinary beads still expand on input`() {
         assertEquals(HudMode.CARD, HudMode.CARD.forStatus(OverlayRestMode.MINIMAL, HudTone.ACTING, warning = false))
         assertEquals(HudMode.PILL, HudMode.BEAD.forStatus(OverlayRestMode.BEAD, HudTone.ACTING, warning = false))

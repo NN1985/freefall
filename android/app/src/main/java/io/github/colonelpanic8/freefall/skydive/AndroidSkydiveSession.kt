@@ -120,6 +120,7 @@ internal class AndroidSkydiveSession(
     @Volatile private var connecting = true
     private var announceListening = false
     private var serviceLabel: String? = null
+    private var agentPhase = SessionPhase.CONNECTING
     private var lastActionLabel: String? = null
     private var activeTone = HudTone.LISTENING
     private val screenLevel = MicrophoneLevel()
@@ -597,16 +598,26 @@ internal class AndroidSkydiveSession(
         ).also { hudOverlay = it }
     }
 
+    fun onPhaseChanged(phase: SessionPhase) {
+        val previous = agentPhase
+        agentPhase = phase
+        if (previous.notice == phase.notice) return
+        if (phase.notice != null) serviceLabel = null
+        if (hudOverlay != null) updateHud(reveal = phase.notice != null)
+    }
+
     private fun updateHud(
         listening: Boolean = microphoneProblem == null,
         tone: HudTone = if (streamProblem != null || !listening) HudTone.MUTED_OR_WARN else activeTone,
         statusOverride: String? = null,
+        reveal: Boolean = false,
     ): Boolean {
         if (Build.VERSION.SDK_INT < 26) return false
         val hud = ensureHudOverlay() ?: return false
         val status =
             statusOverride
                 ?: streamProblem
+                ?: agentPhase.notice
                 ?: serviceLabel
                 ?: if (listening) "Listening" else "Mic off"
         return hud.show(
@@ -614,7 +625,8 @@ internal class AndroidSkydiveSession(
             tone = tone,
             micActive = listening,
             level = level.takeIf { listening },
-            hasWarning = streamProblem != null,
+            hasWarning = streamProblem != null || agentPhase == SessionPhase.SERVICE_ERROR,
+            reveal = reveal,
             lastAction = lastActionLabel,
             detail = detail,
         )
@@ -641,10 +653,14 @@ internal class AndroidSkydiveSession(
 
     override suspend fun showAnswer(text: String) = route.answer(text)
 
-    override suspend fun showStopReason(reason: String) {
+    override suspend fun showStopReason(
+        reason: String,
+        isError: Boolean,
+    ) {
         withContext(Dispatchers.Main.immediate) {
-            speakIfEnabled(reason)
+            if (isError) speakIfEnabled(reason)
             if (backgroundSince.value == null) return@withContext
+            if (!isError && hudOverlay == null) return@withContext
             if (Build.VERSION.SDK_INT >= 26 && overlayPermissionGranted(app)) {
                 inkOverlay?.close()
                 inkOverlay = null
@@ -656,7 +672,7 @@ internal class AndroidSkydiveSession(
                         loadPosition = settings::loadHudPosition,
                         savePosition = settings::saveHudPosition,
                     ).also { hudOverlay = it }
-                keepBannerOnClose = hud.showStopBanner("Freefall stopped", reason, isError = true)
+                keepBannerOnClose = hud.showStopBanner(if (isError) "Freefall stopped" else "Session ended", reason, isError)
             } else {
                 Toast.makeText(app, reason, Toast.LENGTH_LONG).show()
             }
