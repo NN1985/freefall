@@ -2,7 +2,7 @@
 
 All notable changes to Freefall are documented in this file.
 
-## [Unreleased]
+## [0.24.2]
 
 ### Changed
 - Android: the voice assistant card is smaller, sits in the bottom corner on unfolded phones and tablets, and no longer dims the screen. It matches the floating controls, and the orange dot in the logo shows whether Freefall is listening, busy or muted. When opened with the assistant gesture, you can keep using the app behind it. Tap **Hide** to dismiss it.
