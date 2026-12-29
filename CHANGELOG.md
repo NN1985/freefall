@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- On Linux and Windows, a "Blocked" safety notice no longer stays up with no way to close it. Click **×** beside it in the bar, or on the notice itself on Wayland compositors with layer-shell. Your drawings are kept.
+
 ## [0.24.0]
 
 ### Added

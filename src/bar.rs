@@ -636,6 +636,7 @@ pub enum BarAction {
         overlay: bool,
     },
     ClearOverlay,
+    DismissStatus,
     RunDiagnostics,
     RefreshUsage(uuid::Uuid),
     StartSignIn(SignInMethod),
@@ -1920,6 +1921,23 @@ impl BarState {
             }
         }
         BarAction::ApplyConfig(Box::new(cfg.clone()))
+    }
+
+    /// Close an error in the status row, and the matching notice on the overlay.
+    fn dismiss_error(&mut self) -> Option<BarAction> {
+        let connected = self.connection == ConnectionState::Connected;
+        self.status_line = if connected {
+            "Connected to Skydive".into()
+        } else if self.connection == ConnectionState::Disconnected
+            && self.wake_word
+            && self.wake_ready
+        {
+            self.wake_standby_status()
+        } else {
+            String::new()
+        };
+        self.status_tone = Tone::Info;
+        connected.then_some(BarAction::DismissStatus)
     }
 
     pub fn wake_standby_status(&self) -> String {
@@ -4691,6 +4709,11 @@ fn spawn_driver(
                             clear_preview(&mut preview).await;
                             emit_session(&events, &repaint, SessionEvent::Cleared);
                         }
+                        BarAction::DismissStatus => {
+                            if let Some(session) = &active {
+                                let _ = session.control.send(ControlCommand::DismissStatus).await;
+                            }
+                        }
                         BarAction::RefreshUsage(id) => {
                             while usage_checks.try_join_next().is_some() {}
                             let accounts = base_opts.accounts.clone();
@@ -5334,6 +5357,36 @@ impl BarApp {
                 && matches!(self.state.status_tone, Tone::Warning | Tone::Error))
     }
 
+    fn status_row(&mut self, ui: &mut egui::Ui, now: Instant) {
+        let Some(status) = self.status_text(now) else {
+            return;
+        };
+        if !matches!(self.state.status_tone, Tone::Error)
+            || self.state.double_escape.armed_at(now)
+            || self.state.pending_confirm.is_some()
+        {
+            Self::show_status(ui, status);
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let tint = self.palette.ghost_tint();
+                let close = button_raw(ui, "", tint, Lead::Cross, true, ButtonSpec::BADGE)
+                    .on_hover_text("Dismiss");
+                close
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Dismiss"));
+                if close.clicked()
+                    && let Some(action) = self.state.dismiss_error()
+                {
+                    self.dispatch(action);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    Self::show_status(ui, status);
+                });
+            });
+        });
+    }
+
     fn show_status(ui: &mut egui::Ui, text: RichText) {
         if text.is_empty() {
             return;
@@ -5729,10 +5782,8 @@ impl BarApp {
             {
                 Self::show_status(ui, status);
             }
-        } else if self.status_needs_attention(now)
-            && let Some(status) = self.status_text(now)
-        {
-            Self::show_status(ui, status);
+        } else if self.status_needs_attention(now) {
+            self.status_row(ui, now);
         }
         if self.state.pending_confirm.is_none() && !self.status_needs_attention(now) {
             self.state.usage.notice(ui, &p, now);
@@ -6741,9 +6792,7 @@ impl BarApp {
                 keycap(ui, &p, "Esc");
                 ui.add_space(4.0);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if let Some(status) = self.status_text(now) {
-                        Self::show_status(ui, status);
-                    }
+                    self.status_row(ui, now);
                     if self.state.webos_pair_state.is_busy()
                         && button(
                             ui,
@@ -14307,6 +14356,74 @@ mod tests {
                 !ctx.memory(|m| m.has_focus(id)),
                 "toggle click must not steal focus onto an unfocused prompt"
             );
+        }
+    }
+
+    #[test]
+    fn blocked_status_has_a_close_button_that_also_dismisses_the_overlay_notice() {
+        let blocked = || SessionEvent::Status {
+            text: format!("Blocked: {}", "a long explanation ".repeat(10)),
+            tone: Tone::Error,
+        };
+        // Quit draws the same cross in the header, above the status row.
+        let crosses = |out: &egui::FullOutput| {
+            let mut centers: Vec<Pos2> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::LineSegment { points, .. }
+                        if (points[1] - points[0] - Vec2::splat(7.0)).length() < 0.1 =>
+                    {
+                        Some(points[0].lerp(points[1], 0.5))
+                    }
+                    _ => None,
+                })
+                .collect();
+            centers.sort_by(|a, b| a.y.total_cmp(&b.y));
+            centers
+        };
+        let now = Instant::now();
+        for expanded in [false, true] {
+            for connected in [true, false] {
+                let ctx = egui::Context::default();
+                let opts = Options::parse_from(["freefall", "--bar"]);
+                let (mut app, mut actions) = test_bar_app(&ctx, opts);
+                configure_visuals(&ctx, &app.palette);
+                app.state.expanded = expanded;
+                app.state
+                    .apply_event(SessionEvent::State(ConnectionState::Connected));
+                app.state.apply_event(blocked());
+                if !connected {
+                    app.state
+                        .apply_event(SessionEvent::State(ConnectionState::Disconnected));
+                    assert!(app.state.status_line.starts_with("Blocked: "));
+                }
+                run_bar_frame(&ctx, &mut app, now, 0.0, vec![]);
+                let out = run_bar_frame(&ctx, &mut app, now, 0.05, vec![]);
+                let found = crosses(&out);
+                assert_eq!(found.len(), 2, "expanded {expanded}, connected {connected}");
+                while actions.try_recv().is_ok() {}
+                for (time, pressed) in [(0.1, true), (0.15, false)] {
+                    let events = vec![
+                        egui::Event::PointerMoved(found[1]),
+                        egui::Event::PointerButton {
+                            pos: found[1],
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ];
+                    run_bar_frame(&ctx, &mut app, now, time, events);
+                }
+                assert!(!app.state.status_line.contains("Blocked"));
+                assert!(matches!(app.state.status_tone, Tone::Info));
+                assert_eq!(
+                    actions.try_recv().ok(),
+                    connected.then_some(BarAction::DismissStatus)
+                );
+                let out = run_bar_frame(&ctx, &mut app, now, 0.2, vec![]);
+                assert_eq!(crosses(&out).len(), 1);
+            }
         }
     }
 

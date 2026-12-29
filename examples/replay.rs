@@ -3,7 +3,7 @@ use std::{env, process::Command};
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use freefall::{backend::Backend, options::Options};
+use freefall::{Tone, backend::Backend, options::Options};
 use serde_json::{Value, json};
 use tokio::io::{self, AsyncBufReadExt, BufReader};
 
@@ -55,6 +55,13 @@ async fn main() -> Result<()> {
                 .as_ref()
                 .context("Missing overlay")?
                 .retarget("HEADLESS-1")
+                .await
+        } else if let Some(text) = cmd["error_status"].as_str() {
+            backend
+                .renderer
+                .as_ref()
+                .context("Missing overlay")?
+                .status(text, Tone::Error)
                 .await
         } else if cmd["reset_overlay"] == true {
             backend

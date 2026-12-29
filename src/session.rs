@@ -294,6 +294,8 @@ pub enum ControlCommand {
     /// Locally hide or show overlay ink without erasing drawings.
     SetOverlayVisible(bool),
     ClearOverlay,
+    /// Clear a safety notice without erasing drawings.
+    DismissStatus,
     /// Mute or unmute a session that started with the microphone.
     Mic(bool),
     Disconnect,
@@ -1863,7 +1865,24 @@ impl Session<'_> {
         screen: Screen,
     ) -> Result<()> {
         let mut ready = self.ready.subscribe();
-        while let Some(command) = commands.recv().await {
+        loop {
+            let status_closed = async {
+                match &renderer {
+                    Some(renderer) => renderer.status_closed().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let command = tokio::select! {
+                command = commands.recv() => command,
+                () = status_closed => {
+                    self.notify(SessionEvent::Status {
+                        text: String::new(),
+                        tone: Tone::Info,
+                    });
+                    continue;
+                }
+            };
+            let Some(command) = command else { break };
             self.touch();
             match command {
                 ControlCommand::BarInput => {}
@@ -1915,6 +1934,18 @@ impl Session<'_> {
                         let _ = renderer.status("", Tone::Info).await;
                     }
                     self.notify(SessionEvent::Cleared);
+                }
+                ControlCommand::DismissStatus => {
+                    // X11 shows safety notices separately from other statuses.
+                    if let Some(renderer) = &renderer
+                        && let Err(e) = renderer
+                            .display_status("", StatusKind::SafetyFinished)
+                            .await
+                    {
+                        self.notify(SessionEvent::Log(format!(
+                            "Dismissing notice failed: {e:#}"
+                        )));
+                    }
                 }
                 #[cfg(target_os = "linux")]
                 ControlCommand::Typewriter(enabled) => {
@@ -2613,6 +2644,40 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn dismissing_a_notice_reaches_the_overlay_and_the_bar() -> Result<()> {
+        use crate::renderer::Request;
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::open(None)?;
+        let backend = Backend::open(&opts).await?;
+        let (session, _, _peer) = pair(&opts, &trace, &backend.capture);
+        let (observer, mut events) = mpsc::unbounded_channel();
+        let session = session.with_observer(observer);
+        let (renderer, mut requests) = Renderer::channel();
+        let (tx, rx) = mpsc::channel(2);
+        let mut control =
+            std::pin::pin!(session.control(rx, Some(renderer.clone()), backend.screen));
+
+        tx.send(ControlCommand::DismissStatus).await?;
+        assert!(futures_util::poll!(&mut control).is_pending());
+        let Request::Status(text, StatusKind::SafetyFinished, reply) = requests.try_recv()? else {
+            panic!("expected a cleared notice");
+        };
+        assert!(text.is_empty());
+        reply.send(Ok(())).unwrap();
+        assert!(futures_util::poll!(&mut control).is_pending());
+        assert!(events.try_recv().is_err());
+
+        renderer.close_status_for_tests();
+        assert!(futures_util::poll!(&mut control).is_pending());
+        assert!(matches!(
+            events.try_recv()?,
+            SessionEvent::Status { text, tone: Tone::Info } if text.is_empty()
+        ));
+        drop(tx);
+        control.await
     }
 
     async fn queued_clear(opts: &Options, trace: &Trace, backend: &mut Backend) -> Result<()> {

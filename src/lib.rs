@@ -23,6 +23,7 @@ pub mod frame;
 pub mod gnome_overlay;
 pub mod ice;
 mod ink;
+pub use ink::Tone;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "backend/input_fixture.rs"]
 mod input_fixture;
