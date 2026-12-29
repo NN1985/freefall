@@ -2,7 +2,7 @@
 
 All notable changes to Freefall are documented in this file.
 
-## [Unreleased]
+## [0.23.0]
 
 ### Added
 - On Linux and Windows, a minimize button hides the control bar in the system tray. Wake word and any running session continue, and the bar returns when an action needs your approval. The button appears only while a tray is available.
