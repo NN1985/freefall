@@ -29,7 +29,9 @@ pub enum TrayCommand {
     ToggleWakeWord,
     /// Open update controls or check GitHub Releases for a newer version.
     CheckForUpdates,
-    /// Quit Freefall completely (bypassing close-to-tray).
+    /// A tray host appeared or went away, so repaint the minimize button.
+    AvailabilityChanged,
+    /// Quit Freefall completely.
     Quit,
 }
 
@@ -201,8 +203,7 @@ impl TrayHandle {
 
     /// Whether a desktop tray host is currently attached and visible to the user.
     ///
-    /// Used to avoid hiding the bar with `close_to_tray` when no tray icon is
-    /// present to bring it back.
+    /// Without one, a minimized bar would have no icon to bring it back.
     pub fn is_available(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -250,9 +251,11 @@ mod linux_impl {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use futures_util::StreamExt as _;
     use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
     use ksni::{Category, Icon, OfflineReason, Status, ToolTip, Tray, TrayMethods};
     use tokio::runtime::Handle;
+    use zbus::MessageStream;
 
     use super::{
         TrayCommand, TrayState, decode_brand_argb_icons, session_label, tooltip_text, update_label,
@@ -263,8 +266,6 @@ mod linux_impl {
         state: TrayState,
         icons: Vec<Icon>,
         on_command: Arc<dyn Fn(TrayCommand) + Send + Sync>,
-        online: Arc<AtomicBool>,
-        offline_seen: Arc<AtomicBool>,
     }
 
     impl Tray for LinuxTrayItem {
@@ -363,13 +364,7 @@ mod linux_impl {
             items
         }
 
-        fn watcher_online(&self) {
-            self.online.store(true, Ordering::Release);
-        }
-
         fn watcher_offline(&self, _reason: OfflineReason) -> bool {
-            self.offline_seen.store(true, Ordering::Release);
-            self.online.store(false, Ordering::Release);
             // Keep listening so the icon appears automatically if a panel/watcher starts later.
             true
         }
@@ -381,12 +376,55 @@ mod linux_impl {
             state,
             icons: Vec::new(),
             on_command: Arc::new(|_| {}),
-            online: Arc::new(AtomicBool::new(false)),
-            offline_seen: Arc::new(AtomicBool::new(false)),
         };
         item.menu()
             .iter()
             .any(|entry| matches!(entry, MenuItem::Checkmark(_)))
+    }
+
+    /// Report whether something is displaying tray icons, now and after each change.
+    ///
+    /// The watcher can run without a panel, so its presence alone is not enough.
+    async fn watch_tray_host(mut report: impl FnMut(bool)) -> zbus::Result<()> {
+        const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+        // Hosts leave by dropping their bus name, which the watcher notices after we do.
+        const SETTLE: Duration = Duration::from_millis(250);
+
+        let conn = zbus::Connection::session().await?;
+        let mut changes = futures_util::stream::select(
+            MessageStream::for_match_rule(
+                "type='signal',sender='org.freedesktop.DBus',\
+                 interface='org.freedesktop.DBus',member='NameOwnerChanged',\
+                 arg0namespace='org.kde'",
+                &conn,
+                None,
+            )
+            .await?,
+            MessageStream::for_match_rule(
+                "type='signal',interface='org.kde.StatusNotifierWatcher'",
+                &conn,
+                None,
+            )
+            .await?,
+        );
+        loop {
+            let available = conn
+                .call_method(
+                    Some(WATCHER),
+                    "/StatusNotifierWatcher",
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &(WATCHER, "IsStatusNotifierHostRegistered"),
+                )
+                .await
+                .and_then(|reply| reply.body().deserialize::<zbus::zvariant::OwnedValue>())
+                .is_ok_and(|value| bool::try_from(value).unwrap_or(false));
+            report(available);
+            if changes.next().await.is_none() {
+                return Ok(());
+            }
+            while let Ok(Some(_)) = tokio::time::timeout(SETTLE, changes.next()).await {}
+        }
     }
 
     pub(super) struct LinuxTray {
@@ -413,7 +451,6 @@ mod linux_impl {
                 .collect();
 
             let online = Arc::new(AtomicBool::new(false));
-            let offline_seen = Arc::new(AtomicBool::new(false));
             let shutdown_requested = Arc::new(AtomicBool::new(false));
             let handle_slot: Arc<Mutex<Option<ksni::Handle<LinuxTrayItem>>>> =
                 Arc::new(Mutex::new(None));
@@ -422,9 +459,7 @@ mod linux_impl {
             let item = LinuxTrayItem {
                 state: initial,
                 icons,
-                on_command,
-                online: online.clone(),
-                offline_seen: offline_seen.clone(),
+                on_command: on_command.clone(),
             };
 
             let spawn_handle_slot = handle_slot.clone();
@@ -433,26 +468,27 @@ mod linux_impl {
             let spawn_shutdown = shutdown_requested.clone();
 
             runtime.spawn(async move {
-                match item.assume_sni_available(true).spawn().await {
-                    Ok(tray_handle) => {
-                        if spawn_shutdown.load(Ordering::Acquire) {
-                            tray_handle.shutdown().await;
-                            return;
-                        }
-                        if !offline_seen.load(Ordering::Acquire) {
-                            spawn_online.store(true, Ordering::Release);
-                        }
-                        *spawn_handle_slot.lock().unwrap() = Some(tray_handle.clone());
-                        let current = *spawn_latest.lock().unwrap();
-                        if current != initial {
-                            let _ = tray_handle.update(|t| t.state = current).await;
-                        }
-                    }
-                    Err(_) => {
-                        // No D-Bus session bus or fatal SNI setup error; degrade silently.
-                        spawn_online.store(false, Ordering::Release);
-                    }
+                // Without a D-Bus session bus there is no tray; degrade silently.
+                let Ok(tray_handle) = item.assume_sni_available(true).spawn().await else {
+                    return;
+                };
+                if spawn_shutdown.load(Ordering::Acquire) {
+                    tray_handle.shutdown().await;
+                    return;
                 }
+                *spawn_handle_slot.lock().unwrap() = Some(tray_handle.clone());
+                let current = *spawn_latest.lock().unwrap();
+                if current != initial {
+                    let _ = tray_handle.update(|t| t.state = current).await;
+                }
+                let _ = watch_tray_host(|available| {
+                    if !spawn_shutdown.load(Ordering::Acquire)
+                        && spawn_online.swap(available, Ordering::AcqRel) != available
+                    {
+                        on_command(TrayCommand::AvailabilityChanged);
+                    }
+                })
+                .await;
             });
 
             Self {

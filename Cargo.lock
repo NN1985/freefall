@@ -1871,6 +1871,7 @@ dependencies = [
  "x11rb",
  "xcap",
  "xkbcommon",
+ "zbus 5.19.1",
 ]
 
 [[package]]
