@@ -2,6 +2,17 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Android: a service error no longer ends the session unless it interrupts a message you just sent. A temporary sign-in server failure no longer asks you to sign in again, and connection failures show the service's reason.
+- Android: scrolling starts where Skydive points, and Skydive is no longer told to expect TV notifications when they are off.
+- On Linux and Windows, when an input fails, the rest of that batch is skipped, so text is not typed after a missed click.
+- On Linux and Windows, Skydive no longer starts tasks described in your saved instructions until you ask for them.
+- On Linux and Windows, a connection that drops for eight seconds ends the session with a reason. A slow network check at startup no longer stops a session that has a usable address, and a screen capture that hangs at startup is reported after 10 seconds.
+- Controlling an Android phone from a computer: scrolling starts at the pointer and stays away from the screen edges.
+- LG TVs: screenshots and pointer connections are accepted only from the paired TV, and discovery searches twice.
+
 ## [0.20.4]
 
 ### Fixed

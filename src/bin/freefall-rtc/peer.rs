@@ -120,16 +120,29 @@ pub fn ice_state_events(tracker: &mut IceTracker, state: IceState) -> Vec<Value>
     events
 }
 
-type Emit = Box<dyn Fn(Value) + Send + Sync>;
+type Emit = Arc<dyn Fn(Value) + Send + Sync>;
+
+const DISCONNECT_GRACE: Duration = Duration::from_secs(8);
 
 /// Forwards peer events to the parent, but only once the offer line has been written.
 pub struct Events {
     emit: Emit,
-    offer_sent: AtomicBool,
+    offer_sent: Arc<AtomicBool>,
     ice: Mutex<IceTracker>,
     state: watch::Sender<RTCPeerConnectionState>,
     gathering: watch::Sender<RTCIceGatheringState>,
     tracks: mpsc::UnboundedSender<Arc<dyn TrackRemote>>,
+    ice_disconnected: AtomicBool,
+    pc_disconnected: AtomicBool,
+    disconnect_grace: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for Events {
+    fn drop(&mut self) {
+        if let Some(handle) = self.disconnect_grace.lock().unwrap().take() {
+            handle.abort();
+        }
+    }
 }
 
 impl Events {
@@ -138,12 +151,15 @@ impl Events {
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<Arc<dyn TrackRemote>>) {
         let (tracks, rx) = mpsc::unbounded_channel();
         let events = Self {
-            emit: Box::new(emit),
-            offer_sent: AtomicBool::new(false),
+            emit: Arc::new(emit),
+            offer_sent: Arc::new(AtomicBool::new(false)),
             ice: Mutex::default(),
             state: watch::Sender::new(RTCPeerConnectionState::New),
             gathering: watch::Sender::new(RTCIceGatheringState::New),
             tracks,
+            ice_disconnected: AtomicBool::new(false),
+            pc_disconnected: AtomicBool::new(false),
+            disconnect_grace: Mutex::new(None),
         };
         (Arc::new(events), rx)
     }
@@ -151,6 +167,38 @@ impl Events {
     fn emit_after_offer(&self, event: Value) {
         if self.offer_sent.load(Ordering::Acquire) {
             (self.emit)(event);
+        }
+    }
+
+    fn update_disconnect_grace(&self) {
+        let disconnected = self.ice_disconnected.load(Ordering::Acquire)
+            || self.pc_disconnected.load(Ordering::Acquire);
+        let mut slot = self.disconnect_grace.lock().unwrap();
+        if disconnected {
+            if slot.is_none() {
+                let emit = Arc::clone(&self.emit);
+                let offer_sent = Arc::clone(&self.offer_sent);
+                *slot = Some(tokio::spawn(async move {
+                    tokio::time::sleep(DISCONNECT_GRACE).await;
+                    if offer_sent.load(Ordering::Acquire) {
+                        emit(json!({
+                            "kind": "log",
+                            "message": "[RTC] Disconnected for 8s without recovering"
+                        }));
+                        emit(json!({"kind": "dc_closed"}));
+                    }
+                }));
+            }
+        } else if let Some(handle) = slot.take() {
+            handle.abort();
+        }
+    }
+
+    fn cancel_disconnect_grace(&self) {
+        self.ice_disconnected.store(false, Ordering::Release);
+        self.pc_disconnected.store(false, Ordering::Release);
+        if let Some(handle) = self.disconnect_grace.lock().unwrap().take() {
+            handle.abort();
         }
     }
 
@@ -196,6 +244,20 @@ impl PeerConnectionEventHandler for Events {
         let Some(state) = map_ice_state(state) else {
             return;
         };
+        match state {
+            IceState::Disconnected => {
+                self.ice_disconnected.store(true, Ordering::Release);
+                self.update_disconnect_grace();
+            }
+            IceState::Connected | IceState::Completed => {
+                self.ice_disconnected.store(false, Ordering::Release);
+                self.update_disconnect_grace();
+            }
+            IceState::Failed | IceState::Closed => {
+                self.cancel_disconnect_grace();
+            }
+            _ => {}
+        }
         let events = ice_state_events(&mut self.ice.lock().unwrap(), state);
         for event in events {
             self.emit_after_offer(event);
@@ -205,8 +267,23 @@ impl PeerConnectionEventHandler for Events {
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         self.state.send_replace(state);
         self.emit_after_offer(json!({"kind":"log", "message":format!("[RTC] {state}")}));
-        if state == RTCPeerConnectionState::Failed {
-            self.emit_after_offer(json!({"kind":"dc_closed"}));
+        match state {
+            RTCPeerConnectionState::Disconnected => {
+                self.pc_disconnected.store(true, Ordering::Release);
+                self.update_disconnect_grace();
+            }
+            RTCPeerConnectionState::Connected => {
+                self.pc_disconnected.store(false, Ordering::Release);
+                self.update_disconnect_grace();
+            }
+            RTCPeerConnectionState::Failed => {
+                self.cancel_disconnect_grace();
+                self.emit_after_offer(json!({"kind":"dc_closed"}));
+            }
+            RTCPeerConnectionState::Closed => {
+                self.cancel_disconnect_grace();
+            }
+            _ => {}
         }
     }
 

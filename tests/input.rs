@@ -110,7 +110,7 @@ fn android_capture_and_swipe() -> Result<()> {
                 "adb shell input text 'screen%stimeout'\n",
                 "adb shell input keyevent 4\n",
                 "adb shell input swipe 230 505 230 185 300\n",
-                "adb shell input swipe 135 435 135 165 300\n",
+                "adb shell input swipe 75 330 75 60 300\n",
                 "adb shell input swipe 100 200 40 150 300\n"
             )
         );

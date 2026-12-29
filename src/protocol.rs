@@ -135,6 +135,11 @@ impl Screen {
             context.push_str(displays);
         }
         if let Some(extra) = opts.context().map(str::trim).filter(|s| !s.is_empty()) {
+            if !directed {
+                context.push_str(
+                    "\nThe user saved these standing instructions in Freefall. Follow them when they apply to a request, but do not start any task they describe until the user asks for it:",
+                );
+            }
             context.push('\n');
             context.push_str(extra);
         }
@@ -656,7 +661,11 @@ fn parse_wham_usage(
     data: &Value,
     account: &mut AccountUsageSummary,
 ) -> ProbeCheck {
-    let limits = &data["rate_limit"];
+    let limits = data
+        .get("skydive_rate_limit")
+        .filter(|limits| !limits.is_null())
+        .unwrap_or(&data["rate_limit"]);
+    let parsed_usage = crate::usage::Usage::parse(data);
     let plan_type = json_value_display(&data["plan_type"]).map(|s| creds.redact(&s));
     let used_percent = limits["primary_window"]["used_percent"]
         .as_u64()
@@ -665,7 +674,11 @@ fn parse_wham_usage(
                 .as_f64()
                 .map(|v| v.round().clamp(0.0, 100.0) as u64)
         });
-    let limit_reached = limits["limit_reached"].as_bool();
+    let limit_reached = if parsed_usage.as_ref().is_some_and(|u| u.reached) {
+        Some(true)
+    } else {
+        limits["limit_reached"].as_bool()
+    };
     let credits_balance = json_value_display(&data["credits"]["balance"]).map(|s| creds.redact(&s));
 
     account.plan_type = plan_type;
@@ -678,7 +691,7 @@ fn parse_wham_usage(
         "plan={} used={}% limit_reached={} balance={}",
         data["plan_type"],
         limits["primary_window"]["used_percent"],
-        limits["limit_reached"],
+        limit_reached.map_or_else(|| limits["limit_reached"].to_string(), |v| v.to_string()),
         data["credits"]["balance"]
     );
     if let Some(allowed) = account.allowed {
@@ -714,9 +727,12 @@ async fn probe_endpoint(
     path: &str,
     account: &mut AccountUsageSummary,
 ) -> ProbeCheck {
-    let mut request = http
-        .get(format!("https://chatgpt.com/backend-api/{path}"))
-        .timeout(Duration::from_secs(15));
+    let url = if path == "wham/usage" {
+        "https://chatgpt.com/backend-api/wham/usage?source=skydive".to_owned()
+    } else {
+        format!("https://chatgpt.com/backend-api/{path}")
+    };
+    let mut request = http.get(url).timeout(Duration::from_secs(15));
     if path == "tbo/primary" {
         request = request.header("X-OpenAI-Product-Sku", "aeon");
     }
@@ -1900,6 +1916,34 @@ mod tests {
                 "plan free · 6% used"
             );
         }
+    }
+
+    #[test]
+    fn probe_prefers_skydive_rate_limit_and_detects_plus_trial_exhaustion() {
+        let creds = Credentials::new("token", None, auth::AuthSource::Env);
+        let mut account = AccountUsageSummary::default();
+        let usage = json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": {"used_percent": 12},
+                "limit_reached": false,
+                "allowed": true
+            },
+            "skydive_rate_limit": {
+                "primary_window": {"used_percent": 99, "is_trial": true, "reset_at": 1_800_000_000u64},
+                "limit_reached": false,
+                "allowed": true
+            },
+            "rate_limit_upsell": {
+                "banner_type": "plus_rate_limit_reached",
+                "reset_at": 1_800_000_000u64
+            }
+        });
+        let check = parse_wham_usage(&creds, &usage, &mut account);
+        assert_eq!(check.severity, ProbeSeverity::Warn);
+        assert_eq!(account.used_percent, Some(99));
+        assert_eq!(account.limit_reached, Some(true));
+        assert!(check.value.contains("limit_reached=true"));
     }
 
     #[test]
