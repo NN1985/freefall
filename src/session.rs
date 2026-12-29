@@ -48,6 +48,7 @@ const APPROVAL_SETTLE_LIMIT: Duration = Duration::from_secs(10);
 const CAPTURE_RETRY_BASE: Duration = Duration::from_millis(150);
 const CAPTURE_RETRY_MAX: Duration = Duration::from_secs(1);
 const CAPTURE_OUTAGE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SCTP_EVENT_BYTES: usize = 65_536;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfirmRequest {
@@ -742,6 +743,13 @@ impl Session<'_> {
     }
 
     async fn event(&self, event: Value) -> Result<()> {
+        let encoded_len = serde_json::to_vec(&event)
+            .context("Failed to serialize Skydive event")?
+            .len();
+        ensure!(
+            encoded_len <= MAX_SCTP_EVENT_BYTES,
+            "Skydive event exceeded the 64 KiB data-channel limit ({encoded_len} bytes)"
+        );
         let permit = self.outgoing.reserve().await.context("Peer closed")?;
         self.send_event(permit, event);
         Ok(())
@@ -1392,6 +1400,7 @@ impl Session<'_> {
                     let mut results = Vec::new();
                     let mut stop = false;
                     let mut batch_denied = false;
+                    let mut batch_failed = false;
                     let updates = event["updates"]
                         .as_array()
                         .context("Missing command updates")?;
@@ -1494,13 +1503,14 @@ impl Session<'_> {
                             polling_since = None;
                             Duration::ZERO
                         };
-                        let result = if (held || superseded)
-                            && !always_allowed
-                            && !matches!(kind, "computer.wait" | "computer.sleep")
-                        {
+                        let drawing = ink::is_drawing(kind);
+                        let is_wait = matches!(kind, "computer.wait" | "computer.sleep");
+                        let result = if (held || superseded) && !always_allowed && !is_wait {
                             Err(anyhow!("Waiting for an accepted planner directive"))
                         } else if batch_denied && !always_allowed {
                             Err(anyhow!("Skipped after unapproved confirmation"))
+                        } else if batch_failed && !drawing && !always_allowed {
+                            Err(anyhow!("Skipped after failed command in batch"))
                         } else if kind == "computer.confirm" {
                             // The approval dialog can stay open for minutes.
                             if self.takeover.is_some() {
@@ -1539,9 +1549,7 @@ impl Session<'_> {
                         } else if authorized.is_ok() || always_allowed {
                             if planner_reply {
                                 Ok(false)
-                            } else if self.takeover.is_some()
-                                && matches!(kind, "computer.wait" | "computer.sleep")
-                            {
+                            } else if self.takeover.is_some() && is_wait {
                                 tokio::select! {
                                     _ = self.local_input() => {
                                         backend.release_inputs().await?;
@@ -1552,9 +1560,14 @@ impl Session<'_> {
                             } else {
                                 let received = approved.map_or(received, |at| at.max(received));
                                 let permit = Permit::new(self.takeover.as_ref(), received);
-                                backend
+                                let result = backend
                                     .execute_with_permit(cmd, permit, already_waited)
-                                    .await
+                                    .await;
+                                batch_failed |= !drawing
+                                    && !always_allowed
+                                    && action.is_none()
+                                    && result.as_ref().is_err_and(|e| !e.is::<LocalInput>());
+                                result
                             }
                         } else {
                             authorized.map(|_| false)
@@ -5264,6 +5277,57 @@ exec "$CAT" tile.jpg
             }
         }
         assert_eq!(replies, vec!["Settings is open"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_input_skips_the_rest_of_its_batch_only() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--mode", "android"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        session.freshness.record_delivery(0);
+
+        let (tx, rx) = mpsc::channel(4);
+        receive(&peer, json!({"type": "session.created"})).await?;
+        for updates in [
+            json!([
+                {"op": "ready", "command_id": "bad_text", "command": {"type": "computer.text", "text": "café"}},
+                {"op": "ready", "command_id": "skipped", "command": {"type": "computer.move", "x": 100, "y": 100}}
+            ]),
+            json!([
+                {"op": "ready", "command_id": "next", "command": {"type": "computer.move", "x": 120, "y": 120}}
+            ]),
+        ] {
+            receive(
+                &peer,
+                json!({"type": "computer.commands", "updates": updates}),
+            )
+            .await?;
+        }
+        peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+
+        session.receive(events, tx).await?;
+        session.commands(&mut backend, rx, false).await?;
+
+        let mut statuses = Vec::new();
+        while let Ok(Packet::Json(ack)) = peer.outgoing.try_recv() {
+            for result in ack["event"]["results"].as_array().unwrap() {
+                statuses.push((
+                    result["command_id"].as_str().unwrap().to_owned(),
+                    result["status"].as_str().unwrap().to_owned(),
+                ));
+            }
+        }
+        assert_eq!(
+            statuses,
+            [
+                ("bad_text", "failed"),
+                ("skipped", "failed"),
+                ("next", "succeeded")
+            ]
+            .map(|(id, status)| (id.to_owned(), status.to_owned()))
+        );
         Ok(())
     }
 }

@@ -30,6 +30,28 @@ fn text_argument(text: &str) -> Result<String> {
     ))
 }
 
+/// Centers a swipe on the pointer, away from the edges that trigger system gestures.
+fn scroll_endpoints(base: Cursor, dx: i32, dy: i32) -> (Cursor, Cursor) {
+    let axis = |at: u32, delta: i32, size: u32| {
+        if delta == 0 {
+            return (at, at);
+        }
+        let margin = size / 10;
+        let distance = delta.unsigned_abs().min(size - 2 * margin);
+        let low = at
+            .saturating_sub(distance / 2)
+            .clamp(margin, size - margin - distance);
+        if delta > 0 {
+            (low, low + distance)
+        } else {
+            (low + distance, low)
+        }
+    };
+    let (x, u) = axis(base.x, dx.saturating_mul(40), SCREEN.width);
+    let (y, v) = axis(base.y, dy.saturating_mul(90), SCREEN.height);
+    (Cursor { x, y }, Cursor { x: u, y: v })
+}
+
 impl Android {
     pub fn new(dimensions: Dimensions) -> Self {
         Self {
@@ -121,12 +143,15 @@ impl Android {
             }
             "computer.scroll" => {
                 let (dx, dy) = keys::scroll(cmd);
-                let center = Cursor::center(SCREEN);
-                let offset = |sign: i32| Cursor {
-                    x: (center.x as i32 + sign * dx * 20) as u32,
-                    y: (center.y as i32 + sign * dy * 45) as u32,
+                let base = if cmd.get("x").is_some() || cmd.get("y").is_some() {
+                    let target = self.cursor.target(cmd, SCREEN)?;
+                    self.cursor = target;
+                    target
+                } else {
+                    self.cursor
                 };
-                self.swipe(offset(-1), offset(1)).await?;
+                let (start, end) = scroll_endpoints(base, dx, dy);
+                self.swipe(start, end).await?;
             }
             "computer.press" if cmd["key"].is_string() && cmd["character"].is_null() => {
                 let code = match cmd["key"].as_str().unwrap_or_default() {
@@ -166,5 +191,20 @@ mod tests {
         assert!(text_argument("line\nbreak").is_err());
         assert!(text_argument("é").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn scroll_swipes_stay_clear_of_the_screen_edges() {
+        let (left, right) = (SCREEN.width / 10, SCREEN.width - SCREEN.width / 10);
+        let (top, bottom) = (SCREEN.height / 10, SCREEN.height - SCREEN.height / 10);
+        for base in [Cursor { x: 0, y: 0 }, Cursor::center(SCREEN)] {
+            let (start, end) = scroll_endpoints(base, 100, -100);
+            assert_eq!(start, Cursor { x: left, y: bottom });
+            assert_eq!(end, Cursor { x: right, y: top });
+        }
+        let center = Cursor::center(SCREEN);
+        let (start, end) = scroll_endpoints(center, 0, 1);
+        assert_eq!((start.x, end.x), (center.x, center.x));
+        assert_eq!((start.y, end.y), (center.y - 45, center.y + 45));
     }
 }

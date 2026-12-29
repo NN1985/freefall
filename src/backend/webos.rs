@@ -465,25 +465,42 @@ fn clean_tv_display_name(raw: &str) -> String {
     }
 }
 
-async fn fetch_upnp_tv_name(http: &Client, location: &str) -> Option<String> {
-    let resp = timeout(UPNP_FETCH_TIMEOUT, http.get(location).send())
+const UPNP_MAX_BODY_BYTES: usize = 64 * 1024;
+const SSDP_RESEND_DELAY: Duration = Duration::from_millis(700);
+
+fn validate_upnp_location(location: &str, expected_ip: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(location).ok()?;
+    if url.scheme() != "http" {
+        return None;
+    }
+    let host = url.host_str()?;
+    if !host.eq_ignore_ascii_case(expected_ip) {
+        return None;
+    }
+    Some(url)
+}
+
+async fn fetch_upnp_tv_name(http: &Client, location: &str, expected_ip: &str) -> Option<String> {
+    let url = validate_upnp_location(location, expected_ip)?;
+    let mut resp = timeout(UPNP_FETCH_TIMEOUT, http.get(url).send())
         .await
         .ok()?
         .ok()?;
-    let xml = timeout(UPNP_FETCH_TIMEOUT, resp.text()).await.ok()?.ok()?;
+    let mut body = Vec::new();
+    while body.len() < UPNP_MAX_BODY_BYTES {
+        let chunk = timeout(UPNP_FETCH_TIMEOUT, resp.chunk()).await.ok()?.ok()?;
+        let Some(chunk) = chunk else { break };
+        let remaining = UPNP_MAX_BODY_BYTES - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+    let xml = String::from_utf8_lossy(&body);
     let raw = extract_xml_tag(&xml, "friendlyName")
         .or_else(|| extract_xml_tag(&xml, "modelNumber"))
         .or_else(|| extract_xml_tag(&xml, "modelName"))?;
     Some(clean_tv_display_name(raw))
 }
 
-/// Discover all LG webOS TVs on the local network via SSDP M-SEARCH.
-/// Never runs automatically in the background; call only on explicit user action.
-pub async fn discover_tvs(cancel: CancellationToken) -> Result<Vec<DiscoveredTv>> {
-    let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
-        .await
-        .context("Failed to bind UDP socket for LG webOS SSDP discovery")?;
-    let multicast = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
+async fn send_ssdp_probes(sock: &UdpSocket, multicast: SocketAddrV4) {
     for st in ["urn:lge-com:service:webos-second-screen:1", "ssdp:all"] {
         let query = format!(
             "M-SEARCH * HTTP/1.1\r\n\
@@ -494,15 +511,33 @@ pub async fn discover_tvs(cancel: CancellationToken) -> Result<Vec<DiscoveredTv>
         );
         let _ = sock.send_to(query.as_bytes(), multicast).await;
     }
+}
+
+/// Discover all LG webOS TVs on the local network via SSDP M-SEARCH.
+/// Never runs automatically in the background; call only on explicit user action.
+pub async fn discover_tvs(cancel: CancellationToken) -> Result<Vec<DiscoveredTv>> {
+    let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+        .await
+        .context("Failed to bind UDP socket for LG webOS SSDP discovery")?;
+    let multicast = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
+    send_ssdp_probes(&sock, multicast).await;
 
     let mut found: BTreeMap<String, (DiscoveredTv, Option<String>)> = BTreeMap::new();
-    let deadline = Instant::now() + SSDP_TIMEOUT;
+    let start = Instant::now();
+    let deadline = start + SSDP_TIMEOUT;
+    let resend_at = start + SSDP_RESEND_DELAY;
+    let mut resent = false;
     let mut buf = [0u8; 4096];
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let wait = if !resent {
+            remaining.min(resend_at.saturating_duration_since(Instant::now()))
+        } else {
+            remaining
+        };
         let recv = tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!("LG TV discovery canceled"),
-            r = timeout(remaining, sock.recv_from(&mut buf)) => r,
+            r = timeout(wait, sock.recv_from(&mut buf)) => r,
         };
         match recv {
             Ok(Ok((n, addr))) => {
@@ -535,6 +570,10 @@ pub async fn discover_tvs(cancel: CancellationToken) -> Result<Vec<DiscoveredTv>
                     entry.0.id = id;
                 }
             }
+            Err(_) if !resent => {
+                resent = true;
+                send_ssdp_probes(&sock, multicast).await;
+            }
             Ok(Err(_)) | Err(_) => break,
         }
     }
@@ -551,7 +590,7 @@ pub async fn discover_tvs(cancel: CancellationToken) -> Result<Vec<DiscoveredTv>
             bail!("LG TV discovery canceled");
         }
         if let Some(location) = loc
-            && let Some(name) = fetch_upnp_tv_name(&http, &location).await
+            && let Some(name) = fetch_upnp_tv_name(&http, &location, &tv.address).await
         {
             tv.name = name;
         }
@@ -572,7 +611,7 @@ fn cert_sha256_hex(cert: &CertificateDer<'_>) -> String {
 
 #[derive(Debug)]
 struct PinningLanTvCertVerifier {
-    expected_sha256: Option<String>,
+    pinned_sha256: Arc<Mutex<Option<String>>>,
     observed_sha256: Arc<Mutex<Option<String>>>,
 }
 
@@ -598,16 +637,19 @@ impl ServerCertVerifier for PinningLanTvCertVerifier {
     ) -> std::result::Result<ServerCertVerified, TlsError> {
         let observed = cert_sha256_hex(end_entity);
         *self.observed_sha256.lock().unwrap() = Some(observed.clone());
-        if let Some(expected) = &self.expected_sha256
-            && !expected.eq_ignore_ascii_case(&observed)
-        {
-            return Err(TlsError::InvalidCertificate(CertificateError::Other(
-                OtherError(Arc::new(CertPinMismatchError(format!(
-                    "LG TV TLS certificate changed (expected {}, got {}); forget and re-pair the TV in Settings if you reset or updated it",
-                    &expected[..expected.len().min(12)],
-                    &observed[..observed.len().min(12)]
-                )))),
-            )));
+        let mut pinned = self.pinned_sha256.lock().unwrap();
+        if let Some(expected) = pinned.as_deref() {
+            if !expected.eq_ignore_ascii_case(&observed) {
+                return Err(TlsError::InvalidCertificate(CertificateError::Other(
+                    OtherError(Arc::new(CertPinMismatchError(format!(
+                        "LG TV TLS certificate changed (expected {}, got {}); forget and re-pair the TV in Settings if you reset or updated it",
+                        &expected[..expected.len().min(12)],
+                        &observed[..observed.len().min(12)]
+                    )))),
+                )));
+            }
+        } else {
+            *pinned = Some(observed);
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -695,9 +737,66 @@ impl AsyncWrite for WebosStream {
     }
 }
 
+fn build_pinned_tls_config(
+    pinned_sha256: Arc<Mutex<Option<String>>>,
+    observed_sha256: Arc<Mutex<Option<String>>>,
+) -> Result<rustls::ClientConfig> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinningLanTvCertVerifier {
+        pinned_sha256,
+        observed_sha256,
+    });
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("Failed to configure TLS for webOS")?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth())
+}
+
+fn validate_tv_sub_url(
+    candidate: &str,
+    origin_url: &str,
+    secure_scheme: &str,
+    insecure_scheme: &str,
+    kind: &str,
+) -> Result<reqwest::Url> {
+    let origin = reqwest::Url::parse(origin_url)
+        .with_context(|| format!("Invalid webOS origin URL: {origin_url}"))?;
+    let origin_host = origin
+        .host_str()
+        .with_context(|| format!("Missing host in webOS origin URL: {origin_url}"))?;
+    let parsed = reqwest::Url::parse(candidate)
+        .with_context(|| format!("Invalid webOS {kind} URL: {candidate}"))?;
+    let host = parsed
+        .host_str()
+        .with_context(|| format!("Missing host in webOS {kind} URL: {candidate}"))?;
+    // TVs answer with their IP address even when configured by name. The pinned
+    // certificate still ties those connections to the same TV.
+    let named = !matches!(origin_host.parse(), Ok(std::net::IpAddr::V4(_)));
+    ensure!(
+        host.eq_ignore_ascii_case(origin_host) || named && host.parse::<Ipv4Addr>().is_ok(),
+        "Refusing webOS {kind} URL pointing to unexpected host {host} (expected {origin_host})"
+    );
+    let scheme = parsed.scheme();
+    if origin.scheme() == "wss" {
+        ensure!(
+            scheme == secure_scheme,
+            "Refusing non-{secure_scheme} webOS {kind} URL for a TLS-pinned TV: {candidate}"
+        );
+    } else {
+        ensure!(
+            scheme == secure_scheme || scheme == insecure_scheme,
+            "Unsupported webOS {kind} URL scheme '{scheme}': {candidate}"
+        );
+    }
+    Ok(parsed)
+}
+
 async fn connect_ws(
     url_str: &str,
-    expected_sha256: Option<String>,
+    pinned_sha256: Arc<Mutex<Option<String>>>,
     cancel: &CancellationToken,
 ) -> Result<(
     tokio_tungstenite::WebSocketStream<WebosStream>,
@@ -728,18 +827,7 @@ async fn connect_ws(
     let stream = match scheme {
         "ws" => WebosStream::Plain(tcp),
         "wss" => {
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let verifier = Arc::new(PinningLanTvCertVerifier {
-                expected_sha256,
-                observed_sha256: observed_sha256.clone(),
-            });
-            let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .context("Failed to configure TLS for webOS")?
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth();
+            let tls_cfg = build_pinned_tls_config(pinned_sha256, observed_sha256.clone())?;
             let connector = TlsConnector::from(Arc::new(tls_cfg));
             let server_name = ServerName::try_from(host.to_owned())
                 .or_else(|_| ServerName::try_from("localhost"))
@@ -787,6 +875,21 @@ fn build_register_message(client_key: Option<&str>) -> Value {
     })
 }
 
+#[derive(Debug)]
+struct TvStandbyError(String);
+
+impl std::fmt::Display for TvStandbyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TvStandbyError {}
+
+fn is_standby_close(frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame>) -> bool {
+    matches!(frame, Some(f) if u16::from(f.code) == 1008 || f.reason.contains("EWS"))
+}
+
 fn format_close_reason(
     frame: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>,
 ) -> String {
@@ -808,7 +911,8 @@ pub async fn pair_tv(
     on_progress: impl Fn(PairProgress) + Send + Sync,
 ) -> Result<PairedTv> {
     on_progress(PairProgress::Connecting);
-    let (mut ws, cert_sha256) = connect_ws(&target.url, None, &cancel).await?;
+    let (mut ws, cert_sha256) =
+        connect_ws(&target.url, Arc::new(Mutex::new(None)), &cancel).await?;
     let reg = build_register_message(None);
     ws.send(Message::Text(reg.to_string().into()))
         .await
@@ -935,6 +1039,7 @@ struct PointerHandle {
 struct WebosClientInner {
     config: WebosConfig,
     resolved_url: AsyncMutex<Option<String>>,
+    pinned_cert_sha256: Arc<Mutex<Option<String>>>,
     ssap: AsyncMutex<Option<SsapHandle>>,
     pointer: AsyncMutex<Option<PointerHandle>>,
     /// Non-blocking snapshot of the latest open pointer sender for sync `cancel_drag`.
@@ -959,10 +1064,12 @@ pub struct WebosClient {
 impl WebosClient {
     pub fn new(config: WebosConfig) -> Self {
         let initial_url = config.url.clone();
+        let initial_pin = config.cert_sha256.clone();
         Self {
             inner: Arc::new(WebosClientInner {
                 config,
                 resolved_url: AsyncMutex::new(initial_url),
+                pinned_cert_sha256: Arc::new(Mutex::new(initial_pin)),
                 ssap: AsyncMutex::new(None),
                 pointer: AsyncMutex::new(None),
                 pointer_tx: Mutex::new(None),
@@ -970,6 +1077,10 @@ impl WebosClient {
                 shutdown: CancellationToken::new(),
             }),
         }
+    }
+
+    fn pinned_cert_sha256(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.inner.pinned_cert_sha256)
     }
 
     pub fn toasts_enabled(&self) -> bool {
@@ -1006,7 +1117,7 @@ impl WebosClient {
         let expected_fp = self.inner.config.cert_sha256.clone();
 
         let (mut ws, observed_fp) =
-            connect_ws(&url, expected_fp.clone(), &self.inner.shutdown).await?;
+            connect_ws(&url, self.pinned_cert_sha256(), &self.inner.shutdown).await?;
         let reg = build_register_message(self.inner.config.client_key.as_deref());
         ws.send(Message::Text(reg.to_string().into()))
             .await
@@ -1134,6 +1245,8 @@ impl WebosClient {
         let pending_r = pending.clone();
         let cancel_r = conn_cancel.clone();
         tokio::spawn(async move {
+            let mut close_reason = "SSAP connection closed".to_owned();
+            let mut standby = false;
             loop {
                 let item = tokio::select! {
                     biased;
@@ -1155,13 +1268,22 @@ impl WebosClient {
                             let _ = strong.send(Message::Pong(data));
                         }
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Close(frame))) => {
+                        standby = is_standby_close(frame.as_ref());
+                        close_reason = format_close_reason(frame);
+                        break;
+                    }
+                    Some(Err(_)) | None => break,
                     _ => {}
                 }
             }
             alive_r.store(false, Ordering::Release);
             cancel_r.cancel();
-            drain_pending(&pending_r, "SSAP connection closed");
+            if standby {
+                drain_pending_standby(&pending_r, &close_reason);
+            } else {
+                drain_pending(&pending_r, &close_reason);
+            }
         });
 
         let handle = SsapHandle {
@@ -1222,6 +1344,9 @@ impl WebosClient {
             match timeout(RPC_TIMEOUT, orx).await {
                 Ok(Ok(Ok(val))) => return Ok(val),
                 Ok(Ok(Err(err))) => {
+                    if err.is::<TvStandbyError>() {
+                        return Err(err);
+                    }
                     if allow_retry_after_send
                         && attempt == 0
                         && !handle.alive.load(Ordering::Acquire)
@@ -1270,10 +1395,12 @@ impl WebosClient {
             .filter(|s| !s.is_empty())
             .with_context(|| format!("Missing socketPath in pointer socket response: {resp}"))?
             .to_owned();
+        let origin_url = self.resolve_url().await?;
+        validate_tv_sub_url(&socket_path, &origin_url, "wss", "ws", "pointer socket")?;
 
         let (ws, _) = connect_ws(
             &socket_path,
-            self.inner.config.cert_sha256.clone(),
+            self.pinned_cert_sha256(),
             &self.inner.shutdown,
         )
         .await
@@ -1377,6 +1504,15 @@ fn drain_pending(pending: &Mutex<HashMap<String, oneshot::Sender<Result<Value>>>
     }
 }
 
+fn drain_pending_standby(
+    pending: &Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>,
+    reason: &str,
+) {
+    for (_, tx) in pending.lock().unwrap().drain() {
+        let _ = tx.send(Err(TvStandbyError(reason.to_owned()).into()));
+    }
+}
+
 type LatestFrame = Arc<Mutex<Option<(Vec<u8>, Instant)>>>;
 
 struct MjpegGuard {
@@ -1410,13 +1546,16 @@ impl WebosCapture {
         dimensions: Dimensions,
         mirror: Option<Mirror>,
     ) -> Self {
-        let http = Client::builder()
-            .danger_accept_invalid_certs(true)
+        let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
-            .pool_max_idle_per_host(2)
-            .build()
-            .unwrap_or_else(|_| Client::new());
+            .pool_max_idle_per_host(2);
+        if let Ok(tls_cfg) =
+            build_pinned_tls_config(client.pinned_cert_sha256(), Arc::new(Mutex::new(None)))
+        {
+            builder = builder.use_preconfigured_tls(tls_cfg);
+        }
+        let http = builder.build().unwrap_or_else(|_| Client::new());
         Self {
             client,
             http,
@@ -1510,9 +1649,11 @@ impl WebosCapture {
             .as_str()
             .filter(|s| !s.is_empty())
             .with_context(|| format!("Missing imageUri in executeOneShot response: {resp}"))?;
+        let origin_url = self.client.resolve_url().await?;
+        let image_url = validate_tv_sub_url(image_uri, &origin_url, "https", "http", "screenshot")?;
         let img_resp = self
             .http
-            .get(image_uri)
+            .get(image_url)
             .timeout(Duration::from_secs(5))
             .send()
             .await
@@ -1737,6 +1878,9 @@ impl Webos {
         }
 
         let (cur_x, cur_y) = self.logical_pos.unwrap_or((0, 0));
+        // Invalidate tracked pointer position before issuing relative moves so an
+        // interrupted move forces corner recalibration on the next pointer action.
+        self.logical_pos = None;
         let (steps, moved_x, moved_y) = plan_pointer_steps(target_x - cur_x, target_y - cur_y);
         let down_flag = if down { 1 } else { 0 };
         if down && steps.is_empty() {
@@ -2061,7 +2205,7 @@ mod tests {
         let fp_a = cert_sha256_hex(&cert_a);
         let observed = Arc::new(Mutex::new(None));
         let verifier = PinningLanTvCertVerifier {
-            expected_sha256: Some(fp_a.clone()),
+            pinned_sha256: Arc::new(Mutex::new(Some(fp_a.clone()))),
             observed_sha256: observed.clone(),
         };
         let name = ServerName::try_from("localhost").unwrap();
@@ -2075,6 +2219,59 @@ mod tests {
             .verify_server_cert(&cert_b, &[], &name, &[], UnixTime::now())
             .unwrap_err();
         assert!(err.to_string().contains("certificate changed"));
+
+        // First-sight pinning locks the observed fingerprint for subsequent handshakes.
+        let shared_pin = Arc::new(Mutex::new(None));
+        let first_sight = PinningLanTvCertVerifier {
+            pinned_sha256: shared_pin.clone(),
+            observed_sha256: Arc::new(Mutex::new(None)),
+        };
+        assert!(
+            first_sight
+                .verify_server_cert(&cert_a, &[], &name, &[], UnixTime::now())
+                .is_ok()
+        );
+        assert_eq!(shared_pin.lock().unwrap().as_deref(), Some(fp_a.as_str()));
+        assert!(
+            first_sight
+                .verify_server_cert(&cert_b, &[], &name, &[], UnixTime::now())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sub_url_and_upnp_validation_enforces_host_and_scheme() {
+        let ip = "wss://192.168.1.50:3001";
+        let named = "wss://lgwebostv.local:3001";
+        for (candidate, origin, allowed) in [
+            ("https://192.168.1.50:3001/shot.jpg", ip, true),
+            ("https://192.168.1.50:3001/shot.jpg", named, true),
+            ("http://192.168.1.50:3000/shot.jpg", ip, false),
+            (
+                "http://192.168.1.50:3000/shot.jpg",
+                "ws://192.168.1.50:3000",
+                true,
+            ),
+            ("https://192.168.1.99:3001/shot.jpg", ip, false),
+            ("https://evil.example/shot.jpg", ip, false),
+            ("https://evil.example/shot.jpg", named, false),
+        ] {
+            assert_eq!(
+                validate_tv_sub_url(candidate, origin, "https", "http", "screenshot").is_ok(),
+                allowed,
+                "{candidate} from {origin}"
+            );
+        }
+        for (location, allowed) in [
+            ("http://192.168.1.50:1234/desc.xml", true),
+            ("http://192.168.1.99:1234/desc.xml", false),
+            ("https://192.168.1.50:1234/desc.xml", false),
+        ] {
+            assert_eq!(
+                validate_upnp_location(location, "192.168.1.50").is_some(),
+                allowed
+            );
+        }
     }
 
     #[test]
