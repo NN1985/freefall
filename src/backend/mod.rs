@@ -46,6 +46,8 @@ use crate::{
 use android::Android;
 pub use capture::{Capture, OutputTransform};
 use capture::{Compositor, Monitor, Source, current_compositor};
+#[cfg(test)]
+pub(crate) use ios::tests::mock_ios_options;
 use ios::{Ios, IosCapture};
 use linux::Linux;
 use webos::{Webos, WebosCapture, WebosClient, WebosConfig};
@@ -689,7 +691,7 @@ mod tests {
 
     #[tokio::test]
     async fn wda_enables_ios_input_with_no_drawing() -> Result<()> {
-        let opts = Options::parse_from(["freefall", "--mode", "ios", "--no-overlay"]);
+        let opts = mock_ios_options(&["--no-overlay"]).await;
         let mut device = Backend::open(&opts).await?;
         assert!(matches!(device.input, Input::Ios(_)));
         assert!(!device.screen.ink);
