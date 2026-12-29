@@ -10,7 +10,6 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
-import android.util.Log
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import io.github.colonelpanic8.freefall.assistant.AssistantCuePlayer
@@ -30,6 +29,7 @@ import io.github.colonelpanic8.freefall.control.ScreenPrimitives
 import io.github.colonelpanic8.freefall.control.ScreenRouteStatus
 import io.github.colonelpanic8.freefall.control.ShizukuControlHost
 import io.github.colonelpanic8.freefall.control.ShizukuRouteTracker
+import io.github.colonelpanic8.freefall.data.AppLog
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.TtsMode
 import io.github.colonelpanic8.freefall.notifications.FreefallNotificationListener
@@ -382,6 +382,11 @@ class FreefallController(
         val attempt = SessionAttempt(profile, shizukuHost, settings.current.allowLockedAssistant)
         current = attempt
         lastAttemptId = attempt.id
+        AppLog.i(
+            TAG,
+            "Session ${attempt.id} starting: mode=${profile.mode} virtual=${profile.virtualDisplay} tv=${profile.tv != null} " +
+                "routes=${settings.current.backends} effort=${settings.current.effort} mic=$micWanted",
+        )
         mutableSession.value =
             SessionUiState(
                 lifecycle = SessionLifecycle.STARTING,
@@ -395,7 +400,7 @@ class FreefallController(
             scope.launch(start = CoroutineStart.LAZY) {
                 val budget =
                     StartupBudget(SystemClock::elapsedRealtime, { stage, elapsed ->
-                        Log.i(TAG, "Session ${attempt.id} +${elapsed}ms $stage")
+                        AppLog.i(TAG, "Session ${attempt.id} +${elapsed}ms $stage")
                         scope.launch {
                             if (owns(attempt) && mutableSession.value.lifecycle == SessionLifecycle.STARTING) {
                                 mutableSession.value = mutableSession.value.copy(statusLine = "$stage…")
@@ -422,7 +427,7 @@ class FreefallController(
                     if (!owns(attempt)) return@launch
                     attempt.releaseHeadset = profile.headset?.select(app)
                     val session = createSession(attempt, budget)
-                    val agent = SkydiveAgent(session)
+                    val agent = SkydiveAgent(session, log = { level, message -> AppLog.add(level, "FreefallAgent", message) })
                     attempt.session = session
                     attempt.agent = agent
                     if (attempt.muted) session.toggleMute()
@@ -450,9 +455,9 @@ class FreefallController(
                                     )
                             }
                         }
-                    Log.i(
+                    AppLog.i(
                         TAG,
-                        "Session ${attempt.id} finished outcome=${result.outcome} effects=${result.effects} refused=${result.refusals}",
+                        "Session ${attempt.id} finished outcome=${result.outcome} effects=${result.effects} refused=${result.refusals}: ${result.summary}",
                     )
                     if (current === attempt && mutableSession.value.errorBanner == null) {
                         mutableSession.value =
@@ -470,7 +475,10 @@ class FreefallController(
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    Log.w(TAG, "Startup failed during ${budget.stage}: ${error.javaClass.simpleName}")
+                    AppLog.w(
+                        TAG,
+                        "Startup failed during ${budget.stage}: ${(error as? SkydiveFailure)?.message ?: error.javaClass.simpleName}",
+                    )
                     if (owns(attempt)) {
                         mutableSession.value =
                             SessionUiState(errorBanner = (error as? SkydiveFailure)?.message ?: "Freefall could not start. Try again.")
@@ -495,6 +503,7 @@ class FreefallController(
         reason: String? = null,
     ) {
         if (!owns(attempt)) return
+        AppLog.i(TAG, "Session ${attempt.id} stopping: ${reason ?: "ended by you"}")
         mutableSession.value = mutableSession.value.copy(lifecycle = SessionLifecycle.STOPPING, errorBanner = reason, speaking = false)
         mutableVirtualPreview.value = null
         attempt.agent?.cancel() ?: attempt.job.cancel()
@@ -634,7 +643,7 @@ class FreefallController(
                 throw error
             } catch (error: Exception) {
                 if (owns(attempt)) {
-                    Log.w(TAG, "Preview input failed: ${error.javaClass.simpleName}")
+                    AppLog.w(TAG, "Preview input failed: ${error.javaClass.simpleName}")
                     val screen = attempt.profile.tv?.name ?: "the virtual display"
                     Toast.makeText(app, "Could not control $screen.", Toast.LENGTH_SHORT).show()
                 }
@@ -893,7 +902,7 @@ class FreefallController(
         try {
             local.bindSocket(socket)
         } catch (error: IOException) {
-            Log.w(TAG, "Searching for TVs on the default network", error)
+            AppLog.w(TAG, "Searching for TVs on the default network", error)
         }
     }
 

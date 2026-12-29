@@ -347,6 +347,8 @@ pub enum SessionEvent {
     PlannerActivity(Box<PlannerActivity>),
     PlannerReview(ReviewChange),
     Log(String),
+    /// Command and protocol activity, shown only when log details are on.
+    Debug(String),
     ActionsPaused(bool),
     /// Desktop actions are waiting for the person at the computer.
     LocalInput(bool),
@@ -598,6 +600,25 @@ pub fn stats(trace: &Trace, event: &Value) {
     );
 }
 
+/// Describes a command for the log without revealing what it types or writes.
+fn command_summary(cmd: &Value) -> String {
+    let kind = cmd["type"].as_str().unwrap_or("unknown command");
+    let mut summary = marker_text(kind.strip_prefix("computer.").unwrap_or(kind)).to_string();
+    if let Some(text) = cmd["text"].as_str().or_else(|| cmd["character"].as_str()) {
+        summary.push_str(&format!(" ({} characters)", text.chars().count()));
+    }
+    if let (Some(x), Some(y)) = (cmd["x"].as_f64(), cmd["y"].as_f64()) {
+        summary.push_str(&format!(" at {x:.0}, {y:.0}"));
+    }
+    for field in ["button", "key", "name"] {
+        // A single character can be part of a password.
+        if let Some(value) = cmd[field].as_str().filter(|v| v.chars().count() > 1) {
+            summary.push_str(&format!(" {}", marker_text(value)));
+        }
+    }
+    summary
+}
+
 pub fn log(trace: &Trace, message: &str) {
     println!("{message}");
     trace.record("ui", &json!({"message":message}));
@@ -724,6 +745,13 @@ impl Session<'_> {
     fn cancel_speech(&self, readback: &mut Option<Readback>) {
         *readback = None;
         clear_speech(self.opts.transport());
+    }
+
+    fn debug(&self, message: impl std::fmt::Display) {
+        self.notify(SessionEvent::Debug(format!(
+            "[{:.2}s] {message}",
+            self.start.elapsed().as_secs_f64()
+        )));
     }
 
     fn disconnected(&self, reason: impl std::fmt::Display) {
@@ -1078,6 +1106,9 @@ impl Session<'_> {
                         marker_text(kind),
                         marker_text(&raw.chars().take(500).collect::<String>())
                     );
+                    if kind != "computer.commands" {
+                        self.debug(format_args!("Received {}", marker_text(kind)));
+                    }
                     let command = match kind {
                         "error" if !*self.ready.borrow() => {
                             bail!("{}", protocol::startup_error(&event["error"]));
@@ -1505,6 +1536,7 @@ impl Session<'_> {
                         };
                         let drawing = ink::is_drawing(kind);
                         let is_wait = matches!(kind, "computer.wait" | "computer.sleep");
+                        let began = Instant::now();
                         let result = if (held || superseded) && !always_allowed && !is_wait {
                             Err(anyhow!("Waiting for an accepted planner directive"))
                         } else if batch_denied && !always_allowed {
@@ -1580,6 +1612,18 @@ impl Session<'_> {
                             self.set_working(false);
                         }
                         results.push(protocol::result(id, self.start, result.is_ok()));
+                        if !is_wait || result.is_err() {
+                            self.debug(format_args!(
+                                "{} {} in {} ms",
+                                command_summary(cmd),
+                                if result.is_ok() {
+                                    "succeeded"
+                                } else {
+                                    "failed"
+                                },
+                                began.elapsed().as_millis()
+                            ));
+                        }
                         let reply_text = if reply {
                             // Keep X11 placement instructions out of the planner, bar, logs, and speech.
                             #[cfg(target_os = "linux")]
@@ -5278,6 +5322,31 @@ exec "$CAT" tile.jpg
         }
         assert_eq!(replies, vec!["Settings is open"]);
         Ok(())
+    }
+
+    #[test]
+    fn command_summaries_never_reveal_typed_text() {
+        for (cmd, expected) in [
+            (
+                json!({"type":"computer.click","x":10,"y":20.4,"button":"left"}),
+                "click at 10, 20 left",
+            ),
+            (
+                json!({"type":"computer.text","text":"hunter2"}),
+                "text (7 characters)",
+            ),
+            (
+                json!({"type":"computer.press","character":"h"}),
+                "press (1 characters)",
+            ),
+            (json!({"type":"computer.press","key":"h"}), "press"),
+            (
+                json!({"type":"computer.press","key":"enter"}),
+                "press enter",
+            ),
+        ] {
+            assert_eq!(command_summary(&cmd), expected);
+        }
     }
 
     #[tokio::test]

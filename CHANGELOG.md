@@ -2,6 +2,12 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Android: **Settings → Log** shows connection steps, each action and any problems, with timings. You can filter, copy or share it, and error messages link to it. Typed text, replies and notifications are left out, and the log is kept only until Freefall closes.
+- On Linux and Windows, turn on **Details** in the control bar's log to see each command, whether it worked and how long it took. Set `log_details = true` in `config.toml` to keep it on.
+
 ## [0.21.0]
 
 ### Fixed

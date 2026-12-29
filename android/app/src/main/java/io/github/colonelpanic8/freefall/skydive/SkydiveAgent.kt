@@ -2,6 +2,7 @@ package io.github.colonelpanic8.freefall.skydive
 
 import io.github.colonelpanic8.freefall.auth.obj
 import io.github.colonelpanic8.freefall.auth.str
+import io.github.colonelpanic8.freefall.data.LogLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -91,6 +92,7 @@ internal enum class Refusal(
 class SkydiveAgent(
     private val session: SkydiveSession,
     private val nanoTime: () -> Long = System::nanoTime,
+    private val log: (LogLevel, String) -> Unit = { _, _ -> },
 ) {
     private val control = Any()
 
@@ -363,13 +365,16 @@ class SkydiveAgent(
                 put("submission_id", UUID.randomUUID().toString())
             }
         sentRevision = correction.revision
+        log(LogLevel.INFO, "Sent a message (${correction.text.length} characters)")
         progress(SessionPhase.THINKING, "Sending your message…")
     }
 
     private suspend fun receive(event: JsonObject): SessionResult? {
         currentCoroutineContext().ensureActive()
         if (interrupted || isStopped) return null
-        when (event.str("type")) {
+        val eventType = event.str("type")
+        if (eventType != "computer.commands") log(LogLevel.DEBUG, "Received ${eventType?.takeIf(CODE::matches) ?: "an unknown event"}")
+        when (eventType) {
             "input.accepted" -> {
                 if (pending.remove(event.str("client_event_id")) && pending.isEmpty()) {
                     progress(SessionPhase.THINKING, "Message received")
@@ -413,6 +418,7 @@ class SkydiveAgent(
                 val code = event.code("code", "type", "reason")
                 val notice = "Skydive reported an error${code?.let { " ($it)" }.orEmpty()}."
                 // An unconfirmed message blocks every later command, so the session cannot continue.
+                log(LogLevel.WARNING, notice)
                 if (pending.isNotEmpty()) return failure(notice)
                 progress(SessionPhase.LISTENING, notice)
             }
@@ -459,6 +465,9 @@ class SkydiveAgent(
                         uptimeMillis() < visibleSince + UNTIMED_COMMAND_MILLIS
                     }
             var refusal: Refusal? = null
+            var rejection: String? = null
+            var waited = false
+            val began = nanoTime()
             var output: String? = null
             var succeeded = false
             val type = command.str("type").orEmpty()
@@ -489,6 +498,7 @@ class SkydiveAgent(
                         }
 
                         is ScreenCommand.Wait -> {
+                            waited = true
                             progress(SessionPhase.ACTING, "Waiting…")
                             val correction = withTimeoutOrNull(action.millis) { corrections.receive() }
                             if (correction != null) {
@@ -520,6 +530,7 @@ class SkydiveAgent(
                     }
                 } catch (error: SkydiveFailure) {
                     succeeded = false
+                    rejection = error.message
                     val failed = failure(checkNotNull(error.message))
                     if (connected) session.showStopReason(failed.summary)
                     terminal = failed
@@ -529,6 +540,7 @@ class SkydiveAgent(
                     val kind = type.removePrefix("computer.").takeIf(CODE::matches) ?: "unrecognized"
                     val skipped = "Skipped $kind" + (error as? SkydiveRejected)?.let { ": ${it.reason}" }.orEmpty()
                     if (drawing) skippedDrawings++
+                    rejection = (error as? SkydiveRejected)?.reason
                     refusal =
                         when (error) {
                             is SkydivePointerLost -> Refusal.SCREEN_CHANGED_LOOK_AGAIN
@@ -549,7 +561,13 @@ class SkydiveAgent(
                 refusal = refusal(stale || !ready)
                 if (!broken) refused(type, refusal)
             }
-            if (!succeeded) broken = true
+            if (!succeeded) {
+                broken = true
+                val reason = rejection ?: refusal?.message ?: "it could not be performed"
+                log(LogLevel.WARNING, "${summary(type, command)} did not run: $reason")
+            } else if (!waited) {
+                log(LogLevel.DEBUG, "${summary(type, command)} succeeded in ${(nanoTime() - began) / 1_000_000} ms")
+            }
             val receipt =
                 buildJsonObject {
                     put("command_id", id)
@@ -574,6 +592,17 @@ class SkydiveAgent(
             if (hangup) delay(HANGUP_FLUSH_MILLIS)
         }
         return terminal
+    }
+
+    /** Describes a command without revealing what it types or writes. */
+    private fun summary(
+        type: String,
+        command: JsonObject,
+    ): String {
+        val kind = type.removePrefix("computer.").takeIf(CODE::matches) ?: "An unknown command"
+        val length = (command.str("text") ?: command.str("character"))?.length
+        val point = commands.pointer?.takeIf { type in POINTER_COMMANDS }
+        return kind + length?.let { " ($it characters)" }.orEmpty() + point?.let { " at ${it.x}, ${it.y}" }.orEmpty()
     }
 
     private fun refusal(stale: Boolean): Refusal =

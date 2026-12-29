@@ -2,7 +2,7 @@ package io.github.colonelpanic8.freefall.skydive
 
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
+import io.github.colonelpanic8.freefall.data.AppLog
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -121,6 +121,7 @@ internal class SkydivePeer(
     private val pcDisconnected = AtomicBoolean()
 
     private fun disconnected(error: SkydiveFailure = SkydiveDisconnected()) {
+        if (!closed.get()) AppLog.w(TAG, "Connection lost: ${error.message}")
         iceDisconnected.set(false)
         pcDisconnected.set(false)
         handler.removeCallbacks(disconnectTimeout)
@@ -136,7 +137,7 @@ internal class SkydivePeer(
             override fun onSignalingChange(state: PeerConnection.SignalingState) = Unit
 
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
-                Log.i(TAG, "ICE state=$state")
+                AppLog.i(TAG, "ICE state=$state")
                 when (state) {
                     PeerConnection.IceConnectionState.FAILED, PeerConnection.IceConnectionState.CLOSED -> {
                         disconnected()
@@ -179,7 +180,7 @@ internal class SkydivePeer(
             override fun onRenegotiationNeeded() = Unit
 
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
-                Log.i(TAG, "PeerConnection state=$newState")
+                AppLog.i(TAG, "PeerConnection state=$newState")
                 when (newState) {
                     PeerConnection.PeerConnectionState.FAILED, PeerConnection.PeerConnectionState.CLOSED -> {
                         disconnected()
@@ -300,7 +301,7 @@ internal class SkydivePeer(
                 if (opened.isCancelled) throw SkydiveDisconnected()
                 val description = connection.localDescription?.description ?: throw SkydiveFailure("WebRTC did not produce a screen offer.")
                 val count = description.lineSequence().count { it.startsWith("a=candidate:") }
-                Log.i(TAG, "ICE gathering complete=$complete candidates=$count")
+                AppLog.i(TAG, "ICE gathering complete=$complete candidates=$count")
                 if (count == 0) throw OfferNotSent()
                 description
             }
@@ -314,7 +315,7 @@ internal class SkydivePeer(
             opened.await()
             created.await()
         }
-        Log.i(TAG, "WebRTC data channel opened and session.created received")
+        AppLog.i(TAG, "WebRTC data channel opened and session.created received")
         source.capturerObserver.onCapturerStarted(true)
     }
 

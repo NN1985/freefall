@@ -136,6 +136,21 @@ class SkydiveAgentTest {
         }
 
     @Test
+    fun `the log explains commands without revealing typed text`() =
+        runTest {
+            val lines = mutableListOf<String>()
+            val logged = SkydiveAgent(peer, log = { _, message -> lines += message })
+            peer.execute = { if (peer.inputs.size == 2) throw SkydiveRejected("no text field is focused") }
+            peer.batch(ready("first", """"type":"computer.text","text":"hunter2""""))
+            peer.batch(ready("second", """"type":"computer.text","text":"hunter2""""))
+            peer.batch(done)
+            logged.run("Open the vault") {}
+            assertTrue(lines.any { it.startsWith("text (7 characters) succeeded") })
+            assertTrue("text (7 characters) did not run: no text field is focused" in lines)
+            assertFalse(lines.any { "hunter2" in it || "vault" in it })
+        }
+
+    @Test
     fun `a service error ends the session only while a message is unconfirmed`() =
         runTest {
             val error = """{"type":"error","error":{"code":"invalid_event"}}"""

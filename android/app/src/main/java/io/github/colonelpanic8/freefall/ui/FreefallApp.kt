@@ -160,6 +160,7 @@ internal fun FreefallApp(
     val signedIn = account != null
     val tv = tvs.firstOrNull { it.id == settings.tvTarget }
     val ready = signedIn && (tv != null || screenControl.ready)
+    var settingsPage by remember { mutableStateOf(SettingsPage.MAIN) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -208,6 +209,10 @@ internal fun FreefallApp(
                             ErrorBanner(
                                 message = error,
                                 onDismiss = onDismissError,
+                                onViewLog = {
+                                    settingsPage = SettingsPage.LOG
+                                    onOpenSettings()
+                                },
                                 onRestartShizuku = if (showShizukuRecovery && screenControl.shizukuReady) onRestartShizuku else null,
                                 onOpenShizuku = if (showShizukuRecovery) onOpenShizuku else null,
                             )
@@ -380,7 +385,10 @@ internal fun FreefallApp(
             ignoringBatteryOptimizations = ignoringBatteryOptimizations,
             shizukuSupported = shizukuSupported,
             virtualDisplaySupported = virtualDisplaySupported,
-            onDismiss = onCloseSettings,
+            onDismiss = {
+                settingsPage = SettingsPage.MAIN
+                onCloseSettings()
+            },
             onEffortChange = onEffortChange,
             onCustomInstructionsChange = onCustomInstructionsChange,
             onPreferredRouteChange = onPreferredRouteChange,
@@ -408,6 +416,7 @@ internal fun FreefallApp(
             tvs = tvs,
             tvSetup = tvSetup,
             tvActions = tvActions,
+            initialPage = settingsPage,
         )
     }
 }
@@ -1024,6 +1033,7 @@ private fun ReplyCard(
 private fun ErrorBanner(
     message: String,
     onDismiss: () -> Unit,
+    onViewLog: () -> Unit,
     onRestartShizuku: (() -> Unit)? = null,
     onOpenShizuku: (() -> Unit)? = null,
 ) {
@@ -1048,6 +1058,9 @@ private fun ErrorBanner(
                     color = colors.onErrorContainer,
                     modifier = Modifier.weight(1f),
                 )
+                TextButton(onClick = onViewLog) {
+                    Text("Log", color = colors.onErrorContainer)
+                }
                 TextButton(onClick = onDismiss) {
                     Text("Dismiss", color = colors.onErrorContainer)
                 }
@@ -1352,7 +1365,7 @@ private fun VirtualDisplayViewport(
     )
 }
 
-private fun copyText(
+internal fun copyText(
     context: Context,
     value: String,
     label: String,

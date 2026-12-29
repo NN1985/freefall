@@ -6,9 +6,9 @@ import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import io.github.colonelpanic8.freefall.SessionLifecycle
 import io.github.colonelpanic8.freefall.SessionUiState
+import io.github.colonelpanic8.freefall.data.AppLog
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
@@ -71,14 +71,14 @@ internal class AssistantCuePlayer {
                     .setBufferSizeInBytes(samples.size * 2)
                     .build()
             } catch (error: RuntimeException) {
-                Log.w(TAG, "Could not create the $cue cue", error)
+                AppLog.w(TAG, "Could not create the $cue cue", error)
                 return
             }
         try {
             track.write(samples, 0, samples.size)
             track.play()
         } catch (error: RuntimeException) {
-            Log.w(TAG, "Could not play the $cue cue", error)
+            AppLog.w(TAG, "Could not play the $cue cue", error)
             track.release()
             return
         }

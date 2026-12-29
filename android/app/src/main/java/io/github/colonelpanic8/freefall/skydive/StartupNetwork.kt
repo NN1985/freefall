@@ -4,7 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.util.Log
+import io.github.colonelpanic8.freefall.data.AppLog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
@@ -41,7 +41,7 @@ internal class StartupNetwork(
                 usable = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                     capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                 ready.value = network.takeIf { usable && !blocked }
-                Log.i(
+                AppLog.i(
                     "FreefallNetwork",
                     "Default network validated=$usable vpn=${capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)}",
                 )

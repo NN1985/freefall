@@ -245,6 +245,9 @@ pub struct ConfigFile {
     pub bar_corner_radius: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub close_to_tray: Option<bool>,
+    /// Show each command and protocol event in the control bar's log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_details: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows_show_hotkey: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -690,6 +693,7 @@ mod tests {
             bar_theme: Some(BarTheme::Dark),
             bar_corner_radius: Some(12),
             close_to_tray: Some(true),
+            log_details: Some(true),
             windows_show_hotkey: Some("Ctrl+Alt+F".into()),
             windows_stop_hotkey: Some("Ctrl+Alt+S".into()),
             auto_update: Some(false),
