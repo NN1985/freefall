@@ -1468,10 +1468,6 @@ impl Session<'_> {
                         if !executed.insert(id.to_owned()) {
                             continue;
                         }
-                        if stop {
-                            results.push(protocol::result(id, self.start, false));
-                            continue;
-                        }
                         let arrived = received;
                         let (superseded, (started, received)) = streaming
                             .remove(id)
@@ -1486,6 +1482,7 @@ impl Session<'_> {
                             self.set_working(true);
                         }
                         // `stop` finishes a request, `hangup` ends the session.
+                        let ended = stop;
                         let finished = kind == "computer.stop";
                         stop |= kind == "computer.hangup"
                             || finished && !self.opts.accepts_follow_ups();
@@ -1547,6 +1544,8 @@ impl Session<'_> {
                             Err(anyhow!("Waiting for an accepted planner directive"))
                         } else if batch_denied && !always_allowed {
                             Err(anyhow!("Skipped after unapproved confirmation"))
+                        } else if ended && !drawing && !always_allowed {
+                            Err(anyhow!("Skipped after the session ended"))
                         } else if batch_failed && !drawing && !always_allowed {
                             Err(anyhow!("Skipped after failed command in batch"))
                         } else if kind == "computer.confirm" {
@@ -2334,7 +2333,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ending_the_session_blocks_later_clicks_in_the_same_batch() -> Result<()> {
+    async fn ending_the_session_blocks_later_input_in_the_same_batch() -> Result<()> {
         for (args, kind, click_allowed) in [
             (&["--interactive", "--no-mic"][..], "computer.hangup", false),
             (&["--prompt", "x", "--no-mic"], "computer.stop", false),
@@ -2344,6 +2343,8 @@ mod tests {
             let trace = Trace::default();
             let mut backend = Backend::open(&opts).await?;
             let (session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+            let (observer, mut events) = mpsc::unbounded_channel();
+            let session = session.with_observer(observer);
             session.freshness.record_delivery(0);
             let (tx, rx) = mpsc::channel(1);
             tx.send(Command::RemoteBatch {
@@ -2355,7 +2356,9 @@ mod tests {
                 event: json!({"type":"computer.commands","updates":[
                     {"op":"ready","command_id":"end","command":{"type":kind}},
                     {"op":"ready","command_id":"late","command":{"type":"computer.click","x":100,"y":100}},
-                    {"op":"ready","command_id":"target","command":{"type":"computer.click","x":310,"y":360}}
+                    {"op":"ready","command_id":"target","command":{"type":"computer.click","x":310,"y":360}},
+                    {"op":"ready","command_id":"answer","command":{"type":"text1","points":[[64,32]],"text":"All done"}},
+                    {"op":"ready","command_id":"release","command":{"type":"computer.release"}}
                 ]}),
             })
             .await?;
@@ -2367,9 +2370,22 @@ mod tests {
                     ("end", true),
                     ("late", click_allowed),
                     ("target", click_allowed),
+                    ("answer", true),
+                    ("release", true),
                 ],
             );
             assert_eq!(backend.step, if click_allowed { 2 } else { 1 });
+            let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::Reply(text) if text == "All done"))
+            );
+            let skipped = events
+                .iter()
+                .filter(|e| matches!(e, SessionEvent::Log(text) if text.ends_with("Skipped after the session ended")))
+                .count();
+            assert_eq!(skipped, if click_allowed { 0 } else { 2 });
         }
         Ok(())
     }

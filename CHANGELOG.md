@@ -5,7 +5,7 @@ All notable changes to Freefall are documented in this file.
 ## [Unreleased]
 
 ### Fixed
-- Desktop sessions skip and report as failed any commands that follow a hangup or a session-ending stop in the same batch.
+- Desktop sessions no longer run clicks, typing or other actions that follow a hangup or a session-ending stop in the same batch. They are reported as failed. A closing reply still appears.
 
 ## [0.27.0]
 
