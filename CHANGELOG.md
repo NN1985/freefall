@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Desktop sessions skip and report as failed any commands that follow a hangup or a session-ending stop in the same batch.
+
 ## [0.27.0]
 
 ### Added

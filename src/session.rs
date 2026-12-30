@@ -1468,6 +1468,10 @@ impl Session<'_> {
                         if !executed.insert(id.to_owned()) {
                             continue;
                         }
+                        if stop {
+                            results.push(protocol::result(id, self.start, false));
+                            continue;
+                        }
                         let arrived = received;
                         let (superseded, (started, received)) = streaming
                             .remove(id)
@@ -2326,6 +2330,47 @@ mod tests {
         assert!(rx.try_recv().is_err());
         let recorded = std::fs::read_to_string(path)?;
         assert!(recorded.contains("memory.update"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ending_the_session_blocks_later_clicks_in_the_same_batch() -> Result<()> {
+        for (args, kind, click_allowed) in [
+            (&["--interactive", "--no-mic"][..], "computer.hangup", false),
+            (&["--prompt", "x", "--no-mic"], "computer.stop", false),
+            (&["--interactive", "--no-mic"], "computer.stop", true),
+        ] {
+            let opts = Options::parse_from([&["freefall"], args].concat());
+            let trace = Trace::default();
+            let mut backend = Backend::open(&opts).await?;
+            let (session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+            session.freshness.record_delivery(0);
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(Command::RemoteBatch {
+                received: Instant::now(),
+                actions: ActionState::default(),
+                directive: None,
+                seq: 1,
+                ingress: Some(0),
+                event: json!({"type":"computer.commands","updates":[
+                    {"op":"ready","command_id":"end","command":{"type":kind}},
+                    {"op":"ready","command_id":"late","command":{"type":"computer.click","x":100,"y":100}},
+                    {"op":"ready","command_id":"target","command":{"type":"computer.click","x":310,"y":360}}
+                ]}),
+            })
+            .await?;
+            drop(tx);
+            session.commands(&mut backend, rx, false).await?;
+            check_results(
+                &next_acknowledgment(&mut peer).await?,
+                &[
+                    ("end", true),
+                    ("late", click_allowed),
+                    ("target", click_allowed),
+                ],
+            );
+            assert_eq!(backend.step, if click_allowed { 2 } else { 1 });
+        }
         Ok(())
     }
 
