@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.25.0" date="2026-12-29">
+      <description>
+        <p>On Android, Minimal keeps the sharing indicator small during actions and replies. Freefall now shows when a turn ends and when an interrupt starts a new conversation.</p>
+      </description>
+    </release>
     <release version="0.24.2" date="2026-12-29">
       <description>
         <p>On Android, the voice assistant card is smaller, stays out of the way and no longer dims the screen.</p>

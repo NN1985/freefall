@@ -1,0 +1,3 @@
+* Added: On Android, choose **Minimal** under **Floating controls** for a small translucent sharing indicator. Tap it for the latest reply and **End**, or hold it for settings.
+* Changed: Android shows **Turn ended** when you can follow up in the same session and **New conversation** after an interrupt. Freefall reports connection loss, timeouts and limits when known.
+* Fixed: Android keeps **End** accessible in landscape and accepts taps on the controls during rapid status updates.

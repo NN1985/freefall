@@ -2,13 +2,13 @@
 
 All notable changes to Freefall are documented in this file.
 
-## [Unreleased]
+## [0.25.0]
 
 ### Added
-- On Android, choose **Minimal** under **Floating controls** to keep a small translucent sharing indicator during actions and replies. Tap it for the latest reply and **End**, or hold it for settings.
+- On Android, choose **Minimal** under **Floating controls** for a small translucent sharing indicator. Tap it for the latest reply and **End**, or hold it for settings.
 
 ### Changed
-- Android shows **Turn ended** when you can follow up in the same session. If the session ends, Freefall reports connection loss, timeouts and limits when known.
+- Android shows **Turn ended** when you can follow up in the same session and **New conversation** after an interrupt. Freefall reports connection loss, timeouts and limits when known.
 
 ### Fixed
 - Android keeps **End** accessible in landscape and accepts taps on the controls during rapid status updates.
