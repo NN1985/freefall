@@ -4,9 +4,12 @@ import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.MediaRecorder
+import io.github.colonelpanic8.freefall.watch.WatchLink
+import io.github.colonelpanic8.freefall.watch.WatchMicrophone
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.ScreenEncoderFactory
 import org.webrtc.audio.JavaAudioDeviceModule
+import java.nio.ByteBuffer
 import java.util.concurrent.locks.LockSupport
 
 internal const val LISTENING_AUDIO_SOURCE = MediaRecorder.AudioSource.VOICE_RECOGNITION
@@ -26,33 +29,55 @@ class ScreenWebRtcFactory(
     }
 
     internal val screenFactory: PeerConnectionFactory by lazy {
+        createFactory(sampleRate = 48_000, muted = true) { _, _ -> }
+    }
+
+    /** Hears the watch and never opens this phone's microphone, which Android withholds from a locked phone. */
+    internal fun createWatchFactory(
+        level: MicrophoneLevel,
+        microphone: WatchMicrophone,
+    ): PeerConnectionFactory =
+        createFactory(WatchLink.SAMPLE_RATE, muted = false) { buffer, bytes ->
+            buffer.position(0)
+            microphone.read(buffer, bytes)
+            buffer.position(0)
+            level.observePcm16(buffer, bytes)
+        }
+
+    /** WebRTC hands [fill] a silent 10 ms buffer in place of recorded audio. */
+    private fun createFactory(
+        sampleRate: Int,
+        muted: Boolean,
+        fill: (ByteBuffer, Int) -> Unit,
+    ): PeerConnectionFactory {
         initialized
         var nextBuffer = 0L
-        val silence =
+        val supplied =
             JavaAudioDeviceModule
                 .builder(appContext)
-                .setSampleRate(48_000)
+                .setSampleRate(sampleRate)
                 .setAudioSource(LISTENING_AUDIO_SOURCE)
                 .setUseHardwareAcousticEchoCanceler(false)
                 .setUseHardwareNoiseSuppressor(false)
                 .setEnableVolumeLogger(false)
-                .setAudioBufferCallback { _, _, _, _, _, _ ->
+                .setAudioBufferCallback { buffer, _, _, _, _, _ ->
                     val now = System.nanoTime()
                     nextBuffer = maxOf(now, nextBuffer + 10_000_000L)
                     LockSupport.parkNanos(nextBuffer - now)
+                    fill(buffer, buffer.capacity())
                     nextBuffer
                 }.createAudioDeviceModule()
-        silence.setAudioRecordEnabled(false)
-        silence.setMicrophoneMute(true)
-        silence.setSpeakerMute(true)
-        try {
+        supplied.setAudioRecordEnabled(false)
+        supplied.setMicrophoneMute(muted)
+        supplied.setSpeakerMute(true)
+        return try {
             PeerConnectionFactory
                 .builder()
-                .setAudioDeviceModule(silence)
+                .setAudioDeviceModule(supplied)
                 .setVideoEncoderFactory(ScreenEncoderFactory())
                 .createPeerConnectionFactory()
         } finally {
-            silence.release()
+            supplied.release()
         }
     }
 

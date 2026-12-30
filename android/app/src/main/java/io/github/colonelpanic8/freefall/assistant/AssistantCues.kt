@@ -23,7 +23,7 @@ internal class AssistantCueTracker {
     private var started = false
 
     fun next(state: SessionUiState): AssistantCue? {
-        if (state.active && state.assistantMode) {
+        if (state.active && state.assistantMode && !state.fromWatch) {
             if (!tracking) {
                 tracking = true
                 started = false

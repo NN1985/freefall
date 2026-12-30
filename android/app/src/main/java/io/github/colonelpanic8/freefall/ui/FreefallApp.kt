@@ -918,7 +918,11 @@ private fun ActiveSessionContent(
 
                         session.assistantMode -> {
                             session.statusLine.ifBlank {
-                                "Operating your apps on a virtual display with spoken replies. You can watch below or switch apps."
+                                if (session.fromWatch) {
+                                    "Operating your apps on a virtual display for your watch. You can watch below or switch apps."
+                                } else {
+                                    "Operating your apps on a virtual display with spoken replies. You can watch below or switch apps."
+                                }
                             }
                         }
 

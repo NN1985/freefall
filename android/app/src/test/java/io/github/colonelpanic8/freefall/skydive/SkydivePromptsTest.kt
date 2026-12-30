@@ -31,6 +31,7 @@ class SkydivePromptsTest {
                 tts = true,
                 notifications = "Recent notifications: none",
             ),
+            Mode("watch", SkydiveSignaling.Replies.WATCH, pinch = true, virtualDisplay = true),
         )
 
     private fun Mode.context(customInstructions: String): String {
