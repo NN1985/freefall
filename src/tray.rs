@@ -125,31 +125,41 @@ pub(crate) fn rgba_to_argb32(rgba: &[u8]) -> Vec<u8> {
     argb
 }
 
-/// Icon variants. A session swaps the plain mark for a solid tile, since a small
-/// badge disappears at tray sizes.
+/// Icon variants. Standby outlines the mark and a session puts it on a solid tile,
+/// since a small badge disappears at tray sizes.
 #[cfg(any(target_os = "linux", windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrayIcon {
     Idle,
+    Listening,
     Connecting,
     Live,
 }
 
 #[cfg(any(target_os = "linux", windows, test))]
-impl TrayIcon {
-    pub(crate) const ALL: [Self; 3] = [Self::Idle, Self::Connecting, Self::Live];
+const LISTENING_OUTLINE: [u8; 3] = [0x3b, 0x82, 0xf6];
 
-    pub(crate) fn for_connection(connection: ConnectionState) -> Self {
-        match connection {
-            ConnectionState::Disconnected | ConnectionState::Demo => Self::Idle,
+#[cfg(any(target_os = "linux", windows, test))]
+impl TrayIcon {
+    pub(crate) const ALL: [Self; 4] = [Self::Idle, Self::Listening, Self::Connecting, Self::Live];
+
+    pub(crate) fn for_state(state: TrayState) -> Self {
+        match state.connection {
             ConnectionState::Connecting => Self::Connecting,
             ConnectionState::Connected => Self::Live,
+            ConnectionState::Disconnected | ConnectionState::Demo => {
+                if state.wake_available && state.wake_word && state.wake_ready {
+                    Self::Listening
+                } else {
+                    Self::Idle
+                }
+            }
         }
     }
 
     fn tile(self) -> Option<[u8; 3]> {
         match self {
-            Self::Idle => None,
+            Self::Idle | Self::Listening => None,
             Self::Connecting => Some([0xd9, 0x77, 0x06]),
             Self::Live => Some([0x16, 0xa3, 0x4a]),
         }
@@ -161,26 +171,43 @@ impl TrayIcon {
             mark.resize_exact(size, size, image::imageops::FilterType::Lanczos3)
                 .into_rgba8()
         };
-        let Some(tile) = self.tile() else {
+        if self == Self::Idle {
             return Some(resize(size));
-        };
-        let glyph = resize(size * 13 / 16);
-        let inset = (size - glyph.width()) / 2;
+        }
         let half = size as f32 / 2.0;
-        let radius = size as f32 * 0.24;
-        Some(image::RgbaImage::from_fn(size, size, |x, y| {
-            let corner = |v: u32| ((v as f32 + 0.5 - half).abs() - (half - radius)).max(0.0);
-            let coverage = (radius - corner(x).hypot(corner(y)) + 0.5).clamp(0.0, 1.0);
-            let white = x
-                .checked_sub(inset)
+        // Coverage of a rounded square drawn `edge` pixels inside the icon bounds.
+        let coverage = |x: u32, y: u32, edge: f32| {
+            let radius = size as f32 * 0.24 - edge;
+            let corner = |v: u32| ((v as f32 + 0.5 - half).abs() - (half - edge - radius)).max(0.0);
+            (radius - corner(x).hypot(corner(y)) + 0.5).clamp(0.0, 1.0)
+        };
+        let glyph = resize(size * if self == Self::Listening { 12 } else { 13 } / 16);
+        let inset = (size - glyph.width()) / 2;
+        let glyph_pixel = |x: u32, y: u32| {
+            x.checked_sub(inset)
                 .zip(y.checked_sub(inset))
                 .and_then(|(x, y)| glyph.get_pixel_checked(x, y))
-                .map_or(0.0, |p| f32::from(p[3]) / 255.0);
+                .copied()
+        };
+        let Some(tile) = self.tile() else {
+            let [r, g, b] = LISTENING_OUTLINE;
+            let width = (size as f32 / 11.0).max(1.5);
+            return Some(image::RgbaImage::from_fn(size, size, |x, y| {
+                let ring = coverage(x, y, 0.0) - coverage(x, y, width);
+                if ring > 0.0 {
+                    image::Rgba([r, g, b, (ring * 255.0).round() as u8])
+                } else {
+                    glyph_pixel(x, y).unwrap_or(image::Rgba([0; 4]))
+                }
+            }));
+        };
+        Some(image::RgbaImage::from_fn(size, size, |x, y| {
+            let white = glyph_pixel(x, y).map_or(0.0, |p| f32::from(p[3]) / 255.0);
             let [r, g, b] = tile.map(|c| {
                 let c = f32::from(c);
                 (c + (255.0 - c) * white).round() as u8
             });
-            image::Rgba([r, g, b, (coverage * 255.0).round() as u8])
+            image::Rgba([r, g, b, (coverage(x, y, 0.0) * 255.0).round() as u8])
         }))
     }
 }
@@ -319,7 +346,7 @@ mod linux_impl {
     struct LinuxTrayItem {
         state: TrayState,
         /// Indexed by `TrayIcon`.
-        icons: [Vec<Icon>; 3],
+        icons: [Vec<Icon>; 4],
         on_command: Arc<dyn Fn(TrayCommand) + Send + Sync>,
     }
 
@@ -341,7 +368,7 @@ mod linux_impl {
         }
 
         fn icon_pixmap(&self) -> Vec<Icon> {
-            self.icons[TrayIcon::for_connection(self.state.connection) as usize].clone()
+            self.icons[TrayIcon::for_state(self.state) as usize].clone()
         }
 
         fn tool_tip(&self) -> ToolTip {
@@ -731,7 +758,7 @@ mod windows_impl {
 
     /// Indexed by `TrayIcon`; `owned` lists the handles to destroy.
     struct TrayIcons {
-        handles: [HICON; 3],
+        handles: [HICON; 4],
         owned: Vec<HICON>,
     }
 
@@ -776,7 +803,7 @@ mod windows_impl {
         }
 
         fn get(&self, state: TrayState) -> HICON {
-            self.handles[TrayIcon::for_connection(state.connection) as usize]
+            self.handles[TrayIcon::for_state(state) as usize]
         }
     }
 
@@ -1102,7 +1129,7 @@ mod tests {
     }
 
     #[test]
-    fn session_state_changes_the_tray_icon() {
+    fn tray_icons_have_distinct_edges() {
         let opaque = |icon| {
             let pixmaps = argb_pixmaps(icon);
             assert_eq!(
@@ -1116,16 +1143,65 @@ mod tests {
             let edge = &argb[16 * 4..][..4];
             (edge[0] == 255).then(|| [edge[1], edge[2], edge[3]])
         };
-        let icon = TrayIcon::for_connection;
-        assert_eq!(opaque(icon(ConnectionState::Disconnected)), None);
-        assert_eq!(
-            opaque(icon(ConnectionState::Connecting)),
-            Some([0xd9, 0x77, 0x06])
-        );
-        assert_eq!(
-            opaque(icon(ConnectionState::Connected)),
-            Some([0x16, 0xa3, 0x4a])
-        );
+        assert_eq!(opaque(TrayIcon::Idle), None);
+        assert_eq!(opaque(TrayIcon::Listening), Some(LISTENING_OUTLINE));
+        assert_eq!(opaque(TrayIcon::Connecting), Some([0xd9, 0x77, 0x06]));
+        assert_eq!(opaque(TrayIcon::Live), Some([0x16, 0xa3, 0x4a]));
+    }
+
+    #[test]
+    fn listening_icon_is_hollow_and_sessions_are_filled() {
+        for size in [16, 20, 24, 32, 64] {
+            // Between the edge and the glyph, clear of both except for antialiasing.
+            let inside = |icon: TrayIcon| {
+                let (x, y) = (size / 2, size * 13 / 16);
+                icon.render(size).unwrap().get_pixel(x, y)[3]
+            };
+            assert!(inside(TrayIcon::Listening) < 16, "{size}px");
+            assert_eq!(inside(TrayIcon::Connecting), 255, "{size}px");
+            assert_eq!(inside(TrayIcon::Live), 255, "{size}px");
+        }
+    }
+
+    #[test]
+    fn tray_icon_shows_standby_only_while_the_wake_word_is_heard() {
+        let listening = TrayState {
+            wake_word: true,
+            wake_ready: true,
+            ..TrayState::default()
+        };
+        let icon = TrayIcon::for_state;
+        assert_eq!(icon(TrayState::default()), TrayIcon::Idle);
+        assert_eq!(icon(listening), TrayIcon::Listening);
+        for not_listening in [
+            TrayState {
+                wake_word: false,
+                ..listening
+            },
+            TrayState {
+                wake_ready: false,
+                ..listening
+            },
+            TrayState {
+                wake_available: false,
+                ..listening
+            },
+        ] {
+            assert_eq!(icon(not_listening), TrayIcon::Idle);
+        }
+        for (connection, expected) in [
+            (ConnectionState::Demo, TrayIcon::Listening),
+            (ConnectionState::Connecting, TrayIcon::Connecting),
+            (ConnectionState::Connected, TrayIcon::Live),
+        ] {
+            assert_eq!(
+                icon(TrayState {
+                    connection,
+                    ..listening
+                }),
+                expected
+            );
+        }
     }
 
     #[test]
