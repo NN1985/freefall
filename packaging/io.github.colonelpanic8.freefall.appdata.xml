@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.27.1" date="2026-12-30">
+      <description>
+        <p>Clicks and typing sent after Skydive ends a desktop session no longer run. A closing reply still appears.</p>
+      </description>
+    </release>
     <release version="0.27.0" date="2026-12-30">
       <description>
         <p>Adds a Wear OS app with a complication for talking to Skydive from your watch. Desktop builds are unchanged.</p>
