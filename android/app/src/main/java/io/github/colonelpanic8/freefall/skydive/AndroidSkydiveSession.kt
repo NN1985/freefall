@@ -34,6 +34,7 @@ import io.github.colonelpanic8.freefall.skydive.overlay.HudActions
 import io.github.colonelpanic8.freefall.skydive.overlay.HudTone
 import io.github.colonelpanic8.freefall.skydive.overlay.SkydiveInkOverlay
 import io.github.colonelpanic8.freefall.skydive.overlay.overlayPermissionGranted
+import io.github.colonelpanic8.freefall.watch.WatchMicrophone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -90,6 +91,8 @@ internal class AndroidSkydiveSession(
     private val backgroundSince: StateFlow<Long?> = MutableStateFlow(0L),
     private val forceTts: Boolean = false,
     private val headset: HeadsetRequest? = null,
+    /** Set when a watch started the session. It supplies the microphone and presents every reply. */
+    private val watch: WatchMicrophone? = null,
     private val microphone: () -> String? = { "This session has no microphone." },
     private val unavailable: () -> String?,
     private val onOpenApp: (openSettings: Boolean) -> Unit = {},
@@ -97,6 +100,8 @@ internal class AndroidSkydiveSession(
     private val onMuteChanged: (Boolean) -> Unit = {},
     private val onMicrophoneIssue: (String?) -> Unit = {},
     private val onSpeakingChanged: (Boolean) -> Unit = {},
+    private val onReply: (String) -> Unit = {},
+    private val watchWantsPreview: () -> Boolean = { false },
     private val onPreviewFrame: (VirtualPreviewFrame?) -> Unit = {},
 ) : SkydiveSession {
     private val keyguard = checkNotNull(context.getSystemService(KeyguardManager::class.java))
@@ -229,6 +234,7 @@ internal class AndroidSkydiveSession(
         connecting = true
         tts.stop()
         syncMicrophone()
+        watch?.clear()
     }
 
     fun deactivate() {
@@ -239,9 +245,14 @@ internal class AndroidSkydiveSession(
     }
 
     private fun syncMicrophone() {
-        if (!::peer.isInitialized || !peer.connected) return
+        if (!::peer.isInitialized || !peer.connected) {
+            watch?.open = false
+            return
+        }
         val authorized = !connecting && !stopped && microphoneProblem == null && (isDetached || backgroundSince.value != null)
-        peer.listen(authorized && !ttsSpeaking)
+        val listening = authorized && !ttsSpeaking
+        peer.listen(listening)
+        watch?.open = listening
     }
 
     private fun onTtsSpeakingChanged(speaking: Boolean) {
@@ -255,12 +266,12 @@ internal class AndroidSkydiveSession(
     }
 
     private fun shouldSpeakReply(): Boolean =
-        forceTts ||
-            when (settings.current.ttsMode) {
-                TtsMode.OFF -> false
-                TtsMode.ALWAYS -> true
-                TtsMode.LOCKED -> keyguard.isKeyguardLocked || !power.isInteractive
-            }
+        when {
+            watch != null -> false
+            forceTts -> true
+            settings.current.ttsMode == TtsMode.LOCKED -> keyguard.isKeyguardLocked || !power.isInteractive
+            else -> settings.current.ttsMode == TtsMode.ALWAYS
+        }
 
     private fun hideOverlays(keepBanner: Boolean = false) {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -290,7 +301,12 @@ internal class AndroidSkydiveSession(
             silent = microphone()
             if (goal.isBlank() || forceTts) silent?.let { throw SkydiveFailure(it) }
             if (silent == null) {
-                listeningFactory = factory.createListeningFactory(screenLevel, headset?.preferredInput(audio))
+                listeningFactory =
+                    if (watch != null) {
+                        factory.createWatchFactory(screenLevel, watch)
+                    } else {
+                        factory.createListeningFactory(screenLevel, headset?.preferredInput(audio))
+                    }
             }
             negotiate(goal)
         }
@@ -381,6 +397,7 @@ internal class AndroidSkydiveSession(
     }
 
     private fun recordingProblem(): String? {
+        if (watch != null) return null
         if (audio.isMicrophoneMute) return "Android has disabled microphone access."
         if (Build.VERSION.SDK_INT >= 29) {
             val captures =
@@ -472,8 +489,9 @@ internal class AndroidSkydiveSession(
                             sentGeneration = generation
                             frameScreen = screen
                             if (isDetached) {
-                                if (backgroundSince.value == null) {
-                                    if (started - lastPreviewAt >= PREVIEW_INTERVAL_MS) {
+                                val open = backgroundSince.value == null
+                                if (open || watchWantsPreview()) {
+                                    if (started - lastPreviewAt >= if (open) PREVIEW_INTERVAL_MS else WATCH_PREVIEW_INTERVAL_MS) {
                                         lastPreviewAt = started
                                         previewActive = true
                                         onPreviewFrame(VirtualPreviewFrame(video.snapshot(), display.screenWidth, display.screenHeight))
@@ -547,7 +565,7 @@ internal class AndroidSkydiveSession(
         val changed = resuming || previousIssue != problem
         if (changed) warnAfter = now + 5_000
         val stats = peer.mediaStats?.takeIf { now >= warnAfter }
-        val warning = stats?.problem(problem == null, screenLevel.hasSignal)
+        val warning = stats?.problem(problem == null && watch == null, screenLevel.hasSignal)
         if (now >= statsLoggedAt + 30_000 && stats != null) {
             statsLoggedAt = now
             AppLog.d("FreefallSession", "Sent ${stats.sentFrames ?: 0} video frames and ${stats.sentAudioPackets ?: 0} audio packets")
@@ -644,6 +662,7 @@ internal class AndroidSkydiveSession(
     override suspend fun showReply(text: String?) {
         val clean = text?.trim()?.takeIf { it.isNotEmpty() } ?: return
         withContext(Dispatchers.Main.immediate) {
+            onReply(clean)
             speakIfEnabled(clean)
             if (Build.VERSION.SDK_INT >= 26 && overlayProblem == null) {
                 ensureHudOverlay()?.showReplyPeek(clean)
@@ -842,6 +861,7 @@ internal class AndroidSkydiveSession(
 
     private companion object {
         const val PREVIEW_INTERVAL_MS = 140L
+        const val WATCH_PREVIEW_INTERVAL_MS = 400L
     }
 }
 

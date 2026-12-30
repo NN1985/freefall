@@ -55,6 +55,7 @@ import io.github.colonelpanic8.freefall.tv.LgTvSetup
 import io.github.colonelpanic8.freefall.tv.LgTvStore
 import io.github.colonelpanic8.freefall.tv.PairedTv
 import io.github.colonelpanic8.freefall.tv.SsapClient
+import io.github.colonelpanic8.freefall.watch.WatchMicrophone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -84,10 +85,18 @@ internal data class SessionProfile(
     val forceTts: Boolean,
     val headset: HeadsetRequest? = null,
     val tv: PairedTv? = null,
+    val watch: WatchRequest? = null,
 ) {
     /** Shares something other than the phone's own screen, so Freefall can stay open or the phone can lock. */
     val detached get() = virtualDisplay || tv != null
 }
+
+/** A session started from the watch, which supplies the microphone and presents the replies. */
+internal class WatchRequest(
+    val microphone: WatchMicrophone,
+    /** Whether the watch reads replies aloud. */
+    val spoken: Boolean,
+)
 
 sealed interface AssistantLaunchResult {
     data class Started(
@@ -108,10 +117,13 @@ data class SessionUiState(
     val lifecycle: SessionLifecycle = SessionLifecycle.IDLE,
     val virtualDisplay: Boolean = false,
     val assistantMode: Boolean = false,
+    val fromWatch: Boolean = false,
     val tvName: String? = null,
     val phase: SessionPhase = SessionPhase.CONNECTING,
     val statusLine: String = "",
     val latestReply: String? = null,
+    /** When [latestReply] arrived, in epoch milliseconds. A repeated reply gets a new time. */
+    val repliedAt: Long = 0L,
     val steps: List<PhoneActionStep> = emptyList(),
     val effects: Int = 0,
     val micMuted: Boolean = false,
@@ -195,6 +207,8 @@ class FreefallController(
 
     @Volatile private var current: SessionAttempt? = null
     private var lastAttemptId = 0L
+
+    @Volatile private var watchPreviewUntil = 0L
     private val activeProfile get() = current?.profile
     private val keyguard = checkNotNull(app.getSystemService(KeyguardManager::class.java))
     private val power = checkNotNull(app.getSystemService(PowerManager::class.java))
@@ -374,7 +388,7 @@ class FreefallController(
             return
         }
         val assistantMode = profile.mode == SessionMode.VOICE_ASSISTANT
-        val micWanted = profile.forceLiveMic || settings.current.liveMic
+        val micWanted = profile.watch == null && (profile.forceLiveMic || settings.current.liveMic)
         if (profile.virtualDisplay && !lockedOperationAllowed()) {
             mutableSession.value = SessionUiState(errorBanner = LOCKED_SETUP)
             return
@@ -385,16 +399,17 @@ class FreefallController(
         AppLog.i(
             TAG,
             "Session ${attempt.id} starting: mode=${profile.mode} virtual=${profile.virtualDisplay} tv=${profile.tv != null} " +
-                "routes=${settings.current.backends} effort=${settings.current.effort} mic=$micWanted",
+                "watch=${profile.watch != null} routes=${settings.current.backends} effort=${settings.current.effort} mic=$micWanted",
         )
         mutableSession.value =
             SessionUiState(
                 lifecycle = SessionLifecycle.STARTING,
                 virtualDisplay = profile.virtualDisplay,
                 assistantMode = assistantMode,
+                fromWatch = profile.watch != null,
                 tvName = profile.tv?.name,
                 statusLine = "Starting Freefall…",
-                micMuted = !micWanted || !hasMicPermission(),
+                micMuted = profile.watch == null && (!micWanted || !hasMicPermission()),
             )
         attempt.job =
             scope.launch(start = CoroutineStart.LAZY) {
@@ -419,9 +434,16 @@ class FreefallController(
                 try {
                     val binding = budget.run("Starting the background service", 5_000L) { FreefallService.ensureStarted(app, attempt.id) }
                     if (binding.coverage == ServiceCoverage.NONE) {
-                        throw SkydiveFailure("Android did not allow Freefall to run in the background.")
+                        throw SkydiveFailure(
+                            if (profile.watch == null) {
+                                "Android did not allow Freefall to run in the background."
+                            } else {
+                                "Android blocked Freefall from starting in the background. On your phone, allow Unrestricted battery in " +
+                                    "Freefall’s Voice assistant settings."
+                            },
+                        )
                     }
-                    if (!binding.microphone && (cleanPrompt.isBlank() || profile.forceLiveMic)) {
+                    if (profile.watch == null && !binding.microphone && (cleanPrompt.isBlank() || profile.forceLiveMic)) {
                         throw SkydiveFailure("Android did not allow microphone access. Open Freefall and check the microphone permission.")
                     }
                     if (!owns(attempt)) return@launch
@@ -463,7 +485,9 @@ class FreefallController(
                     if (current === attempt && mutableSession.value.errorBanner == null) {
                         mutableSession.value =
                             SessionUiState(
+                                fromWatch = profile.watch != null,
                                 latestReply = result.latestReply ?: mutableSession.value.latestReply,
+                                repliedAt = mutableSession.value.repliedAt,
                                 steps = result.steps,
                                 effects = result.effects,
                                 lastResult = result,
@@ -482,7 +506,10 @@ class FreefallController(
                     )
                     if (owns(attempt)) {
                         mutableSession.value =
-                            SessionUiState(errorBanner = (error as? SkydiveFailure)?.message ?: "Freefall could not start. Try again.")
+                            SessionUiState(
+                                fromWatch = profile.watch != null,
+                                errorBanner = (error as? SkydiveFailure)?.message ?: "Freefall could not start. Try again.",
+                            )
                     }
                 } finally {
                     watchdog.cancel()
@@ -535,8 +562,9 @@ class FreefallController(
         attempt.agent?.interruptCurrentWork()
     }
 
-    private fun lockedOperationAllowed(): Boolean =
-        settings.current.allowLockedAssistant || (!keyguard.isKeyguardLocked && !keyguard.isDeviceLocked && power.isInteractive)
+    private fun lockedOperationAllowed(): Boolean = settings.current.allowLockedAssistant || !isLocked()
+
+    private fun isLocked() = keyguard.isKeyguardLocked || keyguard.isDeviceLocked || !power.isInteractive
 
     fun isSessionDisplay(displayId: Int): Boolean = current?.display?.displayId == displayId
 
@@ -551,8 +579,7 @@ class FreefallController(
         fromKeyguard: Boolean,
         headset: HeadsetRequest?,
     ): AssistantLaunchResult {
-        val locked = fromKeyguard || keyguard.isKeyguardLocked || keyguard.isDeviceLocked || !power.isInteractive
-        if (locked && !settings.current.allowLockedAssistant) return AssistantLaunchResult.NeedsSetup(LOCKED_SETUP)
+        if ((fromKeyguard || isLocked()) && !settings.current.allowLockedAssistant) return AssistantLaunchResult.NeedsSetup(LOCKED_SETUP)
         if (mutableSession.value.active) return AssistantLaunchResult.AlreadyActive
         if (!accountStore.signedIn) {
             return AssistantLaunchResult.NeedsSetup("Open Freefall to sign in to ChatGPT.")
@@ -573,7 +600,7 @@ class FreefallController(
             } else {
                 settings.current.virtualDisplay && virtualDisplaySupported
             }
-        if (locked && !useVirtual) {
+        if ((fromKeyguard || isLocked()) && !useVirtual) {
             val detail =
                 if (!virtualDisplaySupported) {
                     "Locked assistant mode requires Android 13 or later with Shizuku."
@@ -592,6 +619,26 @@ class FreefallController(
             )
         startSession(cleanPrompt = "", profile = profile, returnToSharedApp = {})
         return AssistantLaunchResult.Started(virtualDisplay = useVirtual, assistantMode = handsFree)
+    }
+
+    /** Always uses a virtual display, so the phone can stay locked in a pocket. */
+    internal fun startFromWatch(request: WatchRequest): AssistantLaunchResult {
+        if (mutableSession.value.active) return AssistantLaunchResult.AlreadyActive
+        if (!accountStore.signedIn) return AssistantLaunchResult.NeedsSetup("Open Freefall on your phone to sign in to ChatGPT.")
+        if (!virtualDisplaySupported) {
+            return AssistantLaunchResult.NeedsSetup("Using Freefall from a watch requires a phone with Android 13 or later and Shizuku.")
+        }
+        if (!lockedOperationAllowed()) return AssistantLaunchResult.NeedsSetup(LOCKED_SETUP)
+        val profile =
+            SessionProfile(
+                mode = SessionMode.VOICE_ASSISTANT,
+                virtualDisplay = true,
+                forceLiveMic = false,
+                forceTts = false,
+                watch = request,
+            )
+        startSession(cleanPrompt = "", profile = profile, returnToSharedApp = {})
+        return AssistantLaunchResult.Started(virtualDisplay = true, assistantMode = true)
     }
 
     fun sendVirtualTap(
@@ -633,6 +680,11 @@ class FreefallController(
     /** A finger moving up scrolls down the page, like a negative wheel delta. */
     private fun wheelTicks(distance: Int) = (distance / PREVIEW_PIXELS_PER_TICK).coerceIn(-10, 10)
 
+    /** Keeps [virtualPreview] updating while Freefall is closed. The watch renews this with every frame it asks for. */
+    internal fun previewForWatch(millis: Long) {
+        watchPreviewUntil = SystemClock.elapsedRealtime() + millis
+    }
+
     fun sendPreviewInput(command: PortalCommand) {
         val attempt = current ?: return
         val session = attempt.session ?: return
@@ -658,10 +710,10 @@ class FreefallController(
 
     fun isSessionActive(): Boolean = mutableSession.value.active
 
-    fun wantsMicrophone(): Boolean {
-        val micWanted = activeProfile?.forceLiveMic == true || settings.current.liveMic
-        return micWanted && hasMicPermission() && mutableSession.value.active
-    }
+    fun wantsMicrophone(): Boolean = wantsPhoneMicrophone() && hasMicPermission() && mutableSession.value.active
+
+    private fun wantsPhoneMicrophone(): Boolean =
+        activeProfile?.watch == null && (activeProfile?.forceLiveMic == true || settings.current.liveMic)
 
     fun wantsWakeLock(): Boolean = mutableSession.value.active && mutableSession.value.detached
 
@@ -672,6 +724,7 @@ class FreefallController(
         val suffix =
             when {
                 state.tvName != null -> state.tvName
+                state.fromWatch -> "Watch"
                 state.assistantMode -> "Voice assistant"
                 virtual -> "Virtual display"
                 else -> "Freefall"
@@ -719,14 +772,13 @@ class FreefallController(
                     state.latestReply ?: state.statusLine.ifBlank { "Sharing your screen with Skydive." }
                 }
             }
-        val micWanted = activeProfile?.forceLiveMic == true || settings.current.liveMic
         val canInterrupt = !paused && state.canInterrupt
         return NotificationSnapshot(
             title = title,
             details = details,
             pausedInApp = paused,
             micMuted = state.micMuted,
-            canToggleMic = micWanted && hasMicPermission(),
+            canToggleMic = wantsPhoneMicrophone() && hasMicPermission(),
             canInterrupt = canInterrupt,
         )
     }
@@ -736,6 +788,7 @@ class FreefallController(
 
     private fun microphoneProblem(attempt: SessionAttempt): String? =
         when {
+            attempt.profile.watch != null -> null
             !attempt.profile.forceLiveMic && !settings.current.liveMic -> MICROPHONE_OFF
             !hasMicPermission() -> "Allow Freefall to use the microphone."
             !FreefallService.coversMicrophone(attempt.id) -> "Android did not allow background microphone access."
@@ -819,13 +872,13 @@ class FreefallController(
                 access = SubscriptionAccess(accountStore),
                 effort = current.effort,
                 replies =
-                    if (!profile.detached && overlayPermissionGranted(app)) {
-                        SkydiveSignaling.Replies.OVERLAY
-                    } else {
-                        SkydiveSignaling.Replies.IN_APP
+                    when {
+                        profile.watch != null -> SkydiveSignaling.Replies.WATCH
+                        !profile.detached && overlayPermissionGranted(app) -> SkydiveSignaling.Replies.OVERLAY
+                        else -> SkydiveSignaling.Replies.IN_APP
                     },
                 virtualDisplay = virtual,
-                ttsReplies = profile.forceTts || current.ttsMode != TtsMode.OFF,
+                ttsReplies = profile.watch?.spoken ?: (profile.forceTts || current.ttsMode != TtsMode.OFF),
                 notificationsSummary = {
                     if (virtual && owns(attempt) && lockedOperationAllowed() && settings.current.shareNotificationSummary &&
                         FreefallNotificationListener.isPermissionGranted(app)
@@ -848,6 +901,7 @@ class FreefallController(
             backgroundSince = backgroundSince,
             forceTts = profile.forceTts,
             headset = profile.headset,
+            watch = profile.watch?.microphone,
             budget = budget,
             microphone = { microphoneProblem(attempt) },
             unavailable = {
@@ -879,6 +933,12 @@ class FreefallController(
             onSpeakingChanged = { speaking ->
                 if (owns(attempt)) mutableSession.value = mutableSession.value.copy(speaking = speaking)
             },
+            onReply = { reply ->
+                if (owns(attempt)) {
+                    mutableSession.value = mutableSession.value.copy(latestReply = reply, repliedAt = System.currentTimeMillis())
+                }
+            },
+            watchWantsPreview = { SystemClock.elapsedRealtime() < watchPreviewUntil },
             onPreviewFrame = { frame ->
                 scope.launch {
                     if (owns(attempt)) mutableVirtualPreview.value = frame

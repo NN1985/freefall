@@ -35,7 +35,7 @@ android {
         minSdk = 24
         targetSdk = 37
         versionCode = providers.environmentVariable("FREEFALL_VERSION_CODE").orNull?.toInt() ?: 3001
-        versionName = providers.environmentVariable("FREEFALL_VERSION_NAME").orNull ?: "0.26.0-dev"
+        versionName = providers.environmentVariable("FREEFALL_VERSION_NAME").orNull ?: "0.27.0-dev"
     }
 
     if (configuredSigningValues.isNotEmpty()) {
@@ -104,6 +104,7 @@ ktlint {
 
 dependencies {
     coreLibraryDesugaring(libs.desugar.jdk.libs.nio)
+    implementation(project(":watch-link"))
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.foundation)
@@ -112,11 +113,15 @@ dependencies {
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.core.ktx)
+    // Play services brings Fragment 1.0, which breaks Activity Result.
+    implementation(libs.androidx.fragment)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.kotlinx.coroutines.play.services)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
+    implementation(libs.play.services.wearable)
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
     implementation(libs.webrtc)

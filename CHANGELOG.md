@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.27.0]
+
+### Added
+- A Wear OS app with an **Ask Freefall** complication. Tap it to talk to Skydive through the watch while your phone stays locked. Replies appear on the watch, with optional speech and a view of the phone's virtual display. The phone app now includes Google's proprietary Wear OS client library.
+
 ## [0.26.0]
 
 ### Added

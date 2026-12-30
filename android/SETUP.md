@@ -92,6 +92,32 @@ If another app opens without a prompt, clear that app's saved default for this
 action in Android's app settings and try again. Some accessories use their
 own assistant instead of sending a voice command to Android.
 
+## Use a Wear OS watch
+
+The watch app needs Wear OS 3 or later and a phone that already completes a
+voice assistant session. The phone runs Skydive on its virtual display. Audio
+comes from the watch, so the phone microphone stays off.
+
+1. **Install the watch app.** Download `freefall-wear.apk` from the same
+   [GitHub release](https://github.com/colonelpanic8/freefall/releases/latest)
+   as the phone app and install it on the watch, for example with
+   `adb -s WATCH install -r freefall-wear.apk`. It is not in the F-Droid
+   repository. Wear OS connects the two apps only when both are release builds
+   or both are `.debug` builds with the same signature.
+2. **Add the complication.** Hold the watch face, tap **Edit**, choose a
+   complication slot and select **Freefall → Ask Freefall**.
+3. **Prepare the phone.** Keep Shizuku running. To use the watch while the phone
+   is locked, turn on **Allow use while locked** after reading
+   [what it allows](#choose-what-to-allow). Also allow **Unrestricted battery**.
+   Android otherwise stops Freefall from starting in the background.
+4. **Test it.** Tap the complication, grant the microphone and speak right away.
+   The watch keeps what you say while the phone connects.
+
+Tap anywhere on the dial to stop or resume listening. The speaker button switches
+between spoken and text-only replies. A reply that arrives after you leave the
+app becomes a watch notification. Leaving the app also stops the microphone, and
+the phone ends an idle session after two minutes.
+
 ## Start Shizuku without a computer
 
 On a trusted Wi-Fi network, enable Developer options by tapping **Build number**

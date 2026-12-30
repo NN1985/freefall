@@ -11,6 +11,7 @@ import io.github.colonelpanic8.freefall.service.FreefallServiceHost
 import io.github.colonelpanic8.freefall.service.NotificationSnapshot
 import io.github.colonelpanic8.freefall.skydive.ScreenWebRtcFactory
 import io.github.colonelpanic8.freefall.tv.LgTvStore
+import io.github.colonelpanic8.freefall.watch.WatchCompanion
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class FreefallApplication :
@@ -43,6 +44,8 @@ class FreefallApplication :
             backgroundSince = backgroundSince,
         )
     }
+
+    val watchCompanion by lazy { WatchCompanion(this, controller) }
 
     override fun onCreate() {
         super.onCreate()

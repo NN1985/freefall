@@ -51,6 +51,7 @@ class SkydiveSignaling(
         NONE(SkydivePrompts.LIVE_SILENT),
         IN_APP(SkydivePrompts.LIVE_IN_APP),
         OVERLAY(SkydivePrompts.LIVE_OVERLAY),
+        WATCH(SkydivePrompts.LIVE_WATCH),
     }
 
     private val http =

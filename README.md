@@ -359,6 +359,8 @@ Open **Settings → Voice assistant** in Freefall. Check your ChatGPT sign-in, m
 - **Share notification summaries** is a separate opt-in. With notification access, it includes up to ten recent notifications in the starting prompt for a virtual session. Opening the notification list also shows its contents to Skydive. Actions that require authentication are unavailable while locked.
 - **Interrupt** cuts off speech and pending actions. It opens a new Skydive conversation on the same display, preserving mute. A command already sent to Android can finish. When **New conversation** appears, unmute if needed and repeat any instructions you still want Skydive to follow. **End** closes the session.
 - A rising chime plays when the assistant starts listening and a falling chime when the session ends.
+- **Wear OS watch** — Install `freefall-wear.apk` on a paired watch and add the **Ask Freefall** complication. Tap it and start talking. The phone runs the session, even while locked, and the watch supplies the microphone. Replies appear on the watch. The speaker button chooses whether it also reads them aloud, and the phone button shows the screen Skydive is using. See [Use a Wear OS watch](android/SETUP.md#use-a-wear-os-watch).
+
 - Android must deliver the gesture. After a reboot, unlock the phone once and restart Shizuku if needed. A battery exemption may help network recovery from sleep. Startup stops after 20 seconds if the required services or network remain unavailable.
 
 The [release workflow](.github/workflows/release.yml) publishes automatically whenever a push to `main` bumps the version in `Cargo.toml`, uploading all packages, `freefall.apk`, and `SHA256SUMS`, and publishing the crate to [crates.io](https://crates.io/crates/freefall).

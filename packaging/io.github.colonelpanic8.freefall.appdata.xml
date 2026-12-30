@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.27.0" date="2026-12-30">
+      <description>
+        <p>Adds a Wear OS app with a complication for talking to Skydive from your watch. Desktop builds are unchanged.</p>
+      </description>
+    </release>
     <release version="0.26.0" date="2026-12-29">
       <description>
         <p>The tray icon has a blue outline while listening for the wake word.</p>

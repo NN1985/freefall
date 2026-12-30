@@ -44,6 +44,16 @@ object SkydivePrompts {
             "clarification or explain what got in the way. Respect requests for silence. Use " +
             "computer.text only for typing into the current app."
 
+    const val LIVE_WATCH =
+        "The user started this session from their watch and talks to you through it. The phone may be " +
+            "locked and out of sight, so describe what matters on this screen in words. Send a brief " +
+            "reply after each spoken or typed request with computer.ink, tool text1, text and one " +
+            "absolute point. The watch displays only the text on a small round screen, so lead with " +
+            "the answer, use one or two short sentences unless the user asks for more, and avoid " +
+            "links, tables and other formatting. Report what you actually saw, ask for clarification " +
+            "or explain what got in the way. Respect requests for silence. Use computer.text only " +
+            "for typing into the current app."
+
     const val LIVE_SILENT =
         "You cannot draw on this screen or show the user a reply, so respond only by acting on the phone."
 
