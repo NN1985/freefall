@@ -35,10 +35,12 @@ export FREEFALL_VERSION_CODE="$version_code"
 
 (
   cd android
-  ./gradlew --no-daemon ktlintCheck :app:lintRelease :app:testDebugUnitTest :app:assembleRelease
+  ./gradlew --no-daemon ktlintCheck :app:lintRelease :app:testDebugUnitTest :app:assembleRelease \
+    :wear:lintRelease :wear:assembleRelease
 )
 
 apk="android/app/build/outputs/apk/release/app-release.apk"
+wear_apk="android/wear/build/outputs/apk/release/wear-release.apk"
 
 sdk_tool() {
   local tool="$1"
@@ -62,8 +64,11 @@ aapt_bin="$(sdk_tool aapt)"
 expected_certificate="$(keytool -exportcert -keystore "$ANDROID_KEYSTORE_FILE" \
   -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD | sha256sum | cut -d' ' -f1)"
 
-python3 scripts/android/verify-release-apk.py "$apksigner_bin" "$aapt_bin" \
-  "$version" "$version_code" "$expected_certificate" "$apk"
+# Wear OS connects the two apps only when their package name and certificate match.
+for candidate in "$apk" "$wear_apk"; do
+  python3 scripts/android/verify-release-apk.py "$apksigner_bin" "$aapt_bin" \
+    "$version" "$version_code" "$expected_certificate" "$candidate"
+done
 
 # Tripwire: WebRTC's native library resolves these Java classes by name through JNI.
 for required_class in org/webrtc/PeerConnectionFactory org/webrtc/audio/JavaAudioDeviceModule; do
@@ -75,4 +80,5 @@ done
 
 mkdir -p dist
 cp "$apk" dist/freefall.apk
-echo "Built dist/freefall.apk ($version, versionCode $version_code)"
+cp "$wear_apk" dist/freefall-wear.apk
+echo "Built dist/freefall.apk and dist/freefall-wear.apk ($version, versionCode $version_code)"
