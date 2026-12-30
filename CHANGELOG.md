@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [Unreleased]
+
+### Added
+- On Linux and Windows, the tray icon has a blue outline while Freefall is listening for the wake word, so standby is easy to tell from an active session (solid green) and from wake word being off (plain logo).
+
 ## [0.25.0]
 
 ### Added
