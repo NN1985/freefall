@@ -339,9 +339,14 @@ Windows releases statically link the MSVC runtime (`+crt-static`), so no separat
 - **Direct APK:** Download `freefall.apk` from the [latest GitHub Release](https://github.com/colonelpanic8/freefall/releases/latest).
 - Sign in with ChatGPT device-code login, grant **Shizuku** (optionally add local Portal as a fallback), and allow **Display over other apps**.
 
+> [!NOTE]
+> **Known Android device and installer caveats:**
+> - **Google Play Protect blocks direct APK installs (e.g. in India):** In some regions, Play Protect blocks APKs installed from a browser, messaging app, or file manager when the app declares notification access (Freefall declares it for optional notification features and leaves it off unless enabled). Leave Play Protect on and try installing via **F-Droid** or **Obtainium** instead; see [Play Protect blocks the install](android/SETUP.md#play-protect-blocks-the-install).
+> - **Shizuku helper crashes on some MediaTek / ColorOS (OPPO) devices:** An upstream Shizuku/MediaTek bug ([Shizuku #1198](https://github.com/RikkaApps/Shizuku/issues/1198)) can crash Shizuku's helper inside `LoadedApkSocExtImpl.preloadRes` before Freefall loads, even when Shizuku shows Freefall as authorized. On Shizuku 13.6.0, try the official [Shizuku 13.5.4](https://github.com/RikkaApps/Shizuku/releases/tag/v13.5.4) release, or configure **Portal** and choose **Settings → Screen control → Portal first** (with **Virtual display** off) for regular screen sharing while keeping Shizuku running; see [Verify and troubleshoot](android/SETUP.md#verify-and-troubleshoot).
+
 For full-screen apps, choose **Settings → Skydive overlay → Floating controls → Minimal**. A translucent sharing indicator stays small during actions and replies. Drag it to either edge, tap it to read the latest reply or select **End**, or hold it to change the controls. Freefall remembers the position separately for portrait and landscape. **Show Skydive's taps** and **Show drawings** work independently. Stream warnings and stop notices remain visible.
 
-**Turn ended** means Skydive finished its current turn. Sharing stays active and you can speak or type a follow-up in the same session. **Interrupt** starts a fresh conversation. If the session closes, Freefall shows the reason when available. It never sends a follow-up on your behalf.
+**Turn ended** means Skydive finished its current turn. Sharing stays active and you can speak or type a follow-up in the same session. **Interrupt** starts a fresh conversation. If the session closes, Freefall shows the reason when available. Skydive decides when a turn ends; Freefall never sends a follow-up on your behalf.
 
 **Settings → Custom instructions** saves workflows, preferences or a reply language and sends them to Skydive at the start of every session: screen sharing, virtual display and voice assistant. Edits apply from the next session. The text is stored unencrypted in app settings and included in Android backups, so keep passwords out of it.
 
