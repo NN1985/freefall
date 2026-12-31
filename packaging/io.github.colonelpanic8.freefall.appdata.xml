@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.28.0" date="2026-12-31">
+      <description>
+        <p>On Umbriel, the control bar can hide in the system tray, clicks land correctly on rotated or flipped outputs, and the DMS launcher opens.</p>
+      </description>
+    </release>
     <release version="0.27.1" date="2026-12-30">
       <description>
         <p>Clicks and typing sent after Skydive ends a desktop session no longer run. A closing reply still appears.</p>

@@ -2,6 +2,15 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.28.0]
+
+### Added
+- On Umbriel, the control bar can hide in the system tray. Showing it switches to the workspace where you hid it.
+
+### Fixed
+- On Umbriel, clicks land in the right place when the shared output is rotated or flipped. Reconnect after rotating an output during a session.
+- On Umbriel, Skydive can open the DMS launcher. Typing and key presses are refused if the launcher loses focus, so they never reach another window.
+
 ## [0.27.1]
 
 ### Fixed
