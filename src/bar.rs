@@ -56,6 +56,8 @@ mod history;
 #[cfg(target_os = "linux")]
 mod hyprland;
 mod planner;
+#[cfg(target_os = "linux")]
+mod umbriel;
 mod usage;
 #[cfg(any(windows, test))]
 mod windows_corners;
@@ -5082,6 +5084,8 @@ struct BarApp {
     keep_prompt_focus: bool,
     #[cfg(target_os = "linux")]
     hyprland_placement: Option<hyprland::PlacementHandle>,
+    #[cfg(target_os = "linux")]
+    umbriel_visibility: Option<umbriel::VisibilityHandle>,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
@@ -5147,6 +5151,8 @@ impl BarApp {
             keep_prompt_focus: false,
             #[cfg(target_os = "linux")]
             hyprland_placement: None,
+            #[cfg(target_os = "linux")]
+            umbriel_visibility: None,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
@@ -5251,14 +5257,20 @@ impl BarApp {
                 placement.hide();
             }
         }
+        #[cfg(target_os = "linux")]
+        if let Some(umbriel) = &self.umbriel_visibility {
+            umbriel.set(visible);
+        }
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
     }
 
-    /// Wayland has no request to hide a window, so only Hyprland's dispatchers can.
+    /// Wayland has no request to hide a window, so only Hyprland's and Umbriel's commands can.
     fn can_hide_window(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            self.hyprland_placement.is_some() || !is_wayland_window_session()
+            self.hyprland_placement.is_some()
+                || self.umbriel_visibility.is_some()
+                || !is_wayland_window_session()
         }
         #[cfg(not(target_os = "linux"))]
         true
@@ -10508,6 +10520,7 @@ impl eframe::App for BarApp {
         #[cfg(target_os = "linux")]
         {
             self.hyprland_placement = None;
+            self.umbriel_visibility = None;
         }
         #[cfg(windows)]
         self.windows_drag.detach();
@@ -10654,6 +10667,9 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     #[cfg(target_os = "linux")]
     let placement = (is_wayland_window_session() && current_compositor() == Compositor::Hyprland)
         .then(|| hyprland::start(&runtime));
+    #[cfg(target_os = "linux")]
+    let umbriel = (is_wayland_window_session() && current_compositor() == Compositor::Umbriel)
+        .then(|| umbriel::start(&runtime));
     let ui_result = eframe::run_native(
         "freefall",
         native_options,
@@ -10703,6 +10719,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
             #[cfg(target_os = "linux")]
             {
                 app.hyprland_placement = placement;
+                app.umbriel_visibility = umbriel;
             }
             #[cfg(windows)]
             if let Some(window) = cc.winit_window() {
