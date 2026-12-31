@@ -1821,6 +1821,32 @@ fn umbriel_input_capture_hotkeys_inspect_and_noctalia_launcher() -> Result<()> {
     )
 }
 
+#[test]
+fn umbriel_pointer_uses_the_output_transform() -> Result<()> {
+    isolated_on(
+        "umbriel_pointer_uses_the_output_transform",
+        "UMBRIEL_SOCKET",
+        async {
+            wayland_worker()?;
+            fs::write(
+                "outputs",
+                r#"[{"name":"eDP-1","enabled":true,"focused":true,"position":{"x":0,"y":0},"logical_size":{"width":1600,"height":1000},"transform":"180"}]"#,
+            )?;
+            let mut desktop = Backend::open(&linux_options()).await?;
+            desktop
+                .execute(&json!({"type":"computer.move","x":100,"y":672}))
+                .await?;
+            desktop.reset().await?;
+            assert_eq!(fs::read_to_string("output")?, "--output eDP-1\n");
+            assert_eq!(
+                wayland_packets()?[0],
+                json!({"op":"move","x":100,"y":672,"width":1152,"height":720,"transform":"180"})
+            );
+            Ok(())
+        },
+    )
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires headless umbriel environment (umbriel, grim, wtype, mousepad, galculator, tesseract)"]

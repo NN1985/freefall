@@ -1037,7 +1037,24 @@ impl Monitor {
         }
     }
 
-    fn umbriel_rect(target: &Value) -> Result<Option<(&str, Rect, bool)>> {
+    /// wlroots rotates absolute motion from a pointer bound to an output, so the
+    /// pointer needs the transform even though grim captures the upright image.
+    fn umbriel_transform(value: &Value) -> Result<OutputTransform> {
+        Ok(match value.as_str() {
+            None if value.is_null() => OutputTransform::Normal,
+            Some("normal") => OutputTransform::Normal,
+            Some("90") => OutputTransform::Rotate90,
+            Some("180") => OutputTransform::Rotate180,
+            Some("270") => OutputTransform::Rotate270,
+            Some("flipped") => OutputTransform::Flipped,
+            Some("flipped-90") => OutputTransform::Flipped90,
+            Some("flipped-180") => OutputTransform::Flipped180,
+            Some("flipped-270") => OutputTransform::Flipped270,
+            _ => bail!("Unknown Umbriel output transform {value}"),
+        })
+    }
+
+    fn umbriel_output(target: &Value) -> Result<Option<(&str, Rect, OutputTransform, bool)>> {
         if target["enabled"] == false {
             return Ok(None);
         }
@@ -1079,21 +1096,22 @@ impl Monitor {
             .map(|v| i32::try_from(v).context("Invalid Umbriel monitor position"))
             .transpose()?
             .unwrap_or(0);
+        let transform = Self::umbriel_transform(&target["transform"])?;
         let focused = target["focused"] == true;
-        Ok(Some((name, (x, y, w, h), focused)))
+        Ok(Some((name, (x, y, w, h), transform, focused)))
     }
 
     fn umbriel(list: &Value, monitors: &Monitors) -> Result<Self> {
         let raw = list.as_array().context("No Umbriel outputs")?;
-        let mut active: Vec<(&str, Rect, bool)> = Vec::new();
+        let mut active: Vec<(&str, Rect, OutputTransform, bool)> = Vec::new();
         for entry in raw {
-            if let Some(parsed) = Self::umbriel_rect(entry)? {
+            if let Some(parsed) = Self::umbriel_output(entry)? {
                 active.push(parsed);
             }
         }
-        let (focused_name, (fx, fy, fw, fh), _) = active
+        let (focused_name, (fx, fy, fw, fh), focused_transform, _) = active
             .iter()
-            .find(|(_, _, focused)| *focused)
+            .find(|(_, _, _, focused)| *focused)
             .or_else(|| active.first())
             .copied()
             .context("No enabled Umbriel output")?;
@@ -1104,7 +1122,7 @@ impl Monitor {
                 offset: (fx, fy),
                 dimensions: (fw, fh),
                 screen: scale_screen(fw, fh)?,
-                transform: OutputTransform::Normal,
+                transform: focused_transform,
             })),
             Monitors::All => {
                 if active.len() < 2 {
@@ -1114,12 +1132,12 @@ impl Monitor {
                         offset: (fx, fy),
                         dimensions: (fw, fh),
                         screen: scale_screen(fw, fh)?,
-                        transform: OutputTransform::Normal,
+                        transform: focused_transform,
                     }));
                 }
                 let shown: Vec<(&str, Rect)> = active
                     .iter()
-                    .map(|(name, rect, _)| (*name, *rect))
+                    .map(|(name, rect, _, _)| (*name, *rect))
                     .collect();
                 Self::layout(Compositor::Umbriel, &shown, focused_name)
             }
@@ -1127,7 +1145,7 @@ impl Monitor {
                 let trimmed = selector.trim();
                 let picked = active
                     .iter()
-                    .find(|(out_name, _, _)| out_name.eq_ignore_ascii_case(trimmed))
+                    .find(|(out_name, _, _, _)| out_name.eq_ignore_ascii_case(trimmed))
                     .or_else(|| {
                         trimmed
                             .chars()
@@ -1136,8 +1154,8 @@ impl Monitor {
                             .flatten()
                             .and_then(|idx| idx.checked_sub(1).and_then(|i| active.get(i)))
                     });
-                let Some((picked_name, (px, py, pw, ph), _)) = picked else {
-                    let names: Vec<_> = active.iter().map(|(n, _, _)| *n).collect();
+                let Some((picked_name, (px, py, pw, ph), picked_transform, _)) = picked else {
+                    let names: Vec<_> = active.iter().map(|(n, _, _, _)| *n).collect();
                     bail!(
                         "Umbriel monitor {trimmed:?} not found; available monitors: {}",
                         names.join(", ")
@@ -1149,7 +1167,7 @@ impl Monitor {
                     offset: (*px, *py),
                     dimensions: (*pw, *ph),
                     screen: scale_screen(*pw, *ph)?,
-                    transform: OutputTransform::Normal,
+                    transform: *picked_transform,
                 }))
             }
         }
@@ -3118,7 +3136,7 @@ mod tests {
         assert_eq!(*focused.dimensions.read().unwrap(), (2560, 1440));
         assert_eq!(focused.screen.width, 1280);
         assert_eq!(focused.screen.height, 720);
-        assert_eq!(focused.transform, OutputTransform::Normal);
+        assert_eq!(focused.transform, OutputTransform::Rotate90);
 
         let all = Monitor::umbriel(&outputs, &Monitors::All)?;
         assert_eq!(all.compositor, Compositor::Umbriel);
@@ -3134,12 +3152,50 @@ mod tests {
         let by_name = Monitor::umbriel(&outputs, &Monitors::Select("dp-1".into()))?;
         assert_eq!(by_name.output.as_deref(), Some("DP-1"));
         assert_eq!(*by_name.dimensions.read().unwrap(), (1920, 1080));
+        assert_eq!(by_name.transform, OutputTransform::Normal);
 
         let by_index = Monitor::umbriel(&outputs, &Monitors::Select("1".into()))?;
         assert_eq!(by_index.output.as_deref(), Some("DP-1"));
 
         assert!(Monitor::umbriel(&outputs, &Monitors::Select("DP-9".into())).is_err());
         assert!(Monitor::umbriel(&json!([]), &Monitors::Focused).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn umbriel_transforms_follow_the_shared_output() -> Result<()> {
+        use OutputTransform::*;
+        let output = |transform: Value| {
+            json!([{
+                "name": "eDP-1", "enabled": true, "focused": true,
+                "position": {"x": 0, "y": 0},
+                "logical_size": {"width": 1600, "height": 1000},
+                "transform": transform
+            }])
+        };
+        for (name, expected) in [
+            ("normal", Normal),
+            ("90", Rotate90),
+            ("180", Rotate180),
+            ("270", Rotate270),
+            ("flipped", Flipped),
+            ("flipped-90", Flipped90),
+            ("flipped-180", Flipped180),
+            ("flipped-270", Flipped270),
+        ] {
+            // A single output takes the same path for every selection.
+            for monitors in [
+                Monitors::Focused,
+                Monitors::All,
+                Monitors::Select("eDP-1".into()),
+            ] {
+                let monitor = Monitor::umbriel(&output(json!(name)), &monitors)?;
+                assert_eq!(monitor.transform, expected, "{name}");
+            }
+        }
+        let missing = Monitor::umbriel(&output(Value::Null), &Monitors::Focused)?;
+        assert_eq!(missing.transform, Normal);
+        assert!(Monitor::umbriel(&output(json!("sideways")), &Monitors::Focused).is_err());
         Ok(())
     }
 
