@@ -80,10 +80,12 @@ case "$*" in
     'ipc call launcher open')
         if test -f fail-dms; then exit 1; fi ;;
     'layers --json')
+        if test -f fail-layers; then exit 1; fi
         if test -f layers; then exec "$CAT" layers; fi
         echo '[]' ;;
     'ipc call island status')
-        if test -f separate-launcher; then echo '{"launcherInputFocused":false,"launcherResultCount":0}'; exit 0; fi
+        if test -f fail-dms; then exit 1; fi
+        if test -f island; then exec "$CAT" island; fi
         if test -e empty; then echo '{"launcherInputFocused":true,"launcherResultCount":0}'
         else echo '{"launcherInputFocused":true,"launcherResultCount":1}'; fi ;;
     '-s 45 -- first') exec "$SLEEP" 5 ;;
