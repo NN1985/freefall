@@ -5062,6 +5062,12 @@ fn should_emit_bar_input(
     true
 }
 
+#[cfg(target_os = "linux")]
+enum WaylandBar {
+    Hyprland(hyprland::PlacementHandle),
+    Umbriel(umbriel::VisibilityHandle),
+}
+
 struct BarApp {
     state: BarState,
     palette: Palette,
@@ -5083,9 +5089,7 @@ struct BarApp {
     refused_size: Vec2,
     keep_prompt_focus: bool,
     #[cfg(target_os = "linux")]
-    hyprland_placement: Option<hyprland::PlacementHandle>,
-    #[cfg(target_os = "linux")]
-    umbriel_visibility: Option<umbriel::VisibilityHandle>,
+    wayland_bar: Option<WaylandBar>,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
@@ -5150,9 +5154,7 @@ impl BarApp {
             refused_size: Vec2::ZERO,
             keep_prompt_focus: false,
             #[cfg(target_os = "linux")]
-            hyprland_placement: None,
-            #[cfg(target_os = "linux")]
-            umbriel_visibility: None,
+            wayland_bar: None,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
@@ -5250,27 +5252,20 @@ impl BarApp {
 
     fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
         #[cfg(target_os = "linux")]
-        if let Some(placement) = &mut self.hyprland_placement {
-            if visible {
-                placement.show();
-            } else {
-                placement.hide();
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(umbriel) = &self.umbriel_visibility {
-            umbriel.set(visible);
+        match &mut self.wayland_bar {
+            Some(WaylandBar::Hyprland(placement)) if visible => placement.show(),
+            Some(WaylandBar::Hyprland(placement)) => placement.hide(),
+            Some(WaylandBar::Umbriel(handle)) => handle.set(visible),
+            None => {}
         }
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
     }
 
-    /// Wayland has no request to hide a window, so only Hyprland's and Umbriel's commands can.
+    /// Hiding a mapped Wayland toplevel requires compositor support.
     fn can_hide_window(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            self.hyprland_placement.is_some()
-                || self.umbriel_visibility.is_some()
-                || !is_wayland_window_session()
+            self.wayland_bar.is_some() || !is_wayland_window_session()
         }
         #[cfg(not(target_os = "linux"))]
         true
@@ -5282,10 +5277,18 @@ impl BarApp {
 
     /// A session keeps running in the tray, but a pending approval needs its buttons on screen.
     fn show_for_confirm(&mut self, ctx: &egui::Context) {
-        if !self.state.bar_visible
-            && let Some(req) = &self.state.pending_confirm
-            && self.last_confirm_id.as_ref() != Some(&req.command_id)
-        {
+        let Some(req) = &self.state.pending_confirm else {
+            self.last_confirm_id = None;
+            return;
+        };
+        if self.last_confirm_id.as_ref() == Some(&req.command_id) {
+            return;
+        }
+        self.last_confirm_id = Some(req.command_id.clone());
+        ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Informational,
+        ));
+        if !self.state.bar_visible {
             let effect = self.state.handle_activate();
             self.apply_effect(ctx, effect);
         }
@@ -5330,6 +5333,12 @@ impl BarApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        if let Some(WaylandBar::Umbriel(handle)) = &mut self.wayland_bar
+            && let Some(visible) = handle.correction()
+        {
+            self.state.bar_visible = visible;
+        }
         while let Ok(event) = self.events.try_recv() {
             if let Some(effect) = self.state.apply_bar_event(event) {
                 self.apply_effect(ctx, effect);
@@ -10422,7 +10431,7 @@ impl eframe::App for BarApp {
         self.drain_events(&ctx);
 
         #[cfg(target_os = "linux")]
-        if let Some(placement) = &mut self.hyprland_placement {
+        if let Some(WaylandBar::Hyprland(placement)) = &mut self.wayland_bar {
             placement.observe_ui(self.state.bar_visible, ui.max_rect().size());
         }
         let now = Instant::now();
@@ -10442,19 +10451,6 @@ impl eframe::App for BarApp {
             && let Some(action) = self.state.handle_escape(now)
         {
             self.dispatch(action);
-        }
-        let current_confirm_id = self
-            .state
-            .pending_confirm
-            .as_ref()
-            .map(|req| req.command_id.clone());
-        if current_confirm_id != self.last_confirm_id {
-            if current_confirm_id.is_some() {
-                ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
-                    egui::UserAttentionType::Informational,
-                ));
-            }
-            self.last_confirm_id = current_confirm_id;
         }
         if self.state.pending_confirm.is_some() {
             let typing = ctx.egui_wants_keyboard_input();
@@ -10519,8 +10515,7 @@ impl eframe::App for BarApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(target_os = "linux")]
         {
-            self.hyprland_placement = None;
-            self.umbriel_visibility = None;
+            self.wayland_bar = None;
         }
         #[cfg(windows)]
         self.windows_drag.detach();
@@ -10665,11 +10660,9 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let palette = Palette::for_theme(opts.bar_theme());
     let shutdown_tx = action_tx.clone();
     #[cfg(target_os = "linux")]
-    let placement = (is_wayland_window_session() && current_compositor() == Compositor::Hyprland)
-        .then(|| hyprland::start(&runtime));
+    let compositor = is_wayland_window_session().then(current_compositor);
     #[cfg(target_os = "linux")]
-    let umbriel = (is_wayland_window_session() && current_compositor() == Compositor::Umbriel)
-        .then(|| umbriel::start(&runtime));
+    let bar_runtime = runtime.clone();
     let ui_result = eframe::run_native(
         "freefall",
         native_options,
@@ -10718,8 +10711,16 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
             );
             #[cfg(target_os = "linux")]
             {
-                app.hyprland_placement = placement;
-                app.umbriel_visibility = umbriel;
+                app.wayland_bar = match compositor {
+                    Some(Compositor::Hyprland) => {
+                        Some(WaylandBar::Hyprland(hyprland::start(&bar_runtime)))
+                    }
+                    Some(Compositor::Umbriel) => Some(WaylandBar::Umbriel(umbriel::start(
+                        &bar_runtime,
+                        cc.egui_ctx.clone(),
+                    ))),
+                    _ => None,
+                };
             }
             #[cfg(windows)]
             if let Some(window) = cc.winit_window() {
@@ -13856,7 +13857,6 @@ mod tests {
         assert!(app.state.bar_visible);
 
         // Minimizing again with the same request still open keeps the bar hidden.
-        app.last_confirm_id = Some("cmd_1".into());
         app.state.bar_visible = false;
         app.show_for_confirm(&ctx);
         assert!(!app.state.bar_visible);
