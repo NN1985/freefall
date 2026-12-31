@@ -179,6 +179,20 @@ async fn launcher_status() -> Result<Value> {
     Ok(serde_json::from_str(&data)?)
 }
 
+/// DMS only reports focus for the launcher inside its island. Its separate
+/// launcher window is a layer surface, so ask the compositor about that one.
+async fn umbriel_launcher_focused() -> Result<bool> {
+    let data = run("umbriel", &["layers", "--json"]).await?;
+    let layers: Vec<Value> = serde_json::from_str(&data)?;
+    Ok(layers.iter().any(|layer| {
+        layer["focused"] == true
+            && matches!(
+                layer["namespace"].as_str(),
+                Some("dms:spotlight" | "dms:launcher" | "dms:app-launcher")
+            )
+    }))
+}
+
 impl HyprlandTarget {
     async fn active() -> Result<Self> {
         let raw = run("hyprctl", &["activewindow", "-j"]).await?;
@@ -1345,6 +1359,13 @@ impl Linux {
             {
                 return Ok(());
             }
+            if self.umbriel() && umbriel_launcher_focused().await? {
+                if require_match {
+                    // This window has no result count. Let the search settle.
+                    sleep(Duration::from_millis(180)).await;
+                }
+                return Ok(());
+            }
             ensure!(Instant::now() < deadline, "No focused launcher result");
             sleep(Duration::from_millis(50)).await;
         }
@@ -1395,7 +1416,7 @@ impl Linux {
         if self.portal_scoped() {
             return self.press("super", &[]).await;
         }
-        if self.hyprland()
+        if (self.hyprland() || self.umbriel())
             && executable("dms").is_some()
             && run("dms", &["ipc", "call", "launcher", "open"])
                 .await

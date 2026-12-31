@@ -1772,6 +1772,15 @@ fn umbriel_input_capture_hotkeys_inspect_and_noctalia_launcher() -> Result<()> {
             desktop
                 .execute(&json!({"type":"computer.hotkey","name":"spotlight"}))
                 .await?;
+            let calls = fs::read_to_string("calls")?;
+            assert!(calls.contains("dms ipc call launcher open\n"), "{calls}");
+            assert!(!calls.contains("noctalia"), "{calls}");
+
+            // Without a running DMS, Noctalia still opens the launcher.
+            fs::write("fail-dms", "")?;
+            desktop
+                .execute(&json!({"type":"computer.hotkey","name":"spotlight"}))
+                .await?;
             desktop.execute(&json!({"type":"computer.inspect"})).await?;
 
             fs::write("fail-noctalia", "")?;
@@ -1816,6 +1825,42 @@ fn umbriel_input_capture_hotkeys_inspect_and_noctalia_launcher() -> Result<()> {
             );
             assert!(calls.contains("umbriel focused-window --json\n"), "{calls}");
             assert!(!calls.contains("ydotool"), "{calls}");
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn umbriel_waits_for_the_separate_dms_launcher_window() -> Result<()> {
+    isolated_on(
+        "umbriel_waits_for_the_separate_dms_launcher_window",
+        "UMBRIEL_SOCKET",
+        async {
+            wayland_worker()?;
+            fs::write("separate-launcher", "")?;
+            let layers = |focused: bool| {
+                json!([
+                    {"namespace":"dms:dankisland","focused":!focused},
+                    {"namespace":"dms:spotlight","focused":focused}
+                ])
+                .to_string()
+            };
+            let mut desktop = Backend::open(&linux_options()).await?;
+            let spotlight = json!({"type":"computer.hotkey","name":"spotlight"});
+            let enter = json!({"type":"computer.press","key":"enter"});
+
+            fs::write("layers", layers(true))?;
+            desktop.execute(&spotlight).await?;
+            desktop.execute(&enter).await?;
+
+            // Never press Enter in whatever window took focus instead.
+            desktop.execute(&spotlight).await?;
+            fs::write("layers", layers(false))?;
+            let sent = wayland_packets()?.len();
+            assert!(desktop.execute(&enter).await.is_err());
+            assert_eq!(wayland_packets()?.len(), sent);
+            assert!(desktop.execute(&spotlight).await.is_err());
+            desktop.reset().await?;
             Ok(())
         },
     )
