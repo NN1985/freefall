@@ -2,7 +2,7 @@ package io.github.colonelpanic8.freefall.skydive
 
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
+import io.github.colonelpanic8.freefall.data.AppLog
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -117,7 +117,13 @@ internal class SkydivePeer(
         }
     }
 
+    private val iceDisconnected = AtomicBoolean()
+    private val pcDisconnected = AtomicBoolean()
+
     private fun disconnected(error: SkydiveFailure = SkydiveDisconnected()) {
+        if (!closed.get()) AppLog.w(TAG, "Connection lost: ${error.message}")
+        iceDisconnected.set(false)
+        pcDisconnected.set(false)
         handler.removeCallbacks(disconnectTimeout)
         connected = false
         gathering.fail(error)
@@ -131,20 +137,20 @@ internal class SkydivePeer(
             override fun onSignalingChange(state: PeerConnection.SignalingState) = Unit
 
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
-                Log.i(TAG, "ICE state=$state")
+                AppLog.i(TAG, "ICE state=$state")
                 when (state) {
                     PeerConnection.IceConnectionState.FAILED, PeerConnection.IceConnectionState.CLOSED -> {
                         disconnected()
                     }
 
                     PeerConnection.IceConnectionState.DISCONNECTED -> {
-                        startDisconnectTimer()
+                        iceDisconnected.set(true)
+                        updateDisconnectTimer()
                     }
 
                     PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED -> {
-                        handler.removeCallbacks(
-                            disconnectTimeout,
-                        )
+                        iceDisconnected.set(false)
+                        updateDisconnectTimer()
                     }
 
                     else -> {
@@ -174,20 +180,36 @@ internal class SkydivePeer(
             override fun onRenegotiationNeeded() = Unit
 
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
-                Log.i(TAG, "PeerConnection state=$newState")
+                AppLog.i(TAG, "PeerConnection state=$newState")
                 when (newState) {
-                    PeerConnection.PeerConnectionState.FAILED, PeerConnection.PeerConnectionState.CLOSED -> disconnected()
-                    PeerConnection.PeerConnectionState.DISCONNECTED -> startDisconnectTimer()
-                    PeerConnection.PeerConnectionState.CONNECTED -> handler.removeCallbacks(disconnectTimeout)
-                    else -> Unit
+                    PeerConnection.PeerConnectionState.FAILED, PeerConnection.PeerConnectionState.CLOSED -> {
+                        disconnected()
+                    }
+
+                    PeerConnection.PeerConnectionState.DISCONNECTED -> {
+                        pcDisconnected.set(true)
+                        updateDisconnectTimer()
+                    }
+
+                    PeerConnection.PeerConnectionState.CONNECTED -> {
+                        pcDisconnected.set(false)
+                        updateDisconnectTimer()
+                    }
+
+                    else -> {
+                        Unit
+                    }
                 }
             }
         }
 
-    private fun startDisconnectTimer() {
-        if (!closed.get()) {
+    private fun updateDisconnectTimer() {
+        if (closed.get()) return
+        if (iceDisconnected.get() || pcDisconnected.get()) {
             handler.removeCallbacks(disconnectTimeout)
             handler.postDelayed(disconnectTimeout, DISCONNECT_GRACE_MS)
+        } else {
+            handler.removeCallbacks(disconnectTimeout)
         }
     }
 
@@ -198,7 +220,8 @@ internal class SkydivePeer(
     private val track = factory.createVideoTrack("freefall-screen", source)
     private val audioSource = factory.createAudioSource(MediaConstraints())
     private val audio = factory.createAudioTrack("freefall-audio", audioSource)
-    private var channel: DataChannel? = null
+
+    @Volatile private var channel: DataChannel? = null
 
     suspend fun connect(
         signaler: SkydiveSignaler,
@@ -262,8 +285,8 @@ internal class SkydivePeer(
                         val event = runCatching { Json.parseToJsonElement(message) as? JsonObject }.getOrNull()
                         when ((event?.get("type") as? JsonPrimitive)?.content) {
                             "session.created" -> created.complete(Unit)
-                            "error" -> disconnected(SkydiveFailure("Skydive rejected the session during startup."))
-                            "session.closed" -> disconnected(SkydiveFailure("Skydive closed the session during startup."))
+                            "error" -> disconnected(SkydiveFailure(formatStartupError(event)))
+                            "session.closed" -> disconnected(SkydiveFailure(formatStartupClosed(event)))
                         }
                     }
                     events.trySend(message)
@@ -278,7 +301,7 @@ internal class SkydivePeer(
                 if (opened.isCancelled) throw SkydiveDisconnected()
                 val description = connection.localDescription?.description ?: throw SkydiveFailure("WebRTC did not produce a screen offer.")
                 val count = description.lineSequence().count { it.startsWith("a=candidate:") }
-                Log.i(TAG, "ICE gathering complete=$complete candidates=$count")
+                AppLog.i(TAG, "ICE gathering complete=$complete candidates=$count")
                 if (count == 0) throw OfferNotSent()
                 description
             }
@@ -287,11 +310,12 @@ internal class SkydivePeer(
                 signaler.answer(sdp, goal, display, supportsPinch)
             }
         budget.run("Opening the secure connection", 9_000L) {
+            MediaClock.process.anchor()
             applyDescription { connection.setRemoteDescription(it, SessionDescription(SessionDescription.Type.ANSWER, answer)) }
             opened.await()
             created.await()
         }
-        Log.i(TAG, "WebRTC data channel opened and session.created received")
+        AppLog.i(TAG, "WebRTC data channel opened and session.created received")
         source.capturerObserver.onCapturerStarted(true)
     }
 
@@ -300,10 +324,13 @@ internal class SkydivePeer(
     }
 
     fun frame(frame: VideoFrame) {
-        source.capturerObserver.onFrameCaptured(frame)
+        if (!closed.get()) source.capturerObserver.onFrameCaptured(frame)
     }
 
-    fun send(text: String): Boolean = channel?.send(DataChannel.Buffer(ByteBuffer.wrap(text.toByteArray()), false)) == true
+    fun send(text: String): Boolean {
+        if (closed.get()) return false
+        return channel?.send(DataChannel.Buffer(ByteBuffer.wrap(text.toByteArray()), false)) == true
+    }
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -327,6 +354,44 @@ internal class SkydivePeer(
     private companion object {
         const val TAG = "FreefallPeer"
         const val DISCONNECT_GRACE_MS = 8_000L
+    }
+}
+
+internal fun formatStartupError(event: JsonObject): String {
+    val error = event["error"] as? JsonObject ?: event
+
+    fun field(key: String): String? =
+        (error[key] as? JsonPrimitive)
+            ?.takeIf { it.isString }
+            ?.content
+            ?.replace(Regex("[\\p{Cc}\\p{Cf}]"), " ")
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { if (it.length > 200) it.take(200) + "..." else it }
+
+    val message = field("message")
+    val code = field("code")
+    val param = field("param")
+    val summary = if (message != null) "Skydive: $message" else "Skydive rejected the session during startup."
+    val extras = listOfNotNull(code, param?.let { "param=$it" })
+    return if (extras.isEmpty()) summary else "$summary (${extras.joinToString(", ")})"
+}
+
+internal fun formatStartupClosed(event: JsonObject): String {
+    val reason =
+        (event["reason"] as? JsonPrimitive)
+            ?.takeIf { it.isString }
+            ?.content
+            ?.replace(Regex("[\\p{Cc}\\p{Cf}]"), " ")
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.take(80)
+    return if (reason != null) {
+        "Skydive closed the session during startup ($reason)."
+    } else {
+        "Skydive closed the session during startup."
     }
 }
 

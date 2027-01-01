@@ -4,19 +4,28 @@ import android.annotation.SuppressLint
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.RippleDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.service.voice.VoiceInteractionSession
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
-import android.util.Log
+import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -27,9 +36,13 @@ import io.github.colonelpanic8.freefall.AssistantLaunchResult
 import io.github.colonelpanic8.freefall.FreefallApplication
 import io.github.colonelpanic8.freefall.MainActivity
 import io.github.colonelpanic8.freefall.SessionUiState
+import io.github.colonelpanic8.freefall.data.AppLog
 import io.github.colonelpanic8.freefall.data.TtsMode
 import io.github.colonelpanic8.freefall.skydive.FreefallTts
 import io.github.colonelpanic8.freefall.skydive.SessionPhase
+import io.github.colonelpanic8.freefall.skydive.overlay.FreefallMarkView
+import io.github.colonelpanic8.freefall.skydive.overlay.MarkDot
+import io.github.colonelpanic8.freefall.skydive.overlay.OverlayPalette
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -42,7 +55,29 @@ class FreefallVoiceInteractionSession(
 ) : VoiceInteractionSession(context) {
     private val card = AssistantCard(context, ::hide)
 
-    override fun onCreateContentView(): View = card.createView()
+    override fun onCreateContentView(): View {
+        window.window?.apply {
+            addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            // A window reaching the system bars would restyle them over the app behind it.
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+            if (Build.VERSION.SDK_INT >= 30) {
+                attributes =
+                    attributes.apply {
+                        fitInsetsTypes = WindowInsets.Type.systemBars()
+                        fitInsetsSides = WindowInsets.Side.all()
+                        isFitInsetsIgnoringVisibility = true
+                    }
+            }
+        }
+        return card.createView()
+    }
+
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+        outInsets.touchableRegion.set(card.boundsInWindow())
+    }
 
     override fun onShow(
         args: Bundle?,
@@ -77,6 +112,9 @@ internal class AssistantCard(
     private var collectJob: Job? = null
     private var noticeTts: FreefallTts? = null
 
+    private var cardFrame: View? = null
+    private var cardBackground: GradientDrawable? = null
+    private var markView: FreefallMarkView? = null
     private var titleView: TextView? = null
     private var bodyView: TextView? = null
     private var interruptButton: TextView? = null
@@ -97,12 +135,12 @@ internal class AssistantCard(
                     widthMeasureSpec: Int,
                     heightMeasureSpec: Int,
                 ) {
-                    // The unfolded Pixel taskbar can intercept touches above the navigation inset.
                     val width = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
-                    val expanded = minOf(width, MeasureSpec.getSize(heightMeasureSpec)) >= px(600f)
                     val params = scroll.layoutParams as FrameLayout.LayoutParams
-                    params.width = if (expanded) px(504f) else ViewGroup.LayoutParams.MATCH_PARENT
-                    params.gravity = if (expanded) Gravity.CENTER else Gravity.BOTTOM
+                    params.width = if (width >= px(480f)) px(340f) else ViewGroup.LayoutParams.MATCH_PARENT
+                    val largeScreen = resources.configuration.smallestScreenWidthDp >= 600
+                    // Large screens float a taskbar above the navigation inset, over this window.
+                    params.bottomMargin = if (largeScreen) px(76f) else px(12f)
                     super.onMeasure(widthMeasureSpec, heightMeasureSpec)
                 }
             }.apply {
@@ -111,7 +149,6 @@ internal class AssistantCard(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     )
-                setBackgroundColor(Color.argb(96, 0, 0, 0))
                 setOnClickListener { hide() }
                 ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
                     val safe =
@@ -125,54 +162,50 @@ internal class AssistantCard(
                 }
             }
 
-        val cardBackground =
+        val medium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        val surface =
             GradientDrawable().apply {
-                setColor(Color.rgb(20, 23, 28))
+                setColor(OverlayPalette.SURFACE)
                 cornerRadius = px(20f).toFloat()
-                setStroke(px(1f), Color.rgb(54, 62, 74))
+                setStroke(px(1f), OverlayPalette.BORDER)
             }
 
         val card =
             LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                background = cardBackground
-                setPadding(px(18f), px(16f), px(18f), px(16f))
+                background = surface
+                setPadding(px(14f), px(4f), px(8f), px(6f))
                 isClickable = true
-                layoutParams =
-                    FrameLayout
-                        .LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                            Gravity.BOTTOM,
-                        ).apply {
-                            setMargins(px(14f), px(14f), px(14f), px(28f))
-                        }
             }
 
+        val mark = FreefallMarkView(context)
         val title =
             TextView(context).apply {
                 text = "Freefall"
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(OverlayPalette.TEXT)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = medium
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             }
         val body =
             TextView(context).apply {
                 text = "Starting Freefall…"
-                setTextColor(Color.rgb(196, 204, 214))
+                setTextColor(OverlayPalette.REPLY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setLineSpacing(px(3f).toFloat(), 1f)
                 maxLines = 4
                 ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, px(6f), 0, px(12f))
+                setPadding(0, 0, px(6f), px(8f))
             }
 
-        fun buttonRow() =
-            LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END
+        fun rounded(color: Int) =
+            GradientDrawable().apply {
+                setColor(color)
+                cornerRadius = px(12f).toFloat()
             }
 
-        fun pillButton(
+        fun textButton(
             label: String,
             fill: Int,
             textColor: Int,
@@ -182,67 +215,85 @@ internal class AssistantCard(
                 text = label
                 setTextColor(textColor)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setTypeface(typeface, Typeface.BOLD)
+                typeface = medium
                 gravity = Gravity.CENTER
+                minWidth = px(64f)
                 minHeight = px(48f)
-                setPadding(px(6f), px(8f), px(6f), px(8f))
-                background =
-                    GradientDrawable().apply {
-                        setColor(fill)
-                        cornerRadius = px(999f).toFloat()
-                    }
-                layoutParams =
-                    LinearLayout
-                        .LayoutParams(
-                            0,
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                            1f,
-                        ).apply {
-                            setMargins(px(3f), px(3f), px(3f), px(3f))
-                        }
+                val ripple = RippleDrawable(ColorStateList.valueOf(textColor and 0x33FFFFFF), rounded(fill), rounded(Color.WHITE))
+                // The touch target stays 48dp around a shorter visible button.
+                background = InsetDrawable(ripple, 0, px(6f), 0, px(6f))
+                setPadding(px(14f), 0, px(14f), 0)
                 setOnClickListener { onClick() }
             }
 
         val interrupt =
-            pillButton("Interrupt", Color.rgb(59, 130, 246), Color.WHITE) {
+            textButton("Interrupt", OverlayPalette.TOGGLE_ON_FILL, OverlayPalette.TOGGLE_ON_TEXT) {
                 controller.interruptCurrentOutput()
             }.apply {
                 visibility = View.GONE
             }
         val mute =
-            pillButton("Mute", Color.rgb(42, 48, 58), Color.WHITE) {
+            textButton("Mute", OverlayPalette.RAISED, OverlayPalette.TEXT) {
                 controller.toggleMute()
             }
         val end =
-            pillButton("End", Color.rgb(198, 54, 62), Color.WHITE) {
+            textButton("End", OverlayPalette.STOP_TINT, OverlayPalette.STOP_TEXT) {
                 controller.endSession()
                 hide()
             }
-        val close =
-            pillButton("Hide", Color.rgb(42, 48, 58), Color.rgb(212, 220, 230)) {
-                hide()
-            }
+        val close = textButton("Hide", Color.TRANSPARENT, OverlayPalette.MUTED) { hide() }.apply { setPadding(px(14f), 0, px(6f), 0) }
 
-        card.addView(title)
+        fun wrap(weight: Float = 0f) =
+            LinearLayout.LayoutParams(
+                if (weight > 0f) 0 else ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                weight,
+            )
+
+        card.addView(
+            LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(mark, LinearLayout.LayoutParams(px(26f), px(26f)))
+                addView(title, wrap(1f).apply { marginStart = px(10f) })
+                addView(close, wrap())
+            },
+        )
         card.addView(body)
-        card.addView(
-            buttonRow().apply {
-                addView(interrupt)
-                addView(mute)
-            },
-        )
-        card.addView(
-            buttonRow().apply {
-                addView(close)
-                addView(end)
-            },
-        )
+        // Mute and End hold their place at the edge while Interrupt comes and goes.
+        val controls =
+            LinearLayout(context).apply {
+                gravity = Gravity.END
+                addView(mute, wrap())
+                addView(end, wrap().apply { marginStart = px(6f) })
+                setPadding(0, 0, px(6f), 0)
+            }
+        if (context.resources.configuration.fontScale > 1.3f) {
+            card.addView(interrupt, wrap())
+            card.addView(controls)
+        } else {
+            card.addView(
+                LinearLayout(context).apply {
+                    addView(interrupt, wrap())
+                    addView(controls, wrap(1f))
+                },
+            )
+        }
         scroll.addView(card)
         root.addView(
             scroll,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM),
+            FrameLayout
+                .LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.END,
+                ).apply {
+                    setMargins(px(12f), px(12f), px(12f), px(12f))
+                },
         )
 
+        cardFrame = scroll
+        cardBackground = surface
+        markView = mark
         titleView = title
         bodyView = body
         interruptButton = interrupt
@@ -251,6 +302,8 @@ internal class AssistantCard(
         if (collectJob != null || setupMessage != null) renderSession(controller.sessionState.value)
         return root
     }
+
+    fun boundsInWindow(): Rect = Rect().also { cardFrame?.getGlobalVisibleRect(it) }
 
     fun show(
         fromKeyguard: Boolean = false,
@@ -328,49 +381,86 @@ internal class AssistantCard(
             return
         }
         if (state.active && state.assistantMode && state.phase == SessionPhase.CONNECTING) awaitingReady = true
-        if (awaitingReady && state.active && state.phase == SessionPhase.LISTENING && !state.micMuted && state.micIssue == null) {
+        val ready = state.phase == SessionPhase.LISTENING || state.phase == SessionPhase.NEW_CONVERSATION
+        if (awaitingReady && state.active && ready && !state.micMuted && state.micIssue == null) {
             awaitingReady = false
             titleView?.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         }
-        val suffix =
-            when {
-                state.assistantMode -> " · Voice assistant"
-                state.tvName != null -> " · ${state.tvName}"
-                state.virtualDisplay -> " · Virtual display"
-                else -> ""
-            }
-        titleView?.text =
+        val status =
             when {
                 !state.active -> "Freefall stopped"
-                state.phase == SessionPhase.CONNECTING -> "Connecting$suffix"
-                state.speaking -> "Speaking$suffix"
-                state.phase == SessionPhase.ACTING -> "Acting$suffix"
+                state.phase == SessionPhase.CONNECTING -> "Connecting"
+                state.speaking -> "Speaking"
+                state.phase == SessionPhase.ACTING -> "Acting"
                 state.micIssue != null -> "Microphone unavailable"
-                state.phase == SessionPhase.THINKING -> "Thinking$suffix"
-                state.micMuted -> "Mic muted$suffix"
-                else -> "Listening$suffix"
+                state.phase == SessionPhase.THINKING -> "Thinking"
+                state.phase.notice != null -> state.phase.notice
+                state.micMuted -> "Mic muted"
+                else -> "Listening"
             }
-        bodyView?.text =
+        val target =
+            when {
+                !state.active || state.assistantMode -> null
+                state.tvName != null -> state.tvName
+                state.virtualDisplay -> "Virtual display"
+                else -> null
+            }
+        titleView?.text =
+            SpannableStringBuilder(status).apply {
+                if (target != null) append("  $target", ForegroundColorSpan(OverlayPalette.MUTED), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        val busy =
+            state.speaking || state.phase == SessionPhase.CONNECTING || state.phase == SessionPhase.ACTING ||
+                state.phase == SessionPhase.THINKING
+        renderTone(
+            when {
+                !state.active -> MarkDot.HOLLOW
+                busy -> MarkDot.BREATHING
+                state.micMuted || state.micIssue != null -> MarkDot.HOLLOW
+                else -> MarkDot.SOLID
+            },
+            warning = state.active && (state.micIssue != null || state.phase == SessionPhase.SERVICE_ERROR),
+        )
+        val detail =
             when {
                 !state.active -> state.errorBanner ?: state.latestReply ?: state.lastResult?.summary ?: "Session ended."
                 state.micIssue != null -> state.micIssue
-                state.phase == SessionPhase.CONNECTING -> state.statusLine
+                state.phase == SessionPhase.CONNECTING || state.phase == SessionPhase.SERVICE_ERROR -> state.statusLine
                 !state.latestReply.isNullOrBlank() -> state.latestReply
-                state.statusLine.isNotBlank() -> state.statusLine
-                else -> "Speak a request for Freefall."
+                state.phase == SessionPhase.LISTENING -> null
+                else -> state.statusLine
             }
+        bodyView?.text = detail
+        bodyView?.visibility = if (detail.isNullOrBlank()) View.GONE else View.VISIBLE
         interruptButton?.visibility = if (state.canInterrupt) View.VISIBLE else View.GONE
         muteButton?.visibility = if (state.active) View.VISIBLE else View.GONE
         muteButton?.text = if (state.micMuted) "Unmute" else "Mute"
+        muteButton?.setTextColor(if (state.micMuted) OverlayPalette.AMBER else OverlayPalette.TEXT)
         endButton?.visibility = if (state.active) View.VISIBLE else View.GONE
     }
 
     private fun renderSetupNotice(reason: String) {
         titleView?.text = "Freefall"
+        renderTone(MarkDot.HOLLOW, warning = true)
         bodyView?.text = reason
+        bodyView?.visibility = View.VISIBLE
         interruptButton?.visibility = View.GONE
         muteButton?.visibility = View.GONE
         endButton?.visibility = View.GONE
+    }
+
+    private fun renderTone(
+        dot: MarkDot,
+        warning: Boolean,
+    ) {
+        markView?.dot = dot
+        titleView?.setTextColor(if (warning) OverlayPalette.AMBER else OverlayPalette.TEXT)
+        val border = if (warning) OverlayPalette.AMBER else OverlayPalette.BORDER
+        cardBackground?.setStroke(
+            context.resources.displayMetrics.density
+                .toInt(),
+            border,
+        )
     }
 
     private fun openMainApp() {
@@ -381,7 +471,7 @@ internal class AssistantCard(
                 }
             context.startActivity(intent)
         } catch (error: RuntimeException) {
-            Log.w("FreefallAssistant", "Could not open Freefall", error)
+            AppLog.w("FreefallAssistant", "Could not open Freefall", error)
         }
     }
 }

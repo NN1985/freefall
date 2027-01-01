@@ -996,7 +996,7 @@ fn parse_size(v: &Value) -> Option<(u32, u32)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use clap::Parser;
 
     use super::*;
@@ -1130,6 +1130,12 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         format!("http://{addr}")
+    }
+
+    /// Options for `--mode ios` against a mock iPhone. Without a WDA URL, opening the backend looks for one over USB.
+    pub(crate) async fn mock_ios_options(args: &[&str]) -> Options {
+        let url = spawn_mock_wda(MockWda::default()).await;
+        Options::parse_from([&["freefall", "--mode", "ios", "--ios-wda-url", &url], args].concat())
     }
 
     #[tokio::test]

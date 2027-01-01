@@ -2,6 +2,103 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.28.0]
+
+### Added
+- On Umbriel, the control bar can hide in the system tray. Showing it switches to the workspace where you hid it.
+
+### Fixed
+- On Umbriel, clicks land in the right place when the shared output is rotated or flipped. Reconnect after rotating an output during a session.
+- On Umbriel, Skydive can open the DMS launcher. Typing and key presses are refused if the launcher loses focus, so they never reach another window.
+
+## [0.27.1]
+
+### Fixed
+- Desktop sessions no longer run clicks, typing or other actions that follow a hangup or a session-ending stop in the same batch. They are reported as failed. A closing reply still appears.
+
+## [0.27.0]
+
+### Added
+- A Wear OS app with an **Ask Freefall** complication. Tap it to talk to Skydive through the watch while your phone stays locked. Replies appear on the watch, with optional speech and a view of the phone's virtual display. The phone app now includes Google's proprietary Wear OS client library.
+
+## [0.26.0]
+
+### Added
+- On Linux and Windows, the tray icon has a blue outline while Freefall is listening for the wake word, so standby is easy to tell from an active session (solid green) and from wake word being off (plain logo).
+
+## [0.25.0]
+
+### Added
+- On Android, choose **Minimal** under **Floating controls** for a small translucent sharing indicator. Tap it for the latest reply and **End**, or hold it for settings.
+
+### Changed
+- Android shows **Turn ended** when you can follow up in the same session and **New conversation** after an interrupt. Freefall reports connection loss, timeouts and limits when known.
+
+### Fixed
+- Android keeps **End** accessible in landscape and accepts taps on the controls during rapid status updates.
+
+## [0.24.2]
+
+### Changed
+- Android: the voice assistant card is smaller, sits in the bottom corner on unfolded phones and tablets, and no longer dims the screen. It matches the floating controls, and the orange dot in the logo shows whether Freefall is listening, busy or muted. When opened with the assistant gesture, you can keep using the app behind it. Tap **Hide** to dismiss it.
+
+## [0.24.1]
+
+### Fixed
+- On Linux and Windows, a "Blocked" safety notice no longer stays up with no way to close it. Click **×** beside it in the bar, or on the notice itself on Wayland compositors with layer-shell. Your drawings are kept.
+
+## [0.24.0]
+
+### Added
+- On Linux and Windows, the tray icon shows when a session is running: white on green while connected, on orange while connecting, and the plain logo otherwise.
+
+## [0.23.0]
+
+### Added
+- On Linux and Windows, a minimize button hides the control bar in the system tray. Wake word and any running session continue, and the bar returns when an action needs your approval. The button appears only while a tray is available.
+
+### Changed
+- On Linux and Windows, closing the control bar always quits. The **Close to tray** setting is gone, and `close_to_tray` in `config.toml` is ignored.
+
+### Fixed
+- On Hyprland, hiding the control bar to the tray now removes it from the screen.
+- On Linux, a tray service running without a panel no longer counts as a tray.
+
+## [0.22.0]
+
+### Added
+- Android: **Settings → Log** shows connection steps, each action and any problems, with timings. You can filter, copy or share it, and error messages link to it. Typed text, replies and notifications are left out, and the log is kept only until Freefall closes.
+- On Linux and Windows, turn on **Details** in the control bar's log to see each command, whether it worked and how long it took. Set `log_details = true` in `config.toml` to keep it on.
+
+## [0.21.0]
+
+### Fixed
+- Android: a service error no longer ends the session unless it interrupts a message you just sent. A temporary sign-in server failure no longer asks you to sign in again, and connection failures show the service's reason.
+- Android: scrolling starts where Skydive points, and Skydive is no longer told to expect TV notifications when they are off.
+- On Linux and Windows, when an input fails, the rest of that batch is skipped, so text is not typed after a missed click.
+- On Linux and Windows, Skydive no longer starts tasks described in your saved instructions until you ask for them.
+- On Linux and Windows, a connection that drops for eight seconds ends the session with a reason. A slow network check at startup no longer stops a session that has a usable address, and a screen capture that hangs at startup is reported after 10 seconds.
+- Controlling an Android phone from a computer: scrolling starts at the pointer and stays away from the screen edges.
+- LG TVs: screenshots and pointer connections are accepted only from the paired TV, and discovery searches twice.
+
+## [0.20.4]
+
+### Fixed
+- Android: rotating or unfolding the phone, or opening a landscape game, no longer ends the session. Freefall drops actions chosen for the old screen and continues once Skydive has seen the new one.
+- Android: actions no longer all fail after the phone has slept or its clock has changed while Freefall stayed running.
+- Android: when Freefall skips an action, the action list shows why and Skydive can explain it, instead of reporting an unknown failure.
+
+## [0.20.3]
+
+### Fixed
+- On Linux and Windows, voice, `--bar`, `--interactive` and `--ui` sessions stay connected when Skydive finishes a request, instead of disconnecting and losing the conversation. Asking Skydive to hang up still ends the session, and `--prompt` runs still exit when done unless you add `--mic`. Headless `--wake-word` sessions stay live until the stop phrase, a hangup or `--timeout`.
+
+## [0.20.2]
+
+### Fixed
+- Android: a session no longer ends when Freefall can't type into the current app. The floating controls show the reason, and Skydive can try another way.
+- On Linux and Windows, the usage display warns when a Plus trial has reached its limit, even if the service still reports 99% used.
+
 ## [0.20.1]
 
 ### Security

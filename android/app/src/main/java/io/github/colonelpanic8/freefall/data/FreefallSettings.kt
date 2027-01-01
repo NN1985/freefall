@@ -13,9 +13,17 @@ enum class ThemeMode {
     DARK,
 }
 
-enum class OverlayRestMode {
-    BEAD,
-    PILL,
+enum class OverlayRestMode(
+    val label: String,
+) {
+    BEAD("Bead"),
+    PILL("Pill"),
+    MINIMAL("Minimal"),
+    ;
+
+    companion object {
+        val options = entries.map { it.name to it.label }
+    }
 }
 
 enum class TtsMode {

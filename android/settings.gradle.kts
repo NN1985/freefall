@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "Freefall"
-include(":app")
+include(":app", ":watch-link", ":wear")

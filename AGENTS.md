@@ -11,6 +11,7 @@ Unofficial Linux and Android client for Skydive.
 - `src/mirror.rs` paints ink over iPhone frames and shows them in a child-process window (`--mirror-window`).
 - `docs/protocol.md` records observed service behavior. The Rust acceptance drivers under `examples/` (`headless`, `ui_lifecycle`, `voice` and `replay`) exercise the compiled binaries on private Wayland, Chrome and audio sessions. `examples/replay.rs` is restricted to private headless Sway.
 - `flake.nix`, `justfile` and `.envrc` provide the Nix development shell, package and test recipes.
+- `android/wear/` is the Wear OS app and its complication. It streams microphone audio to the phone app, which runs the session (`app/.../watch/`). `android/watch-link/` holds the messages they share. Both apps need the same application ID and signing certificate. Releases attach it as `freefall-wear.apk`, and it stays out of the F-Droid repo because of the shared ID.
 - `android/` contains the standalone on-device Kotlin/Compose Android client (`io.github.colonelpanic8.freefall`) using Android WebRTC, Shizuku `UserService` / Portal screen control, ChatGPT device-code login, and a two-window click-through ink + draggable HUD overlay. Run `just android-check` (via `nix develop .#android`) for formatting, fatal Android lint, JVM unit tests, and debug APK assembly.
 
 For Android installation, assistant setup, device checks and recovery, follow [android/SETUP.md](android/SETUP.md). Confirm the device identity and the owner’s choices for locked use and notification sharing separately.

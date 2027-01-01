@@ -193,8 +193,8 @@ class SkydiveCommandsTest {
         val zoomOut = parsePinch("""{"type":"computer.text","text":"@ff zoom out 160,288 large"}""")
         val outVisual = zoomOut.visual as InputVisual.Pinch
         assertFalse(outVisual.zoomIn)
-        assertEquals(160, pinchCommands.x)
-        assertEquals(288, pinchCommands.y)
+        assertEquals(160, pinchCommands.pointer?.x)
+        assertEquals(288, pinchCommands.pointer?.y)
         val outStartSpan = hypot((outVisual.startB.x - outVisual.startA.x).toDouble(), (outVisual.startB.y - outVisual.startA.y).toDouble())
         val outEndSpan = hypot((outVisual.endB.x - outVisual.endA.x).toDouble(), (outVisual.endB.y - outVisual.endA.y).toDouble())
         assertTrue("zoom out should bring fingers together", outStartSpan > outEndSpan * 4.0)
@@ -265,5 +265,28 @@ class SkydiveCommandsTest {
         val parsed = pinchCommands.parse(json) as ScreenCommand.Input
         assertEquals(ScreenPrimitives.global(ScreenPrimitives.GLOBAL_NOTIFICATIONS), parsed.command)
         assertEquals("notifications", parsed.kind)
+    }
+
+    @Test
+    fun `horizontal scroll with pointer coordinates does not treat y as vertical delta`() {
+        val swipe = input("""{"type":"computer.scroll","x":200,"y":500,"dx":100}""")
+        assertEquals(ScreenPoint(200, 500), commands.pointer)
+        val startY =
+            swipe.params
+                .getValue("startY")
+                .jsonPrimitive.int
+        val endY =
+            swipe.params
+                .getValue("endY")
+                .jsonPrimitive.int
+        assertEquals(startY, endY)
+    }
+
+    @Test
+    fun `wait duration is clamped and non-modifier holds do not pollute held_modifiers`() {
+        val wait = parse("""{"type":"computer.sleep","ms":120000}""") as ScreenCommand.Wait
+        assertEquals(2_000L, wait.millis)
+        assertEquals(ScreenCommand.Move, parse("""{"type":"computer.hold","key":"w"}"""))
+        assertTrue(commands.heldModifiers.isEmpty())
     }
 }

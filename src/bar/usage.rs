@@ -481,13 +481,14 @@ mod tests {
     fn trial_notice_and_shared_allowance_are_distinct() {
         let mut data = json!({
             "rate_limit":{"allowed":true,"limit_reached":false,
-                "primary_window":{"is_trial":true,"used_percent":99,"will_reset":false}},
-            "rate_limit_upsell":{"banner_type":"plus_rate_limit_reached"}
+                "primary_window":{"is_trial":true,"used_percent":99,"reset_at":1800000000,"will_reset":false}},
+            "rate_limit_upsell":{"banner_type":"plus_rate_limit_reached","reset_at":1800000000}
         });
         let exhausted = Usage::parse(&data).unwrap();
         assert!(exhausted.reached);
         assert!(!exhausted.windows[0].renews);
-        data["skydive_rate_limit"] = json!({"primary_window":{"used_percent":11,"is_trial":true}});
+        data["skydive_rate_limit"] =
+            json!({"primary_window":{"used_percent":99,"is_trial":true,"reset_at":1800000001}});
         assert!(!Usage::parse(&data).unwrap().reached);
         data["skydive_rate_limit"] = json!({"primary_window":{"used_percent":99}});
         assert!(!Usage::parse(&data).unwrap().reached);

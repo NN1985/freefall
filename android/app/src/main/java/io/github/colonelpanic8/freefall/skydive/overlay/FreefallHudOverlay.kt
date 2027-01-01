@@ -14,6 +14,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
@@ -35,6 +36,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.RequiresApi
+import androidx.core.graphics.ColorUtils
 import io.github.colonelpanic8.freefall.R
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
@@ -60,6 +62,21 @@ internal enum class HudMode {
     PEEK,
     CARD,
     BANNER,
+    ;
+
+    fun forStatus(
+        style: OverlayRestMode,
+        tone: HudTone,
+        warning: Boolean,
+        reveal: Boolean = false,
+    ): HudMode =
+        when {
+            this == CARD -> CARD
+            style == OverlayRestMode.MINIMAL -> if (warning) PILL else BEAD
+            this == BANNER -> PILL
+            this == BEAD && (reveal || tone == HudTone.ACTING || warning || style == OverlayRestMode.PILL) -> PILL
+            else -> this
+        }
 }
 
 internal enum class HudCardPage {
@@ -144,7 +161,7 @@ internal class FreefallHudOverlay(
     private val tuckRunnable =
         Runnable {
             if (mode == HudMode.PEEK || mode == HudMode.CARD) {
-                setMode(HudMode.PILL)
+                collapse()
             } else if (mode == HudMode.PILL && canTuckToBead()) {
                 setMode(HudMode.BEAD)
             }
@@ -167,8 +184,8 @@ internal class FreefallHudOverlay(
     fun currentBounds(): Rect? {
         val v = root ?: return null
         val p = params ?: return null
-        val w = v.width.takeIf { it > 0 } ?: v.measuredWidth
-        val h = v.height.takeIf { it > 0 } ?: v.measuredHeight
+        val w = v.measuredWidth
+        val h = v.measuredHeight
         if (w <= 0 || h <= 0) return null
         return Rect(p.x, p.y, p.x + w, p.y + h)
     }
@@ -179,10 +196,12 @@ internal class FreefallHudOverlay(
         micActive: Boolean,
         level: (() -> Float)?,
         hasWarning: Boolean = false,
+        reveal: Boolean = false,
         lastAction: String? = this.lastActionText,
         detail: ScreenDetail? = null,
     ): Boolean {
         if (!overlayPermissionGranted(windowContext)) return false
+        val warningChanged = this.hasWarning != hasWarning
         this.statusText = status
         this.tone = tone
         this.micActive = micActive
@@ -190,31 +209,30 @@ internal class FreefallHudOverlay(
         this.hasWarning = hasWarning
         this.lastActionText = lastAction
         if (root == null) {
+            mode = HudMode.PILL
             restorePosition()
             if (!autoPlaced && !userDragged && detail != null) {
                 pickInitialSlot(detail)
                 autoPlaced = true
             }
             if (!open()) return false
-        } else if (mode == HudMode.BANNER) {
-            mode = HudMode.PILL
         }
-        if (tone == HudTone.ACTING || hasWarning) {
-            if (mode == HudMode.BEAD) mode = HudMode.PILL
-        }
+        mode = mode.forStatus(settings().restMode, tone, hasWarning, reveal)
+        if (mode == HudMode.CARD && cardPage == HudCardPage.CONTROLS && !warningChanged) return true
         render()
-        scheduleAutoCollapse()
+        if (mode != HudMode.CARD) scheduleAutoCollapse()
         return true
     }
 
     fun showReplyPeek(reply: String) {
         replyText = reply
         if (root == null || mode == HudMode.BANNER) return
+        if (mode == HudMode.CARD && cardPage == HudCardPage.CONTROLS) return
         if (mode != HudMode.CARD) {
-            mode = HudMode.PEEK
+            mode = HudMode.PEEK.forStatus(settings().restMode, tone, hasWarning)
         }
         render()
-        scheduleAutoCollapse()
+        if (mode != HudMode.CARD) scheduleAutoCollapse()
     }
 
     fun showStopBanner(
@@ -271,11 +289,9 @@ internal class FreefallHudOverlay(
             }
         if (!conflict) return
         val p = params ?: return
+        snapAnimator?.cancel()
+        collapse()
         if (displacedHomeY == null) displacedHomeY = p.y
-        if (mode != HudMode.PILL) {
-            mode = HudMode.PILL
-            render()
-        }
         val screenH = screenHeight()
         val topBound = statusBarHeight() + dp(8)
         val bottomBound = screenH - navBarHeight() - dp(8)
@@ -336,6 +352,7 @@ internal class FreefallHudOverlay(
                     title = "Freefall controls"
                     alpha = 1.0f
                     windowAnimations = 0
+                    if (Build.VERSION.SDK_INT >= 34) setCanPlayMoveAnimation(false)
                     if (Build.VERSION.SDK_INT >= 30) {
                         fitInsetsTypes = 0
                         layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -371,8 +388,17 @@ internal class FreefallHudOverlay(
         setMode(HudMode.CARD, HudCardPage.CONTROLS)
     }
 
+    private fun collapse() {
+        setMode(HudMode.PILL.forStatus(settings().restMode, tone, hasWarning))
+    }
+
     private fun render() {
         val container = root ?: return
+        // Replacing a pressed child cancels its click, including End, during rapid status updates.
+        if (container.touching && mode != HudMode.BANNER) {
+            container.refreshOnRelease = true
+            return
+        }
         container.removeAllViews()
         val content =
             when (mode) {
@@ -408,26 +434,42 @@ internal class FreefallHudOverlay(
         }
         val availableY = (bottomBound - topBound - measuredH).coerceAtLeast(0)
         p.x = if (dockRight) (sw - edge - measuredW).coerceAtLeast(edge) else edge
-        p.y = (topBound + (availableY * yFraction).roundToInt()).coerceIn(topBound, topBound + availableY)
+        val homeY = topBound + (availableY * yFraction).roundToInt()
+        if (displacedHomeY == null) {
+            p.y = homeY
+        } else {
+            displacedHomeY = homeY
+            p.y = p.y.coerceIn(topBound, topBound + availableY)
+        }
     }
 
     private fun buildBead(): View {
+        val minimal = settings().restMode == OverlayRestMode.MINIMAL
         val size = dp(44)
+        val circle =
+            GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (minimal) ColorUtils.setAlphaComponent(OverlayPalette.SURFACE, 150) else OverlayPalette.SURFACE)
+                setStroke(dp(2), stateAccentColor())
+            }
         val frame =
             FrameLayout(windowContext).apply {
                 layoutParams = FrameLayout.LayoutParams(size, size)
-                alpha = 0.88f
-                elevation = dpF(3f)
-                background =
-                    GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(OverlayPalette.SURFACE)
-                        setStroke(dp(2), stateAccentColor())
+                contentDescription = "Freefall screen sharing. $statusText. Show controls"
+                alpha = if (minimal) 1f else 0.88f
+                elevation = if (minimal) 0f else dpF(3f)
+                background = if (minimal) InsetDrawable(circle, dp(6)) else circle
+                val mark =
+                    FreefallMarkView(windowContext).apply {
+                        val pad = if (minimal) dp(6) else dp(10)
+                        setPadding(pad, pad, pad, pad)
+                        dot = if (micActive) MarkDot.SOLID else MarkDot.HOLLOW
                     }
-                val mark = FreefallMarkView(windowContext).apply { setPadding(dp(10), dp(10), dp(10), dp(10)) }
                 addView(mark, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
             }
-        attachDrag(frame, onLongPress = { openControlsCard(frame) }) { setMode(HudMode.PILL) }
+        attachDrag(frame, onLongPress = { openControlsCard(frame) }) {
+            if (minimal) setMode(HudMode.CARD, HudCardPage.REPLY) else setMode(HudMode.PILL)
+        }
         return frame
     }
 
@@ -504,7 +546,7 @@ internal class FreefallHudOverlay(
     }
 
     private fun buildCard(): View {
-        val cardWidth = minOf(dp(316), screenWidth() - dp(16))
+        val cardWidth = minOf(dp(316), screenWidth() - dp(24))
         val sidePad = dp(12)
         val innerWidth = cardWidth - sidePad * 2
         val card =
@@ -557,19 +599,29 @@ internal class FreefallHudOverlay(
         val collapseButton =
             ChevronUpButton(windowContext).apply {
                 contentDescription = "Collapse"
-                setOnClickListener { setMode(HudMode.PILL) }
+                setOnClickListener { collapse() }
             }
         header.addView(collapseButton, LinearLayout.LayoutParams(dp(36), dp(36)))
 
-        attachDrag(mark, onLongPress = null) { setMode(HudMode.PILL) }
-        attachDrag(title, onLongPress = null) { setMode(HudMode.PILL) }
+        attachDrag(mark, onLongPress = null) { collapse() }
+        attachDrag(title, onLongPress = null) { collapse() }
         card.addView(header, LinearLayout.LayoutParams(innerWidth, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         if (cardPage == HudCardPage.CONTROLS) {
-            populateControlsPage(card, innerWidth)
+            val controls = LinearLayout(windowContext).apply { orientation = LinearLayout.VERTICAL }
+            populateControlsPage(controls, innerWidth)
+            val scroll = ScrollView(windowContext).apply { addView(controls) }
+            card.addView(scroll, LinearLayout.LayoutParams(innerWidth, LinearLayout.LayoutParams.WRAP_CONTENT))
         } else {
             populateReplyPage(card, innerWidth)
         }
+        // Leave the header and End row accessible on short landscape displays.
+        val maxHeight = (screenHeight() - statusBarHeight() - navBarHeight() - dp(24)).coerceAtLeast(dp(120))
+        card.measure(
+            View.MeasureSpec.makeMeasureSpec(cardWidth, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        card.layoutParams = FrameLayout.LayoutParams(cardWidth, minOf(card.measuredHeight, maxHeight))
         return card
     }
 
@@ -598,7 +650,7 @@ internal class FreefallHudOverlay(
                     cornerRadius = dpF(12f)
                 }
             val scrollParams =
-                LinearLayout.LayoutParams(innerWidth, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                LinearLayout.LayoutParams(innerWidth, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                     topMargin = dp(10)
                 }
             scroll.measure(
@@ -739,7 +791,7 @@ internal class FreefallHudOverlay(
             }
         restRow.addView(
             TextView(windowContext).apply {
-                setText(R.string.hud_rest_as)
+                setText(R.string.hud_style)
                 setTextColor(OverlayPalette.TEXT)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -748,14 +800,14 @@ internal class FreefallHudOverlay(
         )
         val restPicker =
             buildSegmentedControl(
-                options = listOf("BEAD" to "Bead", "PILL" to "Pill"),
+                options = OverlayRestMode.options,
                 selected = current.restMode.name,
             ) { chosen ->
                 actions.onSetRestMode(OverlayRestMode.valueOf(chosen))
                 render()
                 scheduleAutoCollapse()
             }
-        restRow.addView(restPicker, LinearLayout.LayoutParams(dp(132), LinearLayout.LayoutParams.WRAP_CONTENT))
+        restRow.addView(restPicker, LinearLayout.LayoutParams(minOf(dp(214), innerWidth - dp(48)), LinearLayout.LayoutParams.WRAP_CONTENT))
         card.addView(restRow, LinearLayout.LayoutParams(innerWidth, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         // 4. All settings in Freefall button
@@ -943,6 +995,7 @@ internal class FreefallHudOverlay(
         onLongPress: (() -> Unit)?,
         onClick: () -> Unit,
     ) {
+        target.setOnClickListener { onClick() }
         var downRawX = 0f
         var downRawY = 0f
         var startX = 0
@@ -1007,7 +1060,7 @@ internal class FreefallHudOverlay(
                         scheduleAutoCollapse()
                         true
                     } else {
-                        onClick()
+                        target.performClick()
                         true
                     }
                 }
@@ -1072,8 +1125,8 @@ internal class FreefallHudOverlay(
     private fun pickInitialSlot(detail: ScreenDetail) {
         val sw = screenWidth()
         val sh = screenHeight()
-        val pillW = dp(240)
-        val pillH = dp(44)
+        val pillW = if (settings().restMode == OverlayRestMode.MINIMAL) dp(52) else dp(240)
+        val pillH = dp(52)
         val edge = dp(8)
         val candidates =
             listOf(
@@ -1103,15 +1156,15 @@ internal class FreefallHudOverlay(
     }
 
     private fun restorePosition() {
-        loadPosition(isLandscape())?.let { (right, frac) ->
-            dockRight = right
-            yFraction = frac
-            userDragged = true
-        }
+        val saved = loadPosition(isLandscape())
+        dockRight = saved?.first ?: true
+        yFraction = saved?.second ?: 0.14f
+        userDragged = saved != null
     }
 
     private fun scheduleAutoCollapse() {
         cancelTuck()
+        if (root?.touching == true) return
         when (mode) {
             HudMode.PILL -> {
                 if (canTuckToBead()) handler.postDelayed(tuckRunnable, PILL_TUCK_MS)
@@ -1188,6 +1241,19 @@ internal class FreefallHudOverlay(
     private inner class HudRootView(
         context: Context,
     ) : FrameLayout(context) {
+        var touching = false
+        var refreshOnRelease = false
+        private val finishTouch =
+            Runnable {
+                touching = false
+                if (root !== this) return@Runnable
+                if (refreshOnRelease) {
+                    refreshOnRelease = false
+                    render()
+                }
+                scheduleAutoCollapse()
+            }
+
         init {
             val pad = dp(4)
             setPadding(pad, pad, pad, pad)
@@ -1195,16 +1261,36 @@ internal class FreefallHudOverlay(
             clipChildren = false
         }
 
-        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-            if (mode == HudMode.CARD && ev.actionMasked == MotionEvent.ACTION_DOWN) {
-                scheduleAutoCollapse()
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            super.onConfigurationChanged(newConfig)
+            post {
+                if (root !== this) return@post
+                snapAnimator?.cancel()
+                this@FreefallHudOverlay.handler.removeCallbacks(returnHomeRunnable)
+                displacedHomeY = null
+                restorePosition()
+                render()
             }
-            return super.onInterceptTouchEvent(ev)
+        }
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            val action = ev.actionMasked
+            if (action == MotionEvent.ACTION_DOWN) {
+                removeCallbacks(finishTouch)
+                touching = true
+                cancelTuck()
+            }
+            val handled = super.dispatchTouchEvent(ev)
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL || (action == MotionEvent.ACTION_DOWN && !handled)) {
+                // Android posts button clicks from ACTION_UP. Let them run before rebuilding the card.
+                post(finishTouch)
+            }
+            return handled
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
             if (event.actionMasked == MotionEvent.ACTION_OUTSIDE && mode == HudMode.CARD) {
-                setMode(HudMode.PILL)
+                collapse()
                 return true
             }
             return super.onTouchEvent(event)
@@ -1320,7 +1406,15 @@ internal class FreefallHudOverlay(
             invalidate()
         }
 
+        private val tick = Runnable { invalidate() }
+
+        override fun onDetachedFromWindow() {
+            removeCallbacks(tick)
+            super.onDetachedFromWindow()
+        }
+
         override fun onDraw(canvas: Canvas) {
+            removeCallbacks(tick)
             val cx = width / 2f
             val cy = height / 2f
             val source = levelSource
@@ -1331,19 +1425,23 @@ internal class FreefallHudOverlay(
                 canvas.drawCircle(cx, cy, r, pen)
                 return
             }
+            val raw = source()
+            val sample = if (raw < 0.01f) 0f else raw
             samples.copyInto(samples, 0, 1, samples.size)
-            samples[samples.lastIndex] = source()
+            samples[samples.lastIndex] = sample
             val barAreaW = width * 0.54f
             val startX = (width - barAreaW) / 2f
             pen.style = Paint.Style.STROKE
             pen.strokeWidth = width * 0.075f
             pen.color = if (currentTone == HudTone.ACTING) OverlayPalette.ORANGE else OverlayPalette.BLUE
+            var active = false
             for (i in samples.indices) {
+                if (samples[i] >= 0.01f) active = true
                 val x = startX + barAreaW * (i + 0.5f) / samples.size
                 val half = height * (0.05f + samples[i] * 0.22f)
                 canvas.drawLine(x, cy - half, x, cy + half, pen)
             }
-            postInvalidateDelayed(80L)
+            postDelayed(tick, if (active) 80L else 250L)
         }
     }
 

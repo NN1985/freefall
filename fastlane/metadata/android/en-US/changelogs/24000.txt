@@ -1,0 +1,1 @@
+* Added: On Linux and Windows, the tray icon shows when a session is running: white on green while connected, on orange while connecting, and the plain logo otherwise.

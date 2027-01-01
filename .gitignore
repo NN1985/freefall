@@ -14,6 +14,8 @@ result-*
 /android/.gradle/
 /android/build/
 /android/app/build/
+/android/watch-link/build/
+/android/wear/build/
 /android/local.properties
 /android/*.jks
 /android/*.keystore

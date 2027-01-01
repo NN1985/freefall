@@ -1,0 +1,2 @@
+* Fixed: Android: a session no longer ends when Freefall can't type into the current app. The floating controls show the reason, and Skydive can try another way.
+* Fixed: On Linux and Windows, the usage display warns when a Plus trial has reached its limit, even if the service still reports 99% used.

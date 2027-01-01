@@ -157,12 +157,13 @@ internal object ShizukuPrimitives {
         var y = startY.toFloat()
         try {
             val steps = (durationMillis / FRAME_MILLIS).coerceAtLeast(1)
+            val moves = startX != endX || startY != endY
             for (step in 1..steps) {
                 val due = downTime + durationMillis * step / steps
                 SystemClock.sleep((due - SystemClock.uptimeMillis()).coerceAtLeast(0))
                 x = startX + (endX - startX) * step.toFloat() / steps
                 y = startY + (endY - startY) * step.toFloat() / steps
-                if (step < steps && (startX != endX || startY != endY)) {
+                if (moves && (step < steps || steps == 1L)) {
                     check(inject(injector, motion(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, x, y)))
                 }
             }

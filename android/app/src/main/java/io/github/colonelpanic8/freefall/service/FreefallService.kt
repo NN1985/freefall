@@ -13,12 +13,12 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import io.github.colonelpanic8.freefall.MainActivity
 import io.github.colonelpanic8.freefall.R
+import io.github.colonelpanic8.freefall.data.AppLog
 
 data class NotificationSnapshot(
     val title: String,
@@ -129,7 +129,7 @@ class FreefallService : Service() {
             }
             lastContent = content
         } catch (error: RuntimeException) {
-            Log.w("FreefallService", "Could not update foreground coverage", error)
+            AppLog.w("FreefallService", "Could not update foreground coverage", error)
             if (wantedMic != requestedMicrophone) {
                 requestedMicrophone = wantedMic
                 boundMicrophone = false
@@ -262,7 +262,7 @@ class FreefallService : Service() {
         try {
             if (held.isHeld) held.release()
         } catch (error: RuntimeException) {
-            Log.w("FreefallService", "Wake lock release failed", error)
+            AppLog.w("FreefallService", "Wake lock release failed", error)
         }
     }
 

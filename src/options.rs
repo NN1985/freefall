@@ -644,6 +644,16 @@ impl Options {
         }
     }
 
+    /// Whether the user can give another request after Skydive finishes one.
+    /// Planner sessions still end, since `computer.stop` pauses the planner.
+    pub(crate) fn accepts_follow_ups(&self) -> bool {
+        // The microphone is on by default and in saved settings, so with a prompt
+        // it only counts when requested for this run.
+        let mic = self.mic()
+            && (self.prompt().trim().is_empty() || self.mic || self.session_mic == Some(true));
+        !self.planner_enabled() && (mic || self.bar || self.interactive || self.ui)
+    }
+
     pub fn set_mic(&mut self, enabled: bool) {
         self.session_mic = Some(enabled);
     }
@@ -879,8 +889,8 @@ impl Options {
             .unwrap_or(crate::config::MAX_BAR_CORNER_RADIUS)
     }
 
-    pub fn close_to_tray(&self) -> bool {
-        self.loaded_config.close_to_tray.unwrap_or(false)
+    pub fn log_details(&self) -> bool {
+        self.loaded_config.log_details.unwrap_or(false)
     }
 
     pub fn auto_update(&self) -> bool {
@@ -1623,6 +1633,24 @@ mod tests {
         let mut opts = Options::parse_from(["freefall", "--mode", "linux"]);
         opts.loaded_config.mic = Some(false);
         assert!(!opts.mic());
+    }
+
+    #[test]
+    fn prompt_runs_stay_open_only_for_a_microphone_requested_for_this_run() {
+        let saved_mic = |args: &[&str]| {
+            let mut opts = Options::parse_from([&["freefall", "--mode", "linux"], args].concat());
+            opts.loaded_config.mic = Some(true);
+            assert!(opts.mic());
+            opts
+        };
+        assert!(saved_mic(&[]).accepts_follow_ups());
+        assert!(!saved_mic(&["--prompt", "x"]).accepts_follow_ups());
+        assert!(saved_mic(&["--prompt", "x", "--mic"]).accepts_follow_ups());
+
+        // Headless wake-word sessions turn the microphone on themselves.
+        let mut wake = saved_mic(&["--prompt", "x"]);
+        wake.set_mic(true);
+        assert!(wake.accepts_follow_ups());
     }
 
     #[test]
@@ -2387,7 +2415,8 @@ argv = ["uname", "-sm"]
         let mut updated = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
             bar_corner_radius: Some(8),
-            close_to_tray: Some(true),
+            close_to_tray: None,
+            log_details: Some(true),
             windows_show_hotkey: Some("Ctrl+Alt+F".into()),
             windows_stop_hotkey: Some("Ctrl+Alt+S".into()),
             auto_update: Some(false),
@@ -2488,7 +2517,6 @@ argv = ["uname", "-sm"]
         assert!(plain.task_memory_enabled());
         assert_eq!(plain.bar_theme(), BarTheme::Dark);
         assert_eq!(plain.bar_corner_radius(), 8);
-        assert!(plain.close_to_tray());
         assert!(!plain.mic());
         assert_eq!(plain.mic_device().as_deref(), Some("config-mic"));
         assert_eq!(plain.speaker_device().as_deref(), Some("config-speaker"));
@@ -2568,10 +2596,9 @@ argv = ["uname", "-sm"]
     }
 
     #[test]
-    fn allow_multiple_and_close_to_tray_defaults() {
+    fn allow_multiple_and_update_defaults() {
         let opts = Options::parse_from(["freefall", "--bar"]);
         assert!(!opts.allow_multiple);
-        assert!(!opts.close_to_tray());
 
         let multi = Options::parse_from(["freefall", "--bar", "--allow-multiple"]);
         assert!(multi.allow_multiple);
@@ -2601,13 +2628,6 @@ argv = ["uname", "-sm"]
             ..Default::default()
         });
         assert!(!cfg_auto.auto_update());
-
-        let mut with_cfg = Options::parse_from(["freefall", "--bar"]);
-        with_cfg.apply_config(&ConfigFile {
-            close_to_tray: Some(true),
-            ..ConfigFile::default()
-        });
-        assert!(with_cfg.close_to_tray());
     }
 
     #[cfg(unix)]

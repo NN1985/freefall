@@ -287,11 +287,32 @@ async fn run(
 
     pc.set_local_description(pc.create_offer(None).await?)
         .await?;
-    time::timeout(Duration::from_secs(5), events.gathered()).await?;
+    let gathered_complete = time::timeout(Duration::from_secs(5), events.gathered())
+        .await
+        .is_ok();
     let offer = pc
         .local_description()
         .await
         .context("missing local offer")?;
+    let candidate_count = offer
+        .sdp
+        .lines()
+        .filter(|line| line.starts_with("a=candidate:"))
+        .count();
+    ensure!(
+        candidate_count > 0,
+        if gathered_complete {
+            "WebRTC gathered no ICE candidates before signaling"
+        } else {
+            "Timed out gathering ICE candidates with no usable local addresses"
+        }
+    );
+    if !gathered_complete {
+        send(json!({
+            "kind": "log",
+            "message": format!("[RTC] ICE gathering timed out with {candidate_count} candidates; continuing")
+        }));
+    }
     let (wire_offer, tunnel) = if let Some(proxy) = proxy {
         let (wire, port) = http_proxy::active_offer(&offer.sdp)?;
         (wire, Some((proxy, port)))

@@ -11,12 +11,13 @@ import io.github.colonelpanic8.freefall.service.FreefallServiceHost
 import io.github.colonelpanic8.freefall.service.NotificationSnapshot
 import io.github.colonelpanic8.freefall.skydive.ScreenWebRtcFactory
 import io.github.colonelpanic8.freefall.tv.LgTvStore
+import io.github.colonelpanic8.freefall.watch.WatchCompanion
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class FreefallApplication :
     Application(),
     FreefallServiceHost {
-    /** Null while Freefall's MainActivity is visible; epoch ms once user leaves Freefall. */
+    /** Null while Freefall's MainActivity is visible; [android.os.SystemClock.uptimeMillis] once the user leaves Freefall. */
     val backgroundSince = MutableStateFlow<Long?>(0L)
 
     val settings by lazy { FreefallSettings(this) }
@@ -43,6 +44,8 @@ class FreefallApplication :
             backgroundSince = backgroundSince,
         )
     }
+
+    val watchCompanion by lazy { WatchCompanion(this, controller) }
 
     override fun onCreate() {
         super.onCreate()

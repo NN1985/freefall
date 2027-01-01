@@ -7,11 +7,14 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Point
+import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
-import android.util.Log
+import android.util.DisplayMetrics
+import android.view.Display
 import android.widget.Toast
 import androidx.core.graphics.createBitmap
 import io.github.colonelpanic8.freefall.assistant.HeadsetRequest
@@ -22,6 +25,7 @@ import io.github.colonelpanic8.freefall.control.ScreenPoint
 import io.github.colonelpanic8.freefall.control.ScreenTransport
 import io.github.colonelpanic8.freefall.control.ShizukuControlHost
 import io.github.colonelpanic8.freefall.control.ShizukuUnavailableException
+import io.github.colonelpanic8.freefall.data.AppLog
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.TtsMode
@@ -30,6 +34,7 @@ import io.github.colonelpanic8.freefall.skydive.overlay.HudActions
 import io.github.colonelpanic8.freefall.skydive.overlay.HudTone
 import io.github.colonelpanic8.freefall.skydive.overlay.SkydiveInkOverlay
 import io.github.colonelpanic8.freefall.skydive.overlay.overlayPermissionGranted
+import io.github.colonelpanic8.freefall.watch.WatchMicrophone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -86,6 +91,8 @@ internal class AndroidSkydiveSession(
     private val backgroundSince: StateFlow<Long?> = MutableStateFlow(0L),
     private val forceTts: Boolean = false,
     private val headset: HeadsetRequest? = null,
+    /** Set when a watch started the session. It supplies the microphone and presents every reply. */
+    private val watch: WatchMicrophone? = null,
     private val microphone: () -> String? = { "This session has no microphone." },
     private val unavailable: () -> String?,
     private val onOpenApp: (openSettings: Boolean) -> Unit = {},
@@ -93,11 +100,14 @@ internal class AndroidSkydiveSession(
     private val onMuteChanged: (Boolean) -> Unit = {},
     private val onMicrophoneIssue: (String?) -> Unit = {},
     private val onSpeakingChanged: (Boolean) -> Unit = {},
+    private val onReply: (String) -> Unit = {},
+    private val watchWantsPreview: () -> Boolean = { false },
     private val onPreviewFrame: (VirtualPreviewFrame?) -> Unit = {},
 ) : SkydiveSession {
     private val keyguard = checkNotNull(context.getSystemService(KeyguardManager::class.java))
     private val power = checkNotNull(context.getSystemService(PowerManager::class.java))
     private val app = context.applicationContext
+    private val mainDisplay = checkNotNull(context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY))
     private val density = app.resources.displayMetrics.density
 
     private var inkOverlay: SkydiveInkOverlay? = null
@@ -106,13 +116,16 @@ internal class AndroidSkydiveSession(
 
     @Volatile private var detail: ScreenDetail? = null
     private lateinit var route: ScreenRoute
-    private lateinit var display: SkydiveDisplay
+
+    @Volatile override lateinit var display: SkydiveDisplay
+        private set
 
     @Volatile private lateinit var peer: SkydivePeer
 
     @Volatile private var connecting = true
     private var announceListening = false
     private var serviceLabel: String? = null
+    private var agentPhase = SessionPhase.CONNECTING
     private var lastActionLabel: String? = null
     private var activeTone = HudTone.LISTENING
     private val screenLevel = MicrophoneLevel()
@@ -134,7 +147,7 @@ internal class AndroidSkydiveSession(
     override val supportsPinch get() = ::route.isInitialized && route.supportsPinch
     override val television get() = routes.any { it.television }
     private val isDetached get() = ::route.isInitialized && route.detached
-    private val detachedSince = System.currentTimeMillis()
+    private val detachedSince = SystemClock.uptimeMillis()
 
     @Volatile private var silent: String? = null
     override val microphoneProblem
@@ -148,8 +161,20 @@ internal class AndroidSkydiveSession(
     @Volatile private var cursor: ScreenPoint? = null
 
     @Volatile private var frameFor: Long? = null
+
+    @Volatile private var resizedAt = 0L
+
+    /** Size of the phone's screen when the last frame was captured. */
+    @Volatile private var frameScreen: Point? = null
     override val visibleSinceMillis: Long?
-        get() = if (isDetached) detachedSince.takeIf { it == frameFor } else backgroundSince.value?.takeIf { it == frameFor }
+        get() {
+            val since = if (isDetached) detachedSince else backgroundSince.value
+            return since?.takeIf { it == frameFor }?.let { maxOf(it, resizedAt) }
+        }
+    override val pausedByUser get() = !isDetached && backgroundSince.value == null
+
+    override fun captureMillis(ntpMillis: Long) = MediaClock.process.uptimeMillis(ntpMillis)
+
     override val overlayProblem: String?
         get() =
             when {
@@ -209,6 +234,7 @@ internal class AndroidSkydiveSession(
         connecting = true
         tts.stop()
         syncMicrophone()
+        watch?.clear()
     }
 
     fun deactivate() {
@@ -219,9 +245,14 @@ internal class AndroidSkydiveSession(
     }
 
     private fun syncMicrophone() {
-        if (!::peer.isInitialized || !peer.connected) return
+        if (!::peer.isInitialized || !peer.connected) {
+            watch?.open = false
+            return
+        }
         val authorized = !connecting && !stopped && microphoneProblem == null && (isDetached || backgroundSince.value != null)
-        peer.listen(authorized && !ttsSpeaking)
+        val listening = authorized && !ttsSpeaking
+        peer.listen(listening)
+        watch?.open = listening
     }
 
     private fun onTtsSpeakingChanged(speaking: Boolean) {
@@ -235,12 +266,12 @@ internal class AndroidSkydiveSession(
     }
 
     private fun shouldSpeakReply(): Boolean =
-        forceTts ||
-            when (settings.current.ttsMode) {
-                TtsMode.OFF -> false
-                TtsMode.ALWAYS -> true
-                TtsMode.LOCKED -> keyguard.isKeyguardLocked || !power.isInteractive
-            }
+        when {
+            watch != null -> false
+            forceTts -> true
+            settings.current.ttsMode == TtsMode.LOCKED -> keyguard.isKeyguardLocked || !power.isInteractive
+            else -> settings.current.ttsMode == TtsMode.ALWAYS
+        }
 
     private fun hideOverlays(keepBanner: Boolean = false) {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -270,7 +301,12 @@ internal class AndroidSkydiveSession(
             silent = microphone()
             if (goal.isBlank() || forceTts) silent?.let { throw SkydiveFailure(it) }
             if (silent == null) {
-                listeningFactory = factory.createListeningFactory(screenLevel, headset?.preferredInput(audio))
+                listeningFactory =
+                    if (watch != null) {
+                        factory.createWatchFactory(screenLevel, watch)
+                    } else {
+                        factory.createListeningFactory(screenLevel, headset?.preferredInput(audio))
+                    }
             }
             negotiate(goal)
         }
@@ -361,6 +397,7 @@ internal class AndroidSkydiveSession(
     }
 
     private fun recordingProblem(): String? {
+        if (watch != null) return null
         if (audio.isMicrophoneMute) return "Android has disabled microphone access."
         if (Build.VERSION.SDK_INT >= 29) {
             val captures =
@@ -374,7 +411,8 @@ internal class AndroidSkydiveSession(
 
     override suspend fun stream(): Unit =
         withContext(Dispatchers.Default) {
-            val video = ScreenVideo(display, !isDetached && overlayPermissionGranted(app))
+            val placeText = !isDetached && overlayPermissionGranted(app)
+            var video = ScreenVideo(display, placeText)
             val pauses =
                 if (isDetached) {
                     null
@@ -403,6 +441,7 @@ internal class AndroidSkydiveSession(
                     val generation = inputGeneration
                     val started = SystemClock.elapsedRealtime()
                     checkScreen()
+                    val screen = screenSize()
                     val frame =
                         try {
                             route.capture()
@@ -425,10 +464,18 @@ internal class AndroidSkydiveSession(
                             throw SkydiveFailure("${route.name} stopped providing screen frames." + if (television) " $detail" else "")
                         }
                     missedFrame = false
+                    if (screen != screenSize()) {
+                        frame.close()
+                        continue
+                    }
                     frame.use {
                         currentCoroutineContext().ensureActive()
                         checkScreen()
-                        if (it.display != display) throw SkydiveFailure("The display size changed. Start a new Freefall session.")
+                        if (it.display != display) {
+                            resize(it.display)
+                            video.close()
+                            video = ScreenVideo(display, placeText)
+                        }
                         val currentToken = if (isDetached) detachedSince else backgroundSince.value
                         if (currentToken == background && inputGeneration == generation && generation % 2L == 0L) {
                             val stamp = it.stamp
@@ -440,9 +487,11 @@ internal class AndroidSkydiveSession(
                             }
                             detail = video.send(it.bitmap, cursor, peer)
                             sentGeneration = generation
+                            frameScreen = screen
                             if (isDetached) {
-                                if (backgroundSince.value == null) {
-                                    if (started - lastPreviewAt >= PREVIEW_INTERVAL_MS) {
+                                val open = backgroundSince.value == null
+                                if (open || watchWantsPreview()) {
+                                    if (started - lastPreviewAt >= if (open) PREVIEW_INTERVAL_MS else WATCH_PREVIEW_INTERVAL_MS) {
                                         lastPreviewAt = started
                                         previewActive = true
                                         onPreviewFrame(VirtualPreviewFrame(video.snapshot(), display.screenWidth, display.screenHeight))
@@ -470,10 +519,35 @@ internal class AndroidSkydiveSession(
             }
         }
 
+    private fun screenSize(): Point? {
+        if (isDetached) return null
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION") // WindowMetrics needs API 30 and a window context.
+        mainDisplay.getRealMetrics(metrics)
+        return Point(metrics.widthPixels, metrics.heightPixels)
+    }
+
+    /** Refuses commands from here until [updateStream] sees a frame of the new size reach Skydive. */
+    private suspend fun resize(size: SkydiveDisplay) {
+        AppLog.i("FreefallSession", "Screen resized to ${size.screenWidth}x${size.screenHeight}, video ${size.width}x${size.height}")
+        frameFor = null
+        inputs.withLock {
+            display = size
+            cursor = null
+            resizedAt = SystemClock.uptimeMillis()
+        }
+        withContext(Dispatchers.Main.immediate) {
+            if (Build.VERSION.SDK_INT >= 26) inkOverlay?.close()
+            inkOverlay = null
+            detail = null
+        }
+    }
+
     override fun send(event: String) = peer.send(event)
 
     private var sampleAt = 0L
     private var warnAfter = 0L
+    private var statsLoggedAt = 0L
     private var microphoneIssue: String? = null
 
     private suspend fun updateStream(
@@ -491,8 +565,13 @@ internal class AndroidSkydiveSession(
         val changed = resuming || previousIssue != problem
         if (changed) warnAfter = now + 5_000
         val stats = peer.mediaStats?.takeIf { now >= warnAfter }
-        val warning = stats?.problem(problem == null, screenLevel.hasSignal)
+        val warning = stats?.problem(problem == null && watch == null, screenLevel.hasSignal)
+        if (now >= statsLoggedAt + 30_000 && stats != null) {
+            statsLoggedAt = now
+            AppLog.d("FreefallSession", "Sent ${stats.sentFrames ?: 0} video frames and ${stats.sentAudioPackets ?: 0} audio packets")
+        }
         if (!changed && streamProblem == warning) return
+        (problem ?: warning)?.let { AppLog.w("FreefallSession", it) }
         withContext(Dispatchers.Main.immediate) {
             val currentToken = if (isDetached) detachedSince else backgroundSince.value
             if (currentToken != background) return@withContext
@@ -537,16 +616,26 @@ internal class AndroidSkydiveSession(
         ).also { hudOverlay = it }
     }
 
+    fun onPhaseChanged(phase: SessionPhase) {
+        val previous = agentPhase
+        agentPhase = phase
+        if (previous.notice == phase.notice) return
+        if (phase.notice != null) serviceLabel = null
+        if (hudOverlay != null) updateHud(reveal = phase.notice != null)
+    }
+
     private fun updateHud(
         listening: Boolean = microphoneProblem == null,
         tone: HudTone = if (streamProblem != null || !listening) HudTone.MUTED_OR_WARN else activeTone,
         statusOverride: String? = null,
+        reveal: Boolean = false,
     ): Boolean {
         if (Build.VERSION.SDK_INT < 26) return false
         val hud = ensureHudOverlay() ?: return false
         val status =
             statusOverride
                 ?: streamProblem
+                ?: agentPhase.notice
                 ?: serviceLabel
                 ?: if (listening) "Listening" else "Mic off"
         return hud.show(
@@ -554,7 +643,8 @@ internal class AndroidSkydiveSession(
             tone = tone,
             micActive = listening,
             level = level.takeIf { listening },
-            hasWarning = streamProblem != null,
+            hasWarning = streamProblem != null || agentPhase == SessionPhase.SERVICE_ERROR,
+            reveal = reveal,
             lastAction = lastActionLabel,
             detail = detail,
         )
@@ -572,6 +662,7 @@ internal class AndroidSkydiveSession(
     override suspend fun showReply(text: String?) {
         val clean = text?.trim()?.takeIf { it.isNotEmpty() } ?: return
         withContext(Dispatchers.Main.immediate) {
+            onReply(clean)
             speakIfEnabled(clean)
             if (Build.VERSION.SDK_INT >= 26 && overlayProblem == null) {
                 ensureHudOverlay()?.showReplyPeek(clean)
@@ -581,10 +672,14 @@ internal class AndroidSkydiveSession(
 
     override suspend fun showAnswer(text: String) = route.answer(text)
 
-    override suspend fun showStopReason(reason: String) {
+    override suspend fun showStopReason(
+        reason: String,
+        isError: Boolean,
+    ) {
         withContext(Dispatchers.Main.immediate) {
-            speakIfEnabled(reason)
+            if (isError) speakIfEnabled(reason)
             if (backgroundSince.value == null) return@withContext
+            if (!isError && hudOverlay == null) return@withContext
             if (Build.VERSION.SDK_INT >= 26 && overlayPermissionGranted(app)) {
                 inkOverlay?.close()
                 inkOverlay = null
@@ -596,7 +691,7 @@ internal class AndroidSkydiveSession(
                         loadPosition = settings::loadHudPosition,
                         savePosition = settings::saveHudPosition,
                     ).also { hudOverlay = it }
-                keepBannerOnClose = hud.showStopBanner("Freefall stopped", reason, isError = true)
+                keepBannerOnClose = hud.showStopBanner(if (isError) "Freefall stopped" else "Session ended", reason, isError)
             } else {
                 Toast.makeText(app, reason, Toast.LENGTH_LONG).show()
             }
@@ -606,7 +701,6 @@ internal class AndroidSkydiveSession(
     override suspend fun showInput(visual: InputVisual) {
         withContext(Dispatchers.Main.immediate) {
             if (Build.VERSION.SDK_INT < 26 || overlayProblem != null) return@withContext
-            hudOverlay?.stepAsideFor(visual)
             if (visual is InputVisual.Swipe) {
                 val distPx = hypot((visual.end.x - visual.start.x).toDouble(), (visual.end.y - visual.start.y).toDouble())
                 if (distPx > 24.0 * density) {
@@ -646,6 +740,7 @@ internal class AndroidSkydiveSession(
                         is InputVisual.Pinch -> if (visual.zoomIn) "Zooming in" else "Zooming out"
                     },
             )
+            hudOverlay?.stepAsideFor(visual)
         }
     }
 
@@ -684,10 +779,11 @@ internal class AndroidSkydiveSession(
                 }
             }
         }
+        var refusal: String? = null
         try {
             return inputs.withLock {
                 checkScreen()
-                if (!current() || connecting) return@withLock false
+                if (!current() || connecting || screenSize() != frameScreen) return@withLock false
                 if (!peer.connected) throw SkydiveDisconnected()
                 inputGeneration++
                 try {
@@ -697,7 +793,8 @@ internal class AndroidSkydiveSession(
                             (isDetached || (!keyguard.isKeyguardLocked && power.isInteractive)) &&
                             current() &&
                             !connecting &&
-                            peer.connected
+                            peer.connected &&
+                            screenSize() == frameScreen
                     }
                     route.transport.command(command, canRetry = canStillDispatch)
                 } catch (error: ShizukuUnavailableException) {
@@ -705,8 +802,10 @@ internal class AndroidSkydiveSession(
                     route.report(detail)
                     throw SkydiveFailure(detail, inputUncertain = error.inputUncertain)
                 } catch (error: PortalCommandFailure) {
-                    // A TV refuses harmless things, such as typing with no text field focused.
-                    if (television && !error.dispatched) throw SkydiveRejected(error.detail)
+                    if (isHarmlessRefusal(command.method, television, error)) {
+                        if (command.method == "keyboard/input") refusal = error.detail
+                        throw SkydiveRejected(error.detail)
+                    }
                     val message = formatScreenControlFailure(route.name, error)
                     if (error.recoverable) route.report(message)
                     throw SkydiveFailure(message, inputUncertain = error.dispatched)
@@ -728,7 +827,11 @@ internal class AndroidSkydiveSession(
             withContext(Dispatchers.Main.immediate) {
                 activeTone = HudTone.LISTENING
                 if (Build.VERSION.SDK_INT >= 26 && overlayProblem == null) {
-                    updateHud(tone = if (microphoneProblem == null && streamProblem == null) HudTone.LISTENING else HudTone.MUTED_OR_WARN)
+                    val listening = refusal == null && microphoneProblem == null && streamProblem == null
+                    updateHud(
+                        tone = if (listening) HudTone.LISTENING else HudTone.MUTED_OR_WARN,
+                        statusOverride = refusal?.let { "Couldn't type: $it" },
+                    )
                 }
             }
         }
@@ -744,7 +847,7 @@ internal class AndroidSkydiveSession(
             try {
                 route.release()
             } catch (error: Exception) {
-                Log.w("FreefallSession", "Could not release screen control", error)
+                AppLog.w("FreefallSession", "Could not release screen control", error)
             }
         }
         withContext(Dispatchers.IO) {
@@ -758,8 +861,16 @@ internal class AndroidSkydiveSession(
 
     private companion object {
         const val PREVIEW_INTERVAL_MS = 140L
+        const val WATCH_PREVIEW_INTERVAL_MS = 400L
     }
 }
+
+/** Nothing reached the device and screen control still works, so only this command fails. */
+internal fun isHarmlessRefusal(
+    method: String,
+    television: Boolean,
+    error: PortalCommandFailure,
+): Boolean = !error.dispatched && (television || (method == "keyboard/input" && !error.recoverable))
 
 internal fun formatScreenControlFailure(
     routeName: String,

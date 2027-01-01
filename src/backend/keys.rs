@@ -3,6 +3,8 @@ use anyhow::{Result, bail, ensure};
 use enigo::{Button as EnigoButton, Key as EnigoKey};
 
 pub const SUPER_MASK: u32 = 64;
+pub const KEY_ESC: u32 = 1;
+pub const KEY_ENTER: u32 = 28;
 pub const KEY_LEFTMETA: u32 = 125;
 
 pub fn button(name: &str) -> Result<u32> {
@@ -219,14 +221,14 @@ pub fn key(name: &str) -> Option<(u32, bool)> {
     }
     let lower = name.to_ascii_lowercase();
     let code = match lower.as_str() {
-        "escape" | "esc" => 1,
+        "escape" | "esc" => KEY_ESC,
         "minus" => 12,
         "equal" => 13,
         "backspace" => 14,
         "tab" | "\t" => 15,
         "left_bracket" | "bracketleft" => 26,
         "right_bracket" | "bracketright" => 27,
-        "enter" | "return" | "\r" | "\n" => 28,
+        "enter" | "return" | "\r" | "\n" => KEY_ENTER,
         "semicolon" => 39,
         "apostrophe" => 40,
         "grave" => 41,

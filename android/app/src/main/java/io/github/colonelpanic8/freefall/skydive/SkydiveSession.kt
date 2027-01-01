@@ -4,7 +4,7 @@ import io.github.colonelpanic8.freefall.control.PortalCommand
 import io.github.colonelpanic8.freefall.control.ScreenPoint
 import kotlinx.coroutines.channels.ReceiveChannel
 
-/** One fixed mapping for a session. Rotation or folding requires a new offer and cursor. */
+/** Maps video pixels to the screen. Rotating or folding the phone replaces it. */
 data class SkydiveDisplay(
     val width: Int,
     val height: Int,
@@ -51,6 +51,9 @@ sealed interface InputVisual {
 /** A live Skydive screen session. */
 interface SkydiveSession {
     val backend: String
+
+    /** Size of the latest video image. Changes only while [visibleSinceMillis] is null. */
+    val display: SkydiveDisplay
     val events: ReceiveChannel<String>
 
     /** Whether the active control route supports local @ff pinch-to-zoom gestures. */
@@ -65,8 +68,17 @@ interface SkydiveSession {
     /** A locally observed problem delivering the screen or microphone to the service. */
     val streamProblem: String? get() = null
 
-    /** Null pauses commands until the target app is visible and has supplied a frame. */
+    /**
+     * When the current screen came into view, in uptime milliseconds. Leaving Freefall or resizing the screen changes it.
+     * Null pauses commands until the target app is visible and has supplied a frame.
+     */
     val visibleSinceMillis: Long? get() = 0L
+
+    /** Whether the user has Freefall open over the app being controlled. */
+    val pausedByUser: Boolean get() = false
+
+    /** Converts the capture time Skydive reports for a frame to uptime milliseconds. */
+    fun captureMillis(ntpMillis: Long): Long
 
     /** Text can still be delivered in Freefall when the overlay is unavailable. */
     val overlayProblem: String? get() = "Freefall is open".takeIf { visibleSinceMillis == null }
@@ -80,8 +92,11 @@ interface SkydiveSession {
     /** A direct answer to the user, as opposed to a progress label. */
     suspend fun showAnswer(text: String) {}
 
-    /** Brief local notice shown over the target app when a session stops unexpectedly. */
-    suspend fun showStopReason(reason: String) {}
+    /** A remote hangup is informational. Failures stay visible until dismissed. */
+    suspend fun showStopReason(
+        reason: String,
+        isError: Boolean,
+    ) {}
 
     /** Optional visual touch feedback on the click-through layer. */
     suspend fun showInput(visual: InputVisual) {}
@@ -121,8 +136,11 @@ open class SkydiveFailure(
     val inputUncertain: Boolean = false,
 ) : Exception(message)
 
-class SkydiveRejected(
+open class SkydiveRejected(
     val reason: String,
 ) : IllegalArgumentException(reason)
+
+/** A command that relies on the pointer's position arrived after the screen changed size. */
+class SkydivePointerLost : SkydiveRejected("the screen changed size and the pointer has no position on it yet")
 
 class SkydiveDisconnected : SkydiveFailure("Skydive disconnected before reporting a result.")

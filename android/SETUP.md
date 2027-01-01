@@ -18,6 +18,7 @@ display creation, input and wake varies by phone and ROM.
    [GitHub Releases](https://github.com/colonelpanic8/freefall/releases/latest).
    Update in place to keep your sign-in. The development app with a `.debug`
    suffix has separate settings and permissions.
+   If Play Protect blocks it, see [Play Protect](#play-protect-blocks-the-install).
 2. **Start Shizuku.** Install and open Shizuku. On an unrooted phone, use
    [wireless pairing](#start-shizuku-without-a-computer) below or the
    [USB instructions](#start-shizuku-over-adb). Check that Shizuku says it is
@@ -54,6 +55,24 @@ On 0.12.4 and later, listen for a rising chime when the assistant becomes ready
 and a falling chime when the session ends. The on-screen status also works when
 audio is muted.
 
+## Play Protect blocks the install
+
+In India and some other countries, Play Protect may block Freefall with “This app
+can request access to sensitive data. This can increase the risk of identity
+theft or financial fraud.” Google
+[blocks apps](https://developers.google.com/android/play-protect/warning-dev-guidance)
+that come from a browser, messaging app or file manager and declare certain
+permissions. Freefall declares one of them, notification access, for its optional
+notification features. The access stays off until you grant it in Android
+settings.
+
+Try installing through an app installer instead. Add
+[the F-Droid repository](https://colonelpanic8.github.io/freefall/#fdroid) to the
+F-Droid app, or add `https://github.com/colonelpanic8/freefall` to
+[Obtainium](https://obtainium.imranr.dev). Google does not list app installers
+among the blocked sources, but neither route has been confirmed on an affected
+phone. Leave Play Protect on.
+
 ## Use the headphone button
 
 From 0.12.6, Freefall handles Bluetooth voice commands. On Android 17 and
@@ -72,6 +91,32 @@ Wait for **Listening**, check the microphone and spoken reply, then tap
 If another app opens without a prompt, clear that app's saved default for this
 action in Android's app settings and try again. Some accessories use their
 own assistant instead of sending a voice command to Android.
+
+## Use a Wear OS watch
+
+The watch app needs Wear OS 3 or later and a phone that already completes a
+voice assistant session. The phone runs Skydive on its virtual display. Audio
+comes from the watch, so the phone microphone stays off.
+
+1. **Install the watch app.** Download `freefall-wear.apk` from the same
+   [GitHub release](https://github.com/colonelpanic8/freefall/releases/latest)
+   as the phone app and install it on the watch, for example with
+   `adb -s WATCH install -r freefall-wear.apk`. It is not in the F-Droid
+   repository. Wear OS connects the two apps only when both are release builds
+   or both are `.debug` builds with the same signature.
+2. **Add the complication.** Hold the watch face, tap **Edit**, choose a
+   complication slot and select **Freefall → Ask Freefall**.
+3. **Prepare the phone.** Keep Shizuku running. To use the watch while the phone
+   is locked, turn on **Allow use while locked** after reading
+   [what it allows](#choose-what-to-allow). Also allow **Unrestricted battery**.
+   Android otherwise stops Freefall from starting in the background.
+4. **Test it.** Tap the complication, grant the microphone and speak right away.
+   The watch keeps what you say while the phone connects.
+
+Tap anywhere on the dial to stop or resume listening. The speaker button switches
+between spoken and text-only replies. A reply that arrives after you leave the
+app becomes a watch notification. Leaving the app also stops the microphone, and
+the phone ends an idle session after two minutes.
 
 ## Start Shizuku without a computer
 
@@ -110,8 +155,9 @@ Open **Settings → Voice assistant**. The choices below are independent.
 - **Assistant gesture interrupts** — On by default. Repeat the gesture while
   Freefall is thinking, acting or speaking, or tap **Interrupt**. It stops
   speech and queued work, keeps mute, and starts a fresh conversation on the
-  same display. A command already sent to Android may finish. Wait for
-  **Listening** before the next request.
+  same display. A command already sent to Android may finish. When **New
+  conversation** appears, unmute if needed and repeat any instructions you
+  still want Skydive to follow.
 
 For a locked test, end the unlocked session, lock the phone and let the display
 go dark. Use the configured gesture, wait for **Listening**, then say “Open
@@ -268,10 +314,13 @@ use `freefall_adb shell input -d 0 keyevent --longpress KEYCODE_POWER` once.
 Check the card before repeating the gesture because it can interrupt an active
 turn. Inspect just the new status events.
 
+The same events are in the app under **Settings → Log**, where they can be copied
+or shared without ADB.
+
 ```bash
 freefall_adb logcat -d -v time -s FreefallController:I FreefallNetwork:I \
-  FreefallPeer:I FreefallVirtualDisplay:I FreefallHeadset:I |
-  grep -E -e 'Session [0-9]+|validated=|display ready|ICE |session.created' \
+  FreefallPeer:I FreefallSession:I FreefallVirtualDisplay:I FreefallHeadset:I |
+  grep -E -e 'Session [0-9]+|resized|validated=|display ready|ICE |session.created' \
     -e 'FreefallHeadset' |
   tail -30
 freefall_adb shell dumpsys activity services "$pkg/.service.FreefallService" |
@@ -298,6 +347,12 @@ freefall_adb shell dumpsys activity activities |
 
 - **No card** — Verify the default app and gesture separately. Test from the
   main screen, then with the gesture. Android must deliver the invocation.
+- **Skydive says it cannot act** — Open Freefall and read the action list. Each
+  skipped action gives its reason. The `Session … finished` log line counts them
+  as `refused={code=count}`. The log command above prints no typed text, screen
+  contents or credentials, so its output can go in a bug report.
+  `screen_control_paused` means Freefall is still open: switch to the app you
+  want controlled. For `screen_changed_look_again`, ask Skydive to look again.
 - **Screen control fails** — Confirm Shizuku is running and Freefall is
   authorized. A ROM may still reject the secondary display or input.
 - **Shizuku did not start Freefall's helper in time** — On some MediaTek
@@ -314,6 +369,9 @@ freefall_adb shell dumpsys activity activities |
   works even when the helper crashes. Portal only works for that
   regular screen share. Voice assistant, virtual display and locked use still
   need Shizuku's helper.
+- **Couldn't type** — Freefall found no text field it could safely type into, so
+  it typed nothing and kept the session running. Tap the field, then ask again.
+  The message names the reason, which helps when reporting a problem.
 - **Another app is using Portal's port** — Freefall found a different app
   listening where Portal should be and did not send it your Portal token. Check
   that Portal's local server is on, or choose another port in both apps. Only

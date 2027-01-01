@@ -110,7 +110,7 @@ fn android_capture_and_swipe() -> Result<()> {
                 "adb shell input text 'screen%stimeout'\n",
                 "adb shell input keyevent 4\n",
                 "adb shell input swipe 230 505 230 185 300\n",
-                "adb shell input swipe 135 435 135 165 300\n",
+                "adb shell input swipe 75 330 75 60 300\n",
                 "adb shell input swipe 100 200 40 150 300\n"
             )
         );
@@ -1128,6 +1128,159 @@ fn hyprland_launcher_text_never_targets_the_underlying_window() -> Result<()> {
     )
 }
 
+#[test]
+fn umbriel_waits_for_the_separate_dms_launcher_window() -> Result<()> {
+    isolated_on(
+        "umbriel_waits_for_the_separate_dms_launcher_window",
+        "UMBRIEL_SOCKET",
+        async {
+            wayland_worker()?;
+            fs::write(
+                "island",
+                r#"{"launcherInputFocused":false,"launcherResultCount":0}"#,
+            )?;
+            let mut desktop = Backend::open(&linux_options()).await?;
+            let spotlight = json!({"type":"computer.hotkey","name":"spotlight"});
+            let enter = json!({"type":"computer.press","key":"enter"});
+
+            for namespace in ["dms:spotlight", "dms:launcher", "dms:app-launcher"] {
+                fs::write(
+                    "layers",
+                    json!([{"namespace":namespace,"focused":true}]).to_string(),
+                )?;
+                desktop.execute(&spotlight).await?;
+                desktop.execute(&enter).await?;
+            }
+            let sent = wayland_packets()?;
+            assert_eq!(sent, vec![json!({"op":"press","code":28,"mods":0}); 3]);
+
+            // With no island host DMS omits launcherInputFocused altogether.
+            fs::write("island", r#"{"available":false,"launcherAvailable":false}"#)?;
+            desktop.execute(&spotlight).await?;
+            desktop.execute(&spotlight).await?;
+            fs::write(
+                "layers",
+                r#"[{"namespace":"dms:spotlight","focused":false},{"namespace":"dms:spotlight:clickcatcher","focused":true}]"#,
+            )?;
+            for cmd in [
+                enter.clone(),
+                json!({"type":"computer.press","character":"\n"}),
+                json!({"type":"computer.hold","key":"return"}),
+                json!({"type":"computer.text","text":"private"}),
+            ] {
+                assert!(desktop.execute(&cmd).await.is_err(), "{cmd}");
+            }
+            assert!(!fs::read_to_string("calls")?.contains("private"));
+            assert_eq!(wayland_packets()?, sent);
+
+            desktop.reset().await?;
+            desktop.execute(&enter).await?;
+            assert_eq!(wayland_packets()?.len(), sent.len() + 1);
+            desktop.reset().await?;
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn umbriel_launcher_rechecks_focus_after_search_and_stops_after_enter() -> Result<()> {
+    isolated_on(
+        "umbriel_launcher_rechecks_focus_after_search_and_stops_after_enter",
+        "UMBRIEL_SOCKET",
+        async {
+            wayland_worker()?;
+            fs::write("island", r#"{"launcherInputFocused":false}"#)?;
+            let focused = r#"[{"namespace":"dms:spotlight","focused":true}]"#;
+            fs::write("layers", focused)?;
+            let mut desktop = Backend::open(&linux_options()).await?;
+            let spotlight = json!({"type":"computer.hotkey","name":"spotlight"});
+            let enter = json!({"type":"computer.press","key":"return"});
+            desktop.execute(&spotlight).await?;
+            let (result, changed) = tokio::join!(desktop.execute(&enter), async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                fs::write("layers", "[]")
+            });
+            changed?;
+            assert!(result.is_err());
+            assert!(!std::path::Path::new("packets").exists());
+
+            fs::write("layers", focused)?;
+            desktop.execute(&spotlight).await?;
+            let err = desktop
+                .execute(&json!({"type":"computer.text","text":"editor\nprivate"}))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Launcher closed"), "{err:#}");
+            let calls = fs::read_to_string("calls")?;
+            assert!(calls.contains("wtype -s 45 -- editor\n"));
+            assert!(!calls.contains("private"));
+            assert_eq!(
+                wayland_packets()?,
+                [json!({"op":"press","code":28,"mods":0})]
+            );
+
+            desktop.execute(&spotlight).await?;
+            desktop
+                .execute(&json!({"type":"computer.press","key":"esc"}))
+                .await?;
+            fs::write("layers", "[]")?;
+            desktop.execute(&enter).await?;
+            desktop.reset().await?;
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn umbriel_launcher_does_not_stack_fallbacks_or_keep_stale_dms_state() -> Result<()> {
+    isolated_on(
+        "umbriel_launcher_does_not_stack_fallbacks_or_keep_stale_dms_state",
+        "UMBRIEL_SOCKET",
+        async {
+            wayland_worker()?;
+            let mut desktop = Backend::open(&linux_options()).await?;
+            let spotlight = json!({"type":"computer.hotkey","name":"spotlight"});
+            let enter = json!({"type":"computer.press","key":"enter"});
+            fs::write("island", r#"{"available":false}"#)?;
+            fs::write("layers", "[]")?;
+            assert!(desktop.execute(&spotlight).await.is_err());
+            fs::write("layers", r#"{"focused":true,"namespace":"dms:launcher"}"#)?;
+            assert!(desktop.execute(&spotlight).await.is_err());
+            fs::write("fail-layers", "")?;
+            assert!(desktop.execute(&spotlight).await.is_err());
+            let calls = fs::read_to_string("calls")?;
+            assert_eq!(calls.matches("dms ipc call launcher close\n").count(), 3);
+            assert!(!calls.contains("noctalia"));
+
+            // An island needs no layers query and must not switch targets on Enter.
+            fs::remove_file("island")?;
+            desktop.execute(&spotlight).await?;
+            desktop.execute(&enter).await?;
+            desktop.execute(&spotlight).await?;
+            fs::remove_file("fail-layers")?;
+            fs::write("layers", r#"[{"namespace":"dms:launcher","focused":true}]"#)?;
+            fs::write("island", r#"{"launcherInputFocused":false}"#)?;
+            assert!(desktop.execute(&enter).await.is_err());
+
+            // A fresh request can switch to Noctalia even after a refused Enter.
+            fs::write("fail-dms", "")?;
+            desktop.execute(&spotlight).await?;
+            desktop.execute(&enter).await?;
+            fs::remove_file("dms")?;
+            desktop.execute(&spotlight).await?;
+            desktop.execute(&enter).await?;
+            assert_eq!(
+                fs::read_to_string("calls")?
+                    .matches("noctalia msg panel-open launcher\n")
+                    .count(),
+                2
+            );
+            desktop.reset().await?;
+            Ok(())
+        },
+    )
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn hyprland_unicode_chunks_preserve_utf8_boundaries() -> Result<()> {
@@ -1772,6 +1925,15 @@ fn umbriel_input_capture_hotkeys_inspect_and_noctalia_launcher() -> Result<()> {
             desktop
                 .execute(&json!({"type":"computer.hotkey","name":"spotlight"}))
                 .await?;
+            let calls = fs::read_to_string("calls")?;
+            assert!(calls.contains("dms ipc call launcher open\n"), "{calls}");
+            assert!(!calls.contains("noctalia"), "{calls}");
+
+            // Without a running DMS, Noctalia still opens the launcher.
+            fs::write("fail-dms", "")?;
+            desktop
+                .execute(&json!({"type":"computer.hotkey","name":"spotlight"}))
+                .await?;
             desktop.execute(&json!({"type":"computer.inspect"})).await?;
 
             fs::write("fail-noctalia", "")?;
@@ -1816,6 +1978,32 @@ fn umbriel_input_capture_hotkeys_inspect_and_noctalia_launcher() -> Result<()> {
             );
             assert!(calls.contains("umbriel focused-window --json\n"), "{calls}");
             assert!(!calls.contains("ydotool"), "{calls}");
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn umbriel_pointer_uses_the_output_transform() -> Result<()> {
+    isolated_on(
+        "umbriel_pointer_uses_the_output_transform",
+        "UMBRIEL_SOCKET",
+        async {
+            wayland_worker()?;
+            fs::write(
+                "outputs",
+                r#"[{"name":"eDP-1","enabled":true,"focused":true,"position":{"x":0,"y":0},"logical_size":{"width":1600,"height":1000},"transform":"180"}]"#,
+            )?;
+            let mut desktop = Backend::open(&linux_options()).await?;
+            desktop
+                .execute(&json!({"type":"computer.move","x":100,"y":672}))
+                .await?;
+            desktop.reset().await?;
+            assert_eq!(fs::read_to_string("output")?, "--output eDP-1\n");
+            assert_eq!(
+                wayland_packets()?[0],
+                json!({"op":"move","x":100,"y":672,"width":1152,"height":720,"transform":"180"})
+            );
             Ok(())
         },
     )

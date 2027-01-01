@@ -1,0 +1,3 @@
+* Fixed: Android: a service error no longer ends the session unless it interrupts a message you just sent. A temporary sign-in server failure no longer asks you to sign in again, and connection failures show the service's reason.
+* Fixed: Android: scrolling starts where Skydive points, and Skydive is no longer told to expect TV notifications when they are off.
+* ...see CHANGELOG.md for the rest.

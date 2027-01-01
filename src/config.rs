@@ -243,8 +243,12 @@ pub struct ConfigFile {
     pub bar_theme: Option<BarTheme>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bar_corner_radius: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Retired: closing the bar always quits. Still parsed so existing files load.
+    #[serde(skip_serializing)]
     pub close_to_tray: Option<bool>,
+    /// Show each command and protocol event in the control bar's log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_details: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows_show_hotkey: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -689,7 +693,8 @@ mod tests {
         let mut cfg = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
             bar_corner_radius: Some(12),
-            close_to_tray: Some(true),
+            close_to_tray: None,
+            log_details: Some(true),
             windows_show_hotkey: Some("Ctrl+Alt+F".into()),
             windows_stop_hotkey: Some("Ctrl+Alt+S".into()),
             auto_update: Some(false),
@@ -963,21 +968,14 @@ mod tests {
     }
 
     #[test]
-    fn close_to_tray_round_trips_in_toml_and_json() -> Result<()> {
+    fn retired_close_to_tray_still_loads_and_is_dropped_on_save() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let toml_path = dir.path().join("config.toml");
-        let cfg = ConfigFile {
-            close_to_tray: Some(true),
-            ..ConfigFile::default()
-        };
-        cfg.save_to_path(&toml_path)?;
-        let reloaded = ConfigFile::load_from_path(&toml_path)?;
-        assert_eq!(reloaded.close_to_tray, Some(true));
-
-        let json_path = dir.path().join("session.json");
-        std::fs::write(&json_path, r#"{"close_to_tray":false}"#)?;
-        let parsed = ConfigFile::load_from_path(&json_path)?;
-        assert_eq!(parsed.close_to_tray, Some(false));
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "close_to_tray = true\nmic = true\n")?;
+        ConfigFile::load_from_path(&path)?.save_to_path(&path)?;
+        let saved = std::fs::read_to_string(&path)?;
+        assert!(saved.contains("mic = true"));
+        assert!(!saved.contains("close_to_tray"));
         Ok(())
     }
 

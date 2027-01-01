@@ -12,8 +12,8 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.speech.RecognizerIntent
-import android.util.Log
 import androidx.annotation.RequiresApi
+import io.github.colonelpanic8.freefall.data.AppLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
@@ -81,7 +81,7 @@ internal class HeadsetRequest(
     fun preferredInput(audio: AudioManager): AudioDeviceInfo? {
         if (Build.VERSION.SDK_INT < 31) return null
         return runCatching { find(audio.getDevices(AudioManager.GET_DEVICES_INPUTS).toList()) }
-            .onFailure { Log.w(TAG, "Could not query headset microphones") }
+            .onFailure { AppLog.w(TAG, "Could not query headset microphones") }
             .getOrNull()
     }
 
@@ -94,25 +94,25 @@ internal class HeadsetRequest(
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: RuntimeException) {
-                Log.w(TAG, "Headset recognition unavailable, trying Android audio routing")
+                AppLog.w(TAG, "Headset recognition unavailable, trying Android audio routing")
             }
         }
         try {
             val selected = find(audio.availableCommunicationDevices, audio.communicationDevice?.id)
             if (selected == null || !audio.setCommunicationDevice(selected)) {
-                Log.w(TAG, "No matching communication route for headset profile=$profile")
+                AppLog.w(TAG, "No matching communication route for headset profile=$profile")
                 return null
             }
-            Log.i(TAG, "Requested headset communication route type=${selected.type}")
+            AppLog.i(TAG, "Requested headset communication route type=${selected.type}")
         } catch (_: RuntimeException) {
-            Log.w(TAG, "Headset route unavailable")
+            AppLog.w(TAG, "Headset route unavailable")
             return null
         }
         return {
             try {
                 audio.clearCommunicationDevice()
             } catch (_: RuntimeException) {
-                Log.w(TAG, "Could not release headset route")
+                AppLog.w(TAG, "Could not release headset route")
             }
         }
     }
@@ -129,7 +129,7 @@ internal class HeadsetRequest(
 
         fun close(proxy: BluetoothProfile) {
             runCatching { adapter.closeProfileProxy(BluetoothProfile.HEADSET, proxy) }
-                .onFailure { Log.w(TAG, "Could not release headset profile") }
+                .onFailure { AppLog.w(TAG, "Could not release headset profile") }
         }
         val listener =
             object : BluetoothProfile.ServiceListener {
@@ -157,10 +157,10 @@ internal class HeadsetRequest(
             val proxy = headset ?: return null
             if (!proxy.startVoiceRecognition(source)) return null
             started = true
-            Log.i(TAG, "Acknowledged headset voice command")
+            AppLog.i(TAG, "Acknowledged headset voice command")
             return {
                 runCatching { proxy.stopVoiceRecognition(source) }
-                    .onFailure { Log.w(TAG, "Could not stop headset voice recognition") }
+                    .onFailure { AppLog.w(TAG, "Could not stop headset voice recognition") }
                 close(proxy)
             }
         } finally {

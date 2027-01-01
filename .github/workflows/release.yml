@@ -491,11 +491,13 @@ jobs:
           VERSION: ${{ needs.metadata.outputs.version }}
         run: ./scripts/android/build-release.sh "$VERSION"
 
-      - name: Upload Android APK
+      - name: Upload Android and Wear OS APKs
         uses: actions/upload-artifact@v4
         with:
           name: freefall-${{ needs.metadata.outputs.tag }}-android
-          path: dist/freefall.apk
+          path: |
+            dist/freefall.apk
+            dist/freefall-wear.apk
           if-no-files-found: error
           overwrite: true
 
@@ -541,7 +543,8 @@ jobs:
             "freefall-${TAG}-windows-x86_64.zip" \
             "freefall.json" \
             "freefall-${TAG}-winget.zip" \
-            "freefall.apk" >> SHA256SUMS
+            "freefall.apk" \
+            "freefall-wear.apk" >> SHA256SUMS
 
           OPTIONS=(--target "${COMMIT}" --title "${TAG}" --generate-notes)
           if [[ "${TAG}" == *-* ]]; then
@@ -557,7 +560,8 @@ jobs:
             "freefall-${TAG}-windows-x86_64.zip" \
             "freefall.json" \
             "freefall-${TAG}-winget.zip" \
-            "freefall.apk" SHA256SUMS
+            "freefall.apk" \
+            "freefall-wear.apk" SHA256SUMS
 
   publish-aur:
     name: Publish AUR package (freefall-bin)

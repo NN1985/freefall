@@ -32,11 +32,17 @@ fun interface ChatGptTokenSource {
 class SubscriptionAccess(
     private val tokens: ChatGptTokenSource,
 ) {
-    suspend fun authorize(builder: Request.Builder): Request.Builder {
-        val current = tokens.current()
+    suspend fun current(): ChatGptTokens = tokens.current()
+
+    suspend fun authorize(builder: Request.Builder): Request.Builder = authorize(builder, tokens.current())
+
+    fun authorize(
+        builder: Request.Builder,
+        current: ChatGptTokens,
+    ): Request.Builder {
         builder.header("Authorization", "Bearer ${current.accessToken}")
         builder.header("originator", ChatGpt.ORIGINATOR)
-        current.accountId?.let { builder.header("chatgpt-account-id", it) }
+        current.accountId?.takeIf { it.isNotBlank() }?.let { builder.header("chatgpt-account-id", it) }
         return builder
     }
 }
@@ -78,9 +84,10 @@ class ChatGptLogin(
             }
         val interval = (response.str("interval")?.trim()?.toLongOrNull() ?: 5L).coerceIn(1L, 60L)
         return ChatGptDeviceCode(
-            userCode = requireNotNull(response.str("user_code")) { "The account returned no sign-in code." },
+            userCode = checkNotNull(response.str("user_code")?.takeIf { it.isNotBlank() }) { "The account returned no sign-in code." },
             verificationUrl = "$issuer/codex/device",
-            deviceAuthId = requireNotNull(response.str("device_auth_id")) { "The account returned no sign-in code." },
+            deviceAuthId =
+                checkNotNull(response.str("device_auth_id")?.takeIf { it.isNotBlank() }) { "The account returned no sign-in code." },
             pollSeconds = interval,
         )
     }
@@ -119,13 +126,21 @@ class ChatGptLogin(
     }
 
     private suspend fun exchange(granted: JsonObject): ChatGptTokens {
+        val code =
+            checkNotNull(granted.str("authorization_code")?.takeIf { it.isNotBlank() }) {
+                "The account returned no authorization code."
+            }
+        val verifier =
+            checkNotNull(granted.str("code_verifier")?.takeIf { it.isNotBlank() }) {
+                "The account returned no PKCE verifier."
+            }
         val form =
             listOf(
                 "grant_type" to "authorization_code",
-                "code" to granted.str("authorization_code").orEmpty(),
+                "code" to code,
                 "redirect_uri" to "$issuer/deviceauth/callback",
                 "client_id" to ChatGpt.CLIENT_ID,
-                "code_verifier" to granted.str("code_verifier").orEmpty(),
+                "code_verifier" to verifier,
             ).joinToString("&") { (key, value) -> "$key=${URLEncoder.encode(value, "UTF-8")}" }
         val request =
             Request
@@ -133,10 +148,16 @@ class ChatGptLogin(
                 .url("$issuer/oauth/token")
                 .post(form.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
                 .build()
-        return tokens(execute(request) { code, text -> error(authErrorMessage(code, text)) }, previous = null)
+        return tokens(
+            execute(request) { status, text ->
+                error(authErrorMessage(status, text, secrets = listOf(code, verifier)))
+            },
+            previous = null,
+        )
     }
 
     suspend fun refresh(previous: ChatGptTokens): ChatGptTokens {
+        check(previous.refreshToken.isNotBlank()) { "That ChatGPT sign-in has expired. Sign in again." }
         val body =
             buildJsonObject {
                 put("client_id", ChatGpt.CLIENT_ID)
@@ -145,7 +166,14 @@ class ChatGptLogin(
             }
         val response =
             postJson("$issuer/oauth/token", body) { code, text ->
-                error(authErrorMessage(code, text))
+                val message =
+                    authErrorMessage(
+                        code,
+                        text,
+                        secrets = listOf(previous.refreshToken, previous.accessToken, previous.idToken),
+                    )
+                if (code == 429 || code >= 500) throw IOException(message)
+                error(message)
             }
         return tokens(response, previous)
     }
@@ -154,18 +182,30 @@ class ChatGptLogin(
         response: JsonObject,
         previous: ChatGptTokens?,
     ): ChatGptTokens {
-        val idToken = response.str("id_token") ?: previous?.idToken
-        val accessToken = response.str("access_token") ?: previous?.accessToken
-        check(idToken != null && accessToken != null) { "The account returned no usable tokens." }
-        val claims = chatGptClaims(idToken)
+        val idToken = response.str("id_token")?.takeIf { it.isNotBlank() } ?: previous?.idToken.orEmpty()
+        val accessToken = response.str("access_token")?.takeIf { it.isNotBlank() } ?: previous?.accessToken
+        check(accessToken != null) { "The account returned no usable tokens." }
+        val idClaims = idToken.takeIf { it.isNotBlank() }?.let(::chatGptClaims)
+        val accessClaims = chatGptClaims(accessToken)
+        val expiresInMillis =
+            (response["expires_in"] as? JsonPrimitive)
+                ?.content
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L }
+                ?.times(1000L)
+        val expiresAt =
+            expiryOf(accessToken)
+                ?: expiresInMillis?.let { System.currentTimeMillis() + it }
+                ?: previous?.expiresAt
+                ?: 0L
         return ChatGptTokens(
             idToken = idToken,
             accessToken = accessToken,
-            refreshToken = response.str("refresh_token") ?: previous?.refreshToken.orEmpty(),
-            accountId = claims.accountId,
-            email = claims.email,
-            plan = claims.plan,
-            expiresAt = expiryOf(accessToken) ?: 0L,
+            refreshToken = response.str("refresh_token")?.takeIf { it.isNotBlank() } ?: previous?.refreshToken.orEmpty(),
+            accountId = idClaims?.accountId ?: accessClaims.accountId ?: previous?.accountId,
+            email = idClaims?.email ?: accessClaims.email ?: previous?.email,
+            plan = idClaims?.plan ?: accessClaims.plan ?: previous?.plan,
+            expiresAt = expiresAt,
         )
     }
 
@@ -205,6 +245,7 @@ private fun signInClient(): OkHttpClient =
     OkHttpClient
         .Builder()
         .retryOnConnectionFailure(false)
+        .followRedirects(false)
         .callTimeout(20, TimeUnit.SECONDS)
         .build()
 
@@ -235,12 +276,32 @@ private fun jwtClaims(jwt: String): JsonObject? {
 internal fun authErrorMessage(
     code: Int,
     body: String,
+    secrets: List<String> = emptyList(),
 ): String {
     val parsed = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull()
-    val message =
+    val raw =
         parsed?.str("error_description")
             ?: parsed?.str("detail")
             ?: parsed?.obj("error")?.str("message")
             ?: parsed?.str("error")
-    return "ChatGPT sign-in failed ($code): ${(message ?: body).trim().take(200)}"
+            ?: body
+    val sanitized = sanitizeAuthText(redactSecrets(raw, secrets)).take(200)
+    return if (sanitized.isEmpty()) "ChatGPT sign-in failed ($code)." else "ChatGPT sign-in failed ($code): $sanitized"
 }
+
+private fun redactSecrets(
+    text: String,
+    secrets: List<String>,
+): String {
+    var result = text
+    for (secret in secrets) {
+        if (secret.length >= 4) result = result.replace(secret, "<redacted>")
+    }
+    return result
+}
+
+private fun sanitizeAuthText(text: String): String =
+    text
+        .replace(Regex("[\\p{Cc}\\p{Cf}]"), " ")
+        .replace(Regex("\\s+"), " ")
+        .trim()

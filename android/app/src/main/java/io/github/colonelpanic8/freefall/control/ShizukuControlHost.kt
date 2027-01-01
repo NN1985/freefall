@@ -9,9 +9,9 @@ import android.content.pm.PackageManager
 import android.os.IBinder
 import android.os.RemoteException
 import android.os.SystemClock
-import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.Lifecycle
+import io.github.colonelpanic8.freefall.data.AppLog
 import io.github.colonelpanic8.freefall.skydive.FrameStamp
 import io.github.colonelpanic8.freefall.skydive.ScreenFrame
 import kotlinx.coroutines.CancellationException
@@ -175,7 +175,7 @@ class ShizukuControlHost internal constructor(
         bridge = AndroidShizukuBridge(context.applicationContext),
         ipcDispatcher = Dispatchers.IO.limitedParallelism(6),
         clockMillis = SystemClock::elapsedRealtime,
-        logger = { Log.w(TAG, it) },
+        logger = { AppLog.w(TAG, it) },
         onAccessChanged = onAccessChanged,
     )
 

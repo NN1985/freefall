@@ -114,9 +114,10 @@ internal fun Context.openBatteryOptimizationSettings() {
     }
 }
 
-private enum class SettingsPage {
+internal enum class SettingsPage {
     MAIN,
     VOICE_ASSISTANT,
+    LOG,
 }
 
 @Composable
@@ -157,10 +158,11 @@ internal fun SettingsSheet(
     tvs: List<PairedTv>,
     tvSetup: TvSetupState,
     tvActions: TvActions,
+    initialPage: SettingsPage = SettingsPage.MAIN,
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var page by remember { mutableStateOf(SettingsPage.MAIN) }
+    var page by remember { mutableStateOf(initialPage) }
     var portalPortText by remember(settings.portalPort) { mutableStateOf(settings.portalPort.toString()) }
     var portalTokenText by remember { mutableStateOf("") }
     var showPortalEditor by remember { mutableStateOf(false) }
@@ -171,6 +173,10 @@ internal fun SettingsSheet(
         containerColor = MaterialTheme.colorScheme.surface,
         tonalElevation = 0.dp,
     ) {
+        if (page == SettingsPage.LOG) {
+            LogPage(onBack = { page = SettingsPage.MAIN }, onDone = onDismiss)
+            return@ModalBottomSheet
+        }
         if (page == SettingsPage.VOICE_ASSISTANT) {
             VoiceAssistantSettingsPage(
                 settings = settings,
@@ -384,7 +390,7 @@ internal fun SettingsSheet(
                         Column(Modifier.weight(1f)) {
                             Text("Display over other apps", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                if (canDrawOverlay) "Granted — drawings & HUD pill active" else "Needed for drawings and the HUD pill",
+                                if (canDrawOverlay) "Granted" else "Needed for drawings and floating controls",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -397,32 +403,29 @@ internal fun SettingsSheet(
                     }
                     HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     SettingSwitchRow(
-                        title = "Floating HUD pill",
-                        subtitle = "Compact draggable controls over your app",
+                        title = "Floating controls",
+                        subtitle = "Drag the indicator to either edge of the screen",
                         checked = settings.floatingPill,
                         onCheckedChange = onFloatingPillChange,
                     )
-                    HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Rest as", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "How the pill idles after 4 seconds",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Box(Modifier.fillMaxWidth(0.45f)) {
-                            SegmentedRow(
-                                options = listOf("BEAD" to "Bead", "PILL" to "Pill"),
-                                selected = settings.restMode.name,
-                                onSelect = { onRestModeChange(OverlayRestMode.valueOf(it)) },
-                            )
-                        }
+                    if (settings.floatingPill) {
+                        Spacer(Modifier.height(8.dp))
+                        SegmentedRow(
+                            options = OverlayRestMode.options,
+                            selected = settings.restMode.name,
+                            onSelect = { onRestModeChange(OverlayRestMode.valueOf(it)) },
+                        )
+                        Text(
+                            text =
+                                when (settings.restMode) {
+                                    OverlayRestMode.BEAD -> "Shrinks after 4 idle seconds. Tap to reopen the pill."
+                                    OverlayRestMode.PILL -> "Keeps the microphone and stop button visible."
+                                    OverlayRestMode.MINIMAL -> "Stays small during actions. Tap to read replies or end sharing."
+                                },
+                            modifier = Modifier.padding(top = 8.dp),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     SettingSwitchRow(
@@ -455,6 +458,25 @@ internal fun SettingsSheet(
                 selected = settings.themeMode.name,
                 onSelect = { onThemeModeChange(ThemeMode.valueOf(it)) },
             )
+
+            SectionLabel("TROUBLESHOOTING")
+            BorderedCard(modifier = Modifier.clickable { page = SettingsPage.LOG }) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Log", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Connection steps, actions and problems",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text("View ›", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                }
+            }
 
             // 5. Account
             if (account != null) {

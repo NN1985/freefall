@@ -119,6 +119,46 @@ mod tests {
     }
 
     #[test]
+    fn only_errors_offer_a_close_button_and_only_where_the_status_is_shown() -> Result<()> {
+        let mut ink = Ink::new(800, 400);
+        ink.set_status("Blocked: sample".into(), Tone::Error);
+        assert_eq!(ink.status_close_area(800, None)?, None);
+        assert!(!ink.close_status());
+
+        ink.enable_status_close();
+        ink.reset();
+        ink.set_status("Safety check…".into(), Tone::Warning);
+        assert_eq!(ink.status_close_area(800, None)?, None);
+        assert!(!ink.close_status());
+
+        for text in [
+            "Blocked: sample".to_owned(),
+            "Blocked: a long reason ".repeat(12),
+        ] {
+            ink.set_status(text, Tone::Error);
+            let (x, y, w, h) = ink.status_close_area(800, None)?.unwrap();
+            assert!(x > 400 && y >= 0 && x + w <= 800 && y + h <= 400);
+            let mut pixmap = Pixmap::new(800, 400).unwrap();
+            ink.paint(&mut pixmap, 800, 400)?;
+            let cross = pixmap
+                .pixel((x + w - 27) as u32, (y + h / 2) as u32)
+                .unwrap();
+            assert!(cross.red() > 200 && cross.blue() > 200);
+        }
+        let elsewhere = View {
+            x: 0.,
+            y: 0.,
+            width: 800.,
+            height: 400.,
+            status: false,
+        };
+        assert_eq!(ink.status_close_area(800, Some(elsewhere))?, None);
+        assert!(ink.close_status());
+        assert!(ink.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn local_dismissal_preserves_relative_positions_and_unrelated_reply_stacking() -> Result<()> {
         let mut ink = Ink::new(640, 360);
         ink.apply(&json!({"type":"pen","points":[[10,10],[50,50]]}))?;

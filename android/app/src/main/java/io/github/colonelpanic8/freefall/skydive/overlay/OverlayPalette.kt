@@ -1,5 +1,6 @@
 package io.github.colonelpanic8.freefall.skydive.overlay
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -8,6 +9,7 @@ import android.graphics.Path
 import android.os.Build
 import android.provider.Settings
 import android.view.View
+import android.view.animation.AccelerateDecelerateInterpolator
 import androidx.core.graphics.PathParser
 import androidx.core.graphics.withTranslation
 
@@ -32,6 +34,8 @@ internal object OverlayPalette {
     const val BRAND_ORANGE = 0xFFFF702D.toInt()
     const val AMBER = 0xFFF2A33A.toInt()
     const val STOP = 0xFFD63A3A.toInt()
+    const val STOP_TINT = 0xFF33192A.toInt()
+    const val STOP_TEXT = 0xFFFF9C9C.toInt()
     const val ERROR_BORDER = 0xFFFF8C8C.toInt()
 
     const val TOGGLE_ON_FILL = 0xFF14325C.toInt()
@@ -45,6 +49,7 @@ internal object OverlayPalette {
     val INK_PALETTE =
         mapOf(
             "primary" to BLUE,
+            "secondary" to ORANGE,
             "cyan" to Color.CYAN,
             "blue" to 0xFF4094FF.toInt(),
             "green" to 0xFF33D973.toInt(),
@@ -57,10 +62,17 @@ internal object OverlayPalette {
             "white" to Color.WHITE,
             "black" to Color.BLACK,
             "gray" to Color.GRAY,
+            "grey" to Color.GRAY,
         )
 }
 
-/** Lightweight Android View drawing the Freefall double-F mark + orange dot. */
+internal enum class MarkDot {
+    SOLID,
+    BREATHING,
+    HOLLOW,
+}
+
+/** Lightweight Android View drawing the Freefall double-F mark + orange dot, which can double as a status light. */
 internal class FreefallMarkView(
     context: Context,
 ) : View(context) {
@@ -77,6 +89,7 @@ internal class FreefallMarkView(
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = OverlayPalette.BRAND_ORANGE
+            strokeWidth = 6f
         }
 
     var markColor: Int = OverlayPalette.BLUE
@@ -85,6 +98,51 @@ internal class FreefallMarkView(
             bluePaint.color = value
             invalidate()
         }
+
+    var dot = MarkDot.SOLID
+        set(value) {
+            if (field == value) return
+            field = value
+            updateDot()
+        }
+
+    private var breath: ValueAnimator? = null
+    private var onScreen = false
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        onScreen = isVisible
+        updateDot()
+    }
+
+    override fun onDetachedFromWindow() {
+        breath?.cancel()
+        breath = null
+        super.onDetachedFromWindow()
+    }
+
+    private fun updateDot() {
+        breath?.cancel()
+        breath = null
+        dotPaint.alpha = 255
+        dotPaint.style = if (dot == MarkDot.HOLLOW) Paint.Style.STROKE else Paint.Style.FILL
+        val animationsOn = Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled()
+        if (dot == MarkDot.BREATHING && onScreen && animationsOn) {
+            breath =
+                ValueAnimator.ofInt(255, 70).apply {
+                    duration = 900
+                    repeatMode = ValueAnimator.REVERSE
+                    repeatCount = ValueAnimator.INFINITE
+                    interpolator = AccelerateDecelerateInterpolator()
+                    addUpdateListener {
+                        dotPaint.alpha = it.animatedValue as Int
+                        invalidate()
+                    }
+                    start()
+                }
+        }
+        invalidate()
+    }
 
     override fun onDraw(canvas: Canvas) {
         val size = minOf(width - paddingLeft - paddingRight, height - paddingTop - paddingBottom).toFloat()
@@ -96,7 +154,7 @@ internal class FreefallMarkView(
         ) {
             scale(scale, scale)
             drawPath(fPath, bluePaint)
-            drawCircle(96.5f, 98.5f, 13.5f, dotPaint)
+            drawCircle(96.5f, 98.5f, if (dot == MarkDot.HOLLOW) 11f else 13.5f, dotPaint)
         }
     }
 

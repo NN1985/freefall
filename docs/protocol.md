@@ -8,7 +8,7 @@ The Rust controller reads the signed-in Codex account, posts JSON to `https://ch
 
 Desktop and Android clients identify themselves as `Freefall/<version> (<os>) SkydiveEvents/1` and send no `oai-client-version`. In December 2026 the offer endpoint began returning 403 for `oai-client-version` values below a moving minimum (`26.1215.40050` was refused, `26.1215.40051` accepted), while omitting the header succeeded. The user agent did not affect the result.
 
-The desktop bar checks `GET /backend-api/wham/usage?source=skydive` with the same credential resolver and headers as the offer. It prefers `skydive_rate_limit` and falls back to the shared `rate_limit`. The separate `--probe` checks general `wham/usage` and `tbo/primary` (`selection.available`). None of these checks submits an offer. A usage percentage or an availability flag cannot guarantee session access, and a 403 alone does not identify a plan restriction.
+The desktop bar checks `GET /backend-api/wham/usage?source=skydive` with the same credential resolver and headers as the offer. It prefers `skydive_rate_limit` and falls back to the shared `rate_limit`. The separate `--probe` checks general `wham/usage` and `tbo/primary` (`selection.available`). None of these checks submits an offer. An exhausted Plus trial has been observed with `allowed=true`, `limit_reached=false` and `used_percent=99` alongside a `rate_limit_upsell` whose `banner_type` is `plus_rate_limit_reached`. The bar reports the limit only when the banner's `reset_at` matches a trial window in the selected allowance. A usage percentage or an availability flag cannot guarantee session access, and a 403 alone does not identify a plan restriction.
 
 Desktop clients show selected JSON error fields from a rejected offer, bounded and stripped of the current access token and account ID. A challenge marked by `cf-mitigated: challenge` is identified separately. Freefall discards unstructured bodies.
 
@@ -106,7 +106,7 @@ When the client advertises drawing, `session.created` has returned `style_profil
 
 The X11 bar shows ordinary `text1` replies in a floating window. For a diagram, draw each box with one closed rectangular pen stroke, then send a short `text1` with a point inside it. Freefall centers up to two lines in the box on that display. The label stays in the drawing when a later reply arrives. For an explicit callout, prefix the text with `@label ` and supply a point. Text with a missing or off-screen point falls back to the floating window.
 
-The renderer uses cosmic-text and tiny-skia. On X11 the renderer aligns a click-through window with the same monitor used for capture. The X11 input region is empty and the bounding mask follows the drawn pixels. The Wayland window is also click-through. Reply cards render immediately by default; enabling `typewriter = true` in `config.toml` or `--typewriter` (overridable with `--no-typewriter`) animates `text1` replies progressively in logical text order on Wayland `wlr-layer-shell` overlays, while X11, GNOME Shell extension, Windows, sandbox, shapes, status banners, and capture-only `@ff` outputs remain immediate. The sandbox composites the same ink onto the next frame. Eraser strokes clear pixels in that layer only.
+The renderer uses cosmic-text and tiny-skia. On X11 the renderer aligns a click-through window with the same monitor used for capture. The X11 input region is empty and the bounding mask follows the drawn pixels. The Wayland window is also click-through, except for the close button on an error status. Reply cards render immediately by default; enabling `typewriter = true` in `config.toml` or `--typewriter` (overridable with `--no-typewriter`) animates `text1` replies progressively in logical text order on Wayland `wlr-layer-shell` overlays, while X11, GNOME Shell extension, Windows, sandbox, shapes, status banners, and capture-only `@ff` outputs remain immediate. The sandbox composites the same ink onto the next frame. Eraser strokes clear pixels in that layer only.
 
 On desktop overlays, `/overlay off` hides local ink without erasing it (skipping redraws until `/overlay on` restores accumulated drawings). `annotations.clear`, the terminal's `/clear` and the browser's **Clear Overlay** remove all ink. Disconnect also clears the status, restores overlay visibility, and releases held input.
 
@@ -171,13 +171,26 @@ In all modes, consecutive single-command `computer.sleep` batches can overlap du
 }
 ```
 
-freefall logs failure details locally. The service rejected unsupported result fields in testing. The command loop waits for a fresh frame before allowing input and exits on repeated capture failure.
+freefall logs failure details locally. The service rejected unsupported result fields in testing, including `output` and `message` on a failed result. It accepts a custom `code` string, and Skydive repeats its meaning to the user. On Android, Freefall sends these codes for commands it refuses without touching the screen:
+
+- `screen_control_paused`: Freefall itself is open.
+- `screen_changed_look_again`: the command was chosen before the latest input, resize or app switch.
+- `new_user_message_pending`: a typed message has not been accepted yet.
+- `safety_check_pending`: a safety check has not finished.
+- `earlier_command_failed`: a previous command in the batch failed.
+- `unsupported_action`: Freefall has no equivalent input.
+
+The video size can change during a session. Skydive then reports coordinates in pixels of the latest frame, not the size declared at the start.
+
+`input_video_capture_ntp_ms` comes from the client's own RTP timestamps. Android WebRTC reads the wall clock once per process, at the first `setRemoteDescription`, and then follows a clock that stops during sleep. Compare capture times with that clock, never with the current wall clock.
+
+The command loop waits for a fresh frame before allowing input and exits on repeated capture failure.
 
 - `computer.move` uses absolute or relative image coordinates. `computer.drag` can start a held button followed by moves and a release. Negative vertical scroll moves down in the tested apps.
 - On Android, a drag can span several command batches. freefall stores its starting point, tracks moves locally and submits a single ADB swipe on release. A scroll command also becomes a swipe. A stale frame or disconnect discards unfinished gestures.
 - `computer.hold`, `computer.press`, `computer.text` and `computer.release` handle keyboard actions. The Linux backend maps the `spotlight` hotkey to a launcher and the `cmd` modifier to Super, and the context reserves Ctrl for app shortcuts.
 - On Linux and Windows, `{"type":"computer.hold","character":"w"}` keeps the physical W key down across commands. Release it with `{"type":"computer.release","character":"w"}` or release all held inputs with `{"type":"computer.release"}`. Only modifiers appear in `held_modifiers`.
-- `computer.safety.started`, `computer.safety.finished` and `computer.label.updated` supply status information. `computer.hangup` is acknowledged before disconnecting.
+- `computer.safety.started`, `computer.safety.finished` and `computer.label.updated` supply status information. `computer.hangup` is acknowledged before disconnecting. `computer.stop` means the current request is done. Freefall acknowledges it, releases held inputs and keeps the session open when the user can give another request by microphone, `--bar`, `--interactive` or `--ui`. Planner sessions and `--prompt` runs without `--mic` or one of those interfaces end on either command, even when `config.toml` sets `mic = true`. Later commands in the batch that ended the session fail without running, except drawings, replies and releases.
 - `computer.confirm` requests human confirmation before proceeding and `computer.confirm.cancel` clears an in-flight prompt. In interactive frontends (`--bar`, `--interactive`, and Chrome `--ui`), Freefall shows an Allow / Deny prompt (and overlay warning status when available), returning `status: "succeeded"` only when explicitly approved and `status: "failed"` (`code: "execution_failed"`) on denial, cancellation, or timeout while keeping incoming channel events and video frames flowing. Non-interactive and headless runs fail closed immediately.
 - `--trace` records the start, negotiated directions, channel events, command results, audio statistics and shutdown. It can contain private text. Keep traces outside the checkout.
 

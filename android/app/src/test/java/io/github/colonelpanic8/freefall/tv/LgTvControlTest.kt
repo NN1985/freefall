@@ -137,6 +137,7 @@ class LgTvControlTest {
                 toast("Hidden")
                 close()
             }
+            control.open()
             control.toast("Opened YouTube")
             control.toast("Opened YouTube")
             control.close()

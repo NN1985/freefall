@@ -7,9 +7,9 @@ import android.media.AudioManager
 import android.os.Build
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import android.util.Log
 import androidx.annotation.MainThread
 import androidx.annotation.RequiresApi
+import io.github.colonelpanic8.freefall.data.AppLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -71,7 +71,7 @@ internal class FreefallTts(
             engine =
                 runCatching {
                     TextToSpeech(app) { status -> scope.launch { initialize(status) } }
-                }.onFailure { Log.w(TAG, "TTS initialization failed", it) }.getOrNull()
+                }.onFailure { AppLog.w(TAG, "TTS initialization failed", it) }.getOrNull()
         }
     }
 
@@ -111,7 +111,7 @@ internal class FreefallTts(
                         try {
                             manager.abandonAudioFocus(null)
                         } catch (error: RuntimeException) {
-                            Log.w(TAG, "Could not release audio focus", error)
+                            AppLog.w(TAG, "Could not release audio focus", error)
                         }
                         Unit
                     }
@@ -119,7 +119,7 @@ internal class FreefallTts(
                     null
                 }
             }
-        }.onFailure { Log.w(TAG, "Audio focus request failed", it) }.getOrNull()
+        }.onFailure { AppLog.w(TAG, "Audio focus request failed", it) }.getOrNull()
     }
 
     @RequiresApi(26)
@@ -135,7 +135,7 @@ internal class FreefallTts(
             try {
                 manager.abandonAudioFocusRequest(request)
             } catch (error: RuntimeException) {
-                Log.w(TAG, "Could not release audio focus", error)
+                AppLog.w(TAG, "Could not release audio focus", error)
             }
         }
     }
@@ -144,14 +144,14 @@ internal class FreefallTts(
         try {
             engine?.action()
         } catch (error: RuntimeException) {
-            Log.w(TAG, "TTS engine unavailable", error)
+            AppLog.w(TAG, "TTS engine unavailable", error)
         }
     }
 
     private fun initialize(status: Int) {
         val current = engine ?: return
         if (status != TextToSpeech.SUCCESS || current.setAudioAttributes(attributes) != TextToSpeech.SUCCESS) {
-            Log.w(TAG, "TTS unavailable")
+            AppLog.w(TAG, "TTS unavailable")
             withEngine { shutdown() }
             engine = null
             latest = null

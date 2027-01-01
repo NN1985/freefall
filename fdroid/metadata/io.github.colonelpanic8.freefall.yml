@@ -6,6 +6,10 @@ WebSite: https://colonelpanic8.github.io/freefall/
 SourceCode: https://github.com/colonelpanic8/freefall
 IssueTracker: https://github.com/colonelpanic8/freefall/issues
 
+AntiFeatures:
+  NonFreeDep:
+    en-US: Messages to and from the optional Wear OS app use Google Play services.
+
 AutoName: Freefall
 Summary: Use OpenAI Skydive by voice with Shizuku and on-screen annotations
 Description: |-

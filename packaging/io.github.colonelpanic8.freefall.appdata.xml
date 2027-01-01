@@ -37,6 +37,76 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.28.0" date="2026-12-31">
+      <description>
+        <p>On Umbriel, the control bar can hide in the system tray, clicks land correctly on rotated or flipped outputs, and the DMS launcher opens.</p>
+      </description>
+    </release>
+    <release version="0.27.1" date="2026-12-30">
+      <description>
+        <p>Clicks and typing sent after Skydive ends a desktop session no longer run. A closing reply still appears.</p>
+      </description>
+    </release>
+    <release version="0.27.0" date="2026-12-30">
+      <description>
+        <p>Adds a Wear OS app with a complication for talking to Skydive from your watch. Desktop builds are unchanged.</p>
+      </description>
+    </release>
+    <release version="0.26.0" date="2026-12-29">
+      <description>
+        <p>The tray icon has a blue outline while listening for the wake word.</p>
+      </description>
+    </release>
+    <release version="0.25.0" date="2026-12-29">
+      <description>
+        <p>On Android, Minimal keeps the sharing indicator small during actions and replies. Freefall now shows when a turn ends and when an interrupt starts a new conversation.</p>
+      </description>
+    </release>
+    <release version="0.24.2" date="2026-12-29">
+      <description>
+        <p>On Android, the voice assistant card is smaller, stays out of the way and no longer dims the screen.</p>
+      </description>
+    </release>
+    <release version="0.24.1" date="2026-12-29">
+      <description>
+        <p>The notice shown when a safety check blocks an action can now be dismissed.</p>
+      </description>
+    </release>
+    <release version="0.24.0" date="2026-12-28">
+      <description>
+        <p>The tray icon turns green while a session is running and orange while connecting.</p>
+      </description>
+    </release>
+    <release version="0.23.0" date="2026-12-28">
+      <description>
+        <p>Minimize the control bar to the system tray while wake word and any running session continue. Closing the bar now always quits.</p>
+      </description>
+    </release>
+    <release version="0.22.0" date="2026-12-28">
+      <description>
+        <p>Turn on Details in the log to see each command, whether it worked and how long it took. Typed text is never shown.</p>
+      </description>
+    </release>
+    <release version="0.21.0" date="2026-12-28">
+      <description>
+        <p>A failed input now skips the rest of its batch, dropped connections end with a clear reason, and LG TV connections are checked against the paired TV.</p>
+      </description>
+    </release>
+    <release version="0.20.4" date="2026-12-28">
+      <description>
+        <p>On Android, sessions now continue when the screen rotates or unfolds, and actions no longer all fail after the phone has slept.</p>
+      </description>
+    </release>
+    <release version="0.20.3" date="2026-12-28">
+      <description>
+        <p>Voice, control bar and interactive sessions now stay connected when Skydive finishes a request.</p>
+      </description>
+    </release>
+    <release version="0.20.2" date="2026-12-28">
+      <description>
+        <p>The usage display now warns when a Plus trial has reached its limit. On Android, a session continues when text can't be typed.</p>
+      </description>
+    </release>
     <release version="0.20.1" date="2026-12-28">
       <description>
         <p>On Android, Freefall confirms that Portal is the app receiving your Portal token before sending it. Portal now needs Shizuku on Android 11 and later.</p>
